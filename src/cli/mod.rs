@@ -26,6 +26,16 @@ pub enum UiMode {
     Web,
 }
 
+/// MCP tool profile exposed to connected clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Profile {
+    /// Full coordinator toolset (default)
+    #[default]
+    Full,
+    /// Slim 4-tool worker profile (my_task, report, files, ask)
+    Worker,
+}
+
 /// Default port for the web dashboard.
 pub const DEFAULT_UI_PORT: u16 = 31994;
 
@@ -70,6 +80,10 @@ pub struct Cli {
     /// accidental invocation that would block waiting for MCP input.
     #[arg(long)]
     pub stdio: bool,
+
+    /// Tool profile exposed over MCP: full (default) or worker (4 slim tools).
+    #[arg(long, value_enum, default_value_t = Profile::Full, global = true)]
+    pub profile: Profile,
 
     #[command(subcommand)]
     pub command: Option<Command>,

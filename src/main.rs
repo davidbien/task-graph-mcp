@@ -26,7 +26,7 @@ use task_graph_mcp::cli::diff::DiffArgs;
 use task_graph_mcp::cli::diff::DiffFormat;
 use task_graph_mcp::cli::export::ExportArgs;
 use task_graph_mcp::cli::import::ImportArgs;
-use task_graph_mcp::cli::{Cli, Command, UiMode as CliUiMode, migrate};
+use task_graph_mcp::cli::{Cli, Command, Profile as CliProfile, UiMode as CliUiMode, migrate};
 use task_graph_mcp::config::{
     AppConfig, Config, ConfigLoader, PhasesConfig, Prompts, ServerPaths, StatesConfig, UiMode,
     watcher::{WatchPaths, WatcherConfig, start_config_watcher},
@@ -43,7 +43,7 @@ use task_graph_mcp::format::OutputFormat;
 use task_graph_mcp::logging::{LogLevelFilter, Logger};
 use task_graph_mcp::resources::ResourceHandler;
 use task_graph_mcp::subscriptions::{MutationKind, SubscriptionManager};
-use task_graph_mcp::tools::{ToolContext, ToolHandler};
+use task_graph_mcp::tools::{ToolContext, ToolHandler, ToolProfile, worker as worker_tools};
 use tracing::{Level, debug, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
@@ -75,6 +75,8 @@ struct TaskGraphServer {
     /// Tracks which resource URIs the client has subscribed to for update
     /// notifications, enabling interrupt-style coordination instead of polling.
     subscriptions: Arc<SubscriptionManager>,
+    /// Tool profile exposed to this client (`Full` or slim `Worker`).
+    profile: ToolProfile,
 }
 
 impl TaskGraphServer {
@@ -90,6 +92,7 @@ impl TaskGraphServer {
         default_page_size: i32,
         path_mapper: Arc<task_graph_mcp::paths::PathMapper>,
         level_filter: Arc<LogLevelFilter>,
+        profile: ToolProfile,
     ) -> Self {
         let tool_handler = Arc::new(ToolHandler::new(
             Arc::clone(&db),
@@ -116,6 +119,7 @@ impl TaskGraphServer {
             prompts: Arc::new(ArcSwap::from(prompts)),
             level_filter,
             subscriptions: Arc::new(SubscriptionManager::new()),
+            profile,
         }
     }
 }
@@ -129,11 +133,16 @@ e.g. config://current for active settings, query://tasks/ready for claimable tas
 
 impl ServerHandler for TaskGraphServer {
     fn get_info(&self) -> InitializeResult {
-        let prompts = self.prompts.load();
-        let instructions = prompts
-            .instructions
-            .clone()
-            .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string());
+        let instructions = match self.profile {
+            ToolProfile::Worker => worker_tools::WORKER_INSTRUCTIONS.to_string(),
+            ToolProfile::Full => {
+                let prompts = self.prompts.load();
+                prompts
+                    .instructions
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string())
+            }
+        };
 
         InitializeResult {
             protocol_version: Default::default(),
@@ -200,9 +209,12 @@ impl ServerHandler for TaskGraphServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        let handler = self.tool_handler.load();
+        let tools = match self.profile {
+            ToolProfile::Worker => worker_tools::get_tools(),
+            ToolProfile::Full => self.tool_handler.load().get_tools(),
+        };
         Ok(ListToolsResult {
-            tools: handler.get_tools(),
+            tools,
             next_cursor: None,
             meta: None,
         })
@@ -225,7 +237,18 @@ impl ServerHandler for TaskGraphServer {
 
         let handler = self.tool_handler.load();
         let args = Value::Object(request.arguments.unwrap_or_default());
-        match handler.call_tool(&tool_name, args, &tool_ctx).await {
+        let call_result = match self.profile {
+            ToolProfile::Worker => {
+                if worker_tools::is_worker_tool(&tool_name) {
+                    worker_tools::call_tool(&handler, &tool_name, args)
+                        .map(task_graph_mcp::format::ToolResult::Json)
+                } else {
+                    Err(ToolError::unknown_tool(&tool_name).into())
+                }
+            }
+            ToolProfile::Full => handler.call_tool(&tool_name, args, &tool_ctx).await,
+        };
+        match call_result {
             Ok(result) => {
                 let elapsed = start.elapsed();
                 debug!(tool = %tool_name, duration_ms = elapsed.as_millis() as u64, "Tool call succeeded");
@@ -377,6 +400,15 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "attach" | "detach" => vec![MutationKind::AttachmentChanged],
         // Tracking tools update agent state
         "thinking" | "log_metrics" => vec![MutationKind::AgentChanged],
+        // Slim worker profile tools
+        "my_task" => vec![MutationKind::TaskChanged, MutationKind::AgentChanged],
+        "report" => vec![
+            MutationKind::TaskChanged,
+            MutationKind::AgentChanged,
+            MutationKind::AttachmentChanged,
+        ],
+        "files" => vec![MutationKind::FileMarkChanged],
+        "ask" => vec![MutationKind::TaskChanged, MutationKind::AttachmentChanged],
         // Read-only tools cause no mutations
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
@@ -386,6 +418,14 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         name if name.starts_with("get_skill") || name.starts_with("list_skills") => vec![],
         // Unknown tools -- conservatively notify nothing
         _ => vec![],
+    }
+}
+
+/// Convert CLI Profile to ToolProfile
+fn cli_profile_to_tool_profile(p: CliProfile) -> ToolProfile {
+    match p {
+        CliProfile::Full => ToolProfile::Full,
+        CliProfile::Worker => ToolProfile::Worker,
     }
 }
 
@@ -511,7 +551,14 @@ async fn main() -> Result<()> {
             let prompts = loader.load_prompts();
             let workflows = load_workflows_with_cache(&loader);
             let config = loader.into_config();
-            run_server(config, prompts, workflows, config_path_used).await?;
+            run_server(
+                config,
+                prompts,
+                workflows,
+                config_path_used,
+                cli_profile_to_tool_profile(cli.profile),
+            )
+            .await?;
         }
         None => {
             // No subcommand given - check for --stdio flag
@@ -520,7 +567,14 @@ async fn main() -> Result<()> {
                 let prompts = loader.load_prompts();
                 let workflows = load_workflows_with_cache(&loader);
                 let config = loader.into_config();
-                run_server(config, prompts, workflows, config_path_used).await?;
+                run_server(
+                    config,
+                    prompts,
+                    workflows,
+                    config_path_used,
+                    cli_profile_to_tool_profile(cli.profile),
+                )
+                .await?;
             } else {
                 // No subcommand and no --stdio flag: print helpful usage info
                 print_usage_info();
@@ -775,6 +829,7 @@ async fn run_server(
     prompts: Prompts,
     workflows: WorkflowsConfig,
     config_path_used: Option<String>,
+    profile: ToolProfile,
 ) -> Result<()> {
     // Ensure directories exist
     config.ensure_db_dir()?;
@@ -884,6 +939,7 @@ async fn run_server(
         config.server.default_page_size,
         Arc::clone(&path_mapper),
         level_filter,
+        profile,
     );
 
     // Build the reload context with immutable state needed for config hot-reload
