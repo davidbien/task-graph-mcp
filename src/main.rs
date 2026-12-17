@@ -372,7 +372,9 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         // File coordination
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle
-        "connect" | "disconnect" | "cleanup_stale" => vec![MutationKind::AgentChanged],
+        "connect" | "disconnect" | "cleanup_stale" | "set_directive" => {
+            vec![MutationKind::AgentChanged]
+        }
         // Attachments
         "attach" | "detach" => vec![MutationKind::AttachmentChanged],
         // Tracking tools update agent state
@@ -381,7 +383,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
-        | "list_feedback" => vec![],
+        | "list_feedback" | "list_directives" => vec![],
         // Skills tools are read-only
         name if name.starts_with("get_skill") || name.starts_with("list_skills") => vec![],
         // Unknown tools -- conservatively notify nothing

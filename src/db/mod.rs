@@ -18,6 +18,7 @@ pub mod agents;
 pub mod attachments;
 pub mod dashboard;
 pub mod deps;
+pub mod directives;
 pub mod export;
 pub mod import;
 pub mod locks;

@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod claiming;
 pub mod context;
 pub mod deps;
+pub mod directives;
 pub mod feedback;
 pub mod files;
 pub mod gates;
@@ -175,6 +176,9 @@ impl ToolHandler {
         if self.config.feedback.enabled {
             tools.extend(feedback::get_tools());
         }
+
+        // Quota/coordination directive tools
+        tools.extend(directives::get_tools());
 
         tools
     }
@@ -406,6 +410,10 @@ impl ToolHandler {
 
             // Workflow discovery tools (no connection required)
             "list_workflows" => json(workflows::list_workflows(&self.config.workflows)),
+
+            // Directive tools
+            "set_directive" => json(directives::set_directive(&self.db, arguments)),
+            "list_directives" => json(directives::list_directives(&self.db, arguments)),
 
             // Feedback tools (gated by config)
             "give_feedback" | "list_feedback" if !self.config.feedback.enabled => {

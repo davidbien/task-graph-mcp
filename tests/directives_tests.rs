@@ -1,0 +1,106 @@
+//! Integration tests for quota/coordination directives (V009).
+
+use task_graph_mcp::db::Database;
+use task_graph_mcp::db::directives::DirectiveInput;
+
+#[test]
+fn set_list_stand_up_and_clear_directives() {
+    let db = Database::open_in_memory().expect("in-memory db");
+    assert_eq!(db.get_max_directive_id().unwrap(), 0);
+
+    let d1 = db
+        .set_directive(&DirectiveInput {
+            target: "*".into(),
+            pool: "antigravity_gemini".into(),
+            action: "stand_down".into(),
+            reason: Some("1% left".into()),
+            until: Some("2026-12-17T23:41:14Z".into()),
+            switch_to: None,
+        })
+        .unwrap()
+        .expect("inserted");
+    assert_eq!(d1.action, "STAND_DOWN");
+    assert!(d1.active);
+
+    // Matches matching worker/pool (and wildcard target), does not match other pool.
+    assert_eq!(
+        db.list_directives(Some("gem-1"), Some("antigravity_gemini"), false)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.list_directives(Some("gem-1"), Some("claude"), false)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // STAND_UP automatically deactivates STAND_DOWN for the same (target, pool).
+    let d2 = db
+        .set_directive(&DirectiveInput {
+            target: "*".into(),
+            pool: "antigravity_gemini".into(),
+            action: "STAND_UP".into(),
+            reason: Some("pool reset".into()),
+            until: None,
+            switch_to: None,
+        })
+        .unwrap()
+        .expect("inserted");
+    assert!(d2.id > d1.id);
+    let active = db
+        .list_directives(None, Some("antigravity_gemini"), false)
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].action, "STAND_UP");
+
+    // CLEAR deactivates all active directives for (target, pool).
+    let cleared = db
+        .set_directive(&DirectiveInput {
+            target: "*".into(),
+            pool: "antigravity_gemini".into(),
+            action: "CLEAR".into(),
+            reason: None,
+            until: None,
+            switch_to: None,
+        })
+        .unwrap();
+    assert!(cleared.is_none());
+    assert!(
+        db.list_directives(None, Some("antigravity_gemini"), false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sync_directives_is_idempotent() {
+    let db = Database::open_in_memory().expect("in-memory db");
+    let desired = vec![
+        DirectiveInput {
+            target: "*".into(),
+            pool: "antigravity_gemini".into(),
+            action: "WIND_DOWN".into(),
+            reason: Some("empty in 20m".into()),
+            until: Some("2026-12-17T23:41:14Z".into()),
+            switch_to: None,
+        },
+        DirectiveInput {
+            target: "*".into(),
+            pool: "antigravity_gemini".into(),
+            action: "SWITCH_POOL".into(),
+            reason: Some("claude is OK".into()),
+            until: None,
+            switch_to: Some("claude".into()),
+        },
+    ];
+
+    assert_eq!(db.sync_directives(&desired).unwrap(), 2);
+    // Identical sync is a no-op (0 changed).
+    assert_eq!(db.sync_directives(&desired).unwrap(), 0);
+
+    // Syncing empty deactivates both.
+    assert_eq!(db.sync_directives(&[]).unwrap(), 2);
+    assert!(db.list_directives(None, None, false).unwrap().is_empty());
+}
