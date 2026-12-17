@@ -333,4 +333,24 @@ impl Database {
             Ok((deleted, file_paths))
         })
     }
+
+    /// Return the inline content of the latest attachment of `attachment_type` for `task_id`.
+    pub fn get_latest_attachment_content(
+        &self,
+        task_id: &str,
+        attachment_type: &str,
+    ) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            let content = conn
+                .query_row(
+                    "SELECT content FROM attachments
+                     WHERE task_id = ?1 AND attachment_type = ?2 AND file_path IS NULL
+                     ORDER BY sequence DESC LIMIT 1",
+                    params![task_id, attachment_type],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            Ok(content)
+        })
+    }
 }
