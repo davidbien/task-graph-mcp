@@ -5,6 +5,14 @@
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use clap::Parser;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -16,7 +24,12 @@ use rmcp::{
         UnsubscribeRequestParams,
     },
     service::RequestContext,
-    transport::io::stdio,
+    transport::{
+        io::stdio,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    },
 };
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
@@ -115,6 +128,18 @@ impl TaskGraphServer {
             resource_handler: Arc::new(ArcSwap::from(resource_handler)),
             prompts: Arc::new(ArcSwap::from(prompts)),
             level_filter,
+            subscriptions: Arc::new(SubscriptionManager::new()),
+        }
+    }
+
+    /// Clone shared handlers for a new HTTP MCP session, while giving the session
+    /// its own independent subscription table and log-level filter.
+    fn clone_for_session(&self) -> Self {
+        Self {
+            tool_handler: Arc::clone(&self.tool_handler),
+            resource_handler: Arc::clone(&self.resource_handler),
+            prompts: Arc::clone(&self.prompts),
+            level_filter: Arc::new(LogLevelFilter::default()),
             subscriptions: Arc::new(SubscriptionManager::new()),
         }
     }
@@ -507,22 +532,39 @@ async fn main() -> Result<()> {
             agent::run_agent_command_and_exit(agent_args);
         }
         Some(Command::Serve) => {
-            // Explicit 'serve' subcommand - start MCP server
+            // Explicit 'serve' subcommand - start MCP server (stdio or HTTP)
             let prompts = loader.load_prompts();
             let workflows = load_workflows_with_cache(&loader);
             let config = loader.into_config();
-            run_server(config, prompts, workflows, config_path_used).await?;
+            run_server(
+                config,
+                prompts,
+                workflows,
+                config_path_used,
+                cli.http,
+                cli.http_token,
+            )
+            .await?;
         }
         None => {
-            // No subcommand given - check for --stdio flag
-            if cli.stdio {
-                // Start MCP server on stdio
+            if cli.stdio && cli.http.is_some() {
+                anyhow::bail!("Cannot specify both --stdio and --http");
+            }
+            if cli.stdio || cli.http.is_some() {
                 let prompts = loader.load_prompts();
                 let workflows = load_workflows_with_cache(&loader);
                 let config = loader.into_config();
-                run_server(config, prompts, workflows, config_path_used).await?;
+                run_server(
+                    config,
+                    prompts,
+                    workflows,
+                    config_path_used,
+                    cli.http,
+                    cli.http_token,
+                )
+                .await?;
             } else {
-                // No subcommand and no --stdio flag: print helpful usage info
+                // No subcommand and no --stdio/--http flag: print helpful usage info
                 print_usage_info();
             }
         }
@@ -542,7 +584,8 @@ It provides tools for creating, managing, and tracking tasks across multiple age
 
 USAGE:
     task-graph-mcp --stdio         Start the MCP server on stdio (for MCP clients)
-    task-graph-mcp serve           Same as --stdio (explicit subcommand)
+    task-graph-mcp --http [ADDR]   Start the MCP server over Streamable HTTP (default 127.0.0.1:31995)
+    task-graph-mcp serve           Same as --stdio (or add --http [ADDR])
     task-graph-mcp agent <CMD>     CLI commands for background workers
     task-graph-mcp export [FILE]   Export database to JSON
     task-graph-mcp import <FILE>   Import from JSON export
@@ -775,6 +818,8 @@ async fn run_server(
     prompts: Prompts,
     workflows: WorkflowsConfig,
     config_path_used: Option<String>,
+    http_addr: Option<String>,
+    http_token: Option<String>,
 ) -> Result<()> {
     // Ensure directories exist
     config.ensure_db_dir()?;
@@ -918,11 +963,110 @@ async fn run_server(
         }
     };
 
-    // Run the stdio server
-    info!("Server ready, listening on stdio");
-    let transport = stdio();
-    let service = server.serve(transport).await?;
-    service.waiting().await?;
+    if let Some(addr_str) = http_addr {
+        let addr: std::net::SocketAddr = addr_str.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid --http address '{}' (expected HOST:PORT, e.g. 127.0.0.1:31995): {}",
+                addr_str,
+                e
+            )
+        })?;
+        run_http_server(server, addr, http_token).await?;
+    } else {
+        // Run the stdio server
+        info!("Server ready, listening on stdio");
+        let transport = stdio();
+        let service = server.serve(transport).await?;
+        service.waiting().await?;
+    }
+
+    Ok(())
+}
+
+/// Constant-time string equality for bearer token checks.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    ab.iter()
+        .zip(bb.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// Optional bearer-token auth middleware for `/mcp`.
+async fn require_bearer_token(
+    State(expected): State<Arc<String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let authorized = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|tok| constant_time_eq(tok, &expected));
+
+    if authorized {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "Unauthorized").into_response()
+    }
+}
+
+/// Build the axum router for Streamable HTTP MCP (`/mcp`) and `/health`.
+fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Router {
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(server.clone_for_session()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+
+    let mut mcp_router = Router::new().nest_service("/mcp", mcp_service);
+    if let Some(token) = http_token.filter(|t| !t.is_empty()) {
+        mcp_router = mcp_router.layer(middleware::from_fn_with_state(
+            Arc::new(token),
+            require_bearer_token,
+        ));
+    }
+
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
+        .expose_headers([header::HeaderName::from_static("mcp-session-id")]);
+
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .merge(mcp_router)
+        .layer(cors)
+}
+
+/// Run the MCP server over Streamable HTTP until Ctrl+C.
+async fn run_http_server(
+    server: TaskGraphServer,
+    addr: std::net::SocketAddr,
+    http_token: Option<String>,
+) -> Result<()> {
+    let auth_enabled = http_token.as_deref().is_some_and(|t| !t.is_empty());
+    let app = build_http_router(server, http_token);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
+    info!(
+        "Server ready, listening on http://{}/mcp (auth={})",
+        bound,
+        if auth_enabled { "bearer" } else { "none" }
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutting down HTTP MCP server");
+        })
+        .await?;
 
     Ok(())
 }
@@ -1363,4 +1507,35 @@ fn run_diff(config: &Config, args: DiffArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use clap::Parser;
+    use task_graph_mcp::cli::DEFAULT_HTTP_ADDR;
+
+    #[test]
+    fn cli_parses_http_defaults_and_overrides() {
+        let cli = Cli::try_parse_from(["task-graph-mcp", "--http"]).unwrap();
+        assert_eq!(cli.http.as_deref(), Some(DEFAULT_HTTP_ADDR));
+
+        let cli = Cli::try_parse_from([
+            "task-graph-mcp",
+            "--http",
+            "0.0.0.0:40000",
+            "--http-token",
+            "secret",
+        ])
+        .unwrap();
+        assert_eq!(cli.http.as_deref(), Some("0.0.0.0:40000"));
+        assert_eq!(cli.http_token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
 }

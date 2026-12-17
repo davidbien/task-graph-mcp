@@ -29,6 +29,9 @@ pub enum UiMode {
 /// Default port for the web dashboard.
 pub const DEFAULT_UI_PORT: u16 = 31994;
 
+/// Default bind address for the Streamable HTTP MCP server.
+pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:31995";
+
 /// Task Graph MCP Server and CLI tools
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -70,6 +73,16 @@ pub struct Cli {
     /// accidental invocation that would block waiting for MCP input.
     #[arg(long)]
     pub stdio: bool,
+
+    /// Start MCP server over Streamable HTTP at the given address (default: 127.0.0.1:31995).
+    /// Exposes the MCP endpoint at `/mcp` and a health check at `/health`.
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = DEFAULT_HTTP_ADDR, global = true)]
+    pub http: Option<String>,
+
+    /// Optional bearer token required in `Authorization: Bearer <token>` on `/mcp` requests.
+    /// Can also be supplied via the `TASK_GRAPH_TOKEN` environment variable.
+    #[arg(long, value_name = "TOKEN", env = "TASK_GRAPH_TOKEN", global = true)]
+    pub http_token: Option<String>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
