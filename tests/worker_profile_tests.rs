@@ -186,3 +186,84 @@ async fn worker_lifecycle_my_task_files_report_ask() {
     assert_eq!(res2["task"]["id"], "t2");
     assert_eq!(res2["task"]["status"], "working");
 }
+
+#[tokio::test]
+async fn worker_responses_piggyback_only_matching_active_directives() {
+    use task_graph_mcp::db::directives::DirectiveInput;
+
+    let (db, handler, _ctx) = make_handler();
+
+    // No active directives -> key is omitted completely (0 extra tokens).
+    let r0 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    assert!(r0.get("directives").is_none(), "r0={}", r0);
+
+    // Wildcard directive + directive targeted at a different worker (gem-2).
+    db.set_directive(&DirectiveInput {
+        target: "*".into(),
+        pool: "antigravity_gemini".into(),
+        action: "WIND_DOWN".into(),
+        reason: Some("20m left".into()),
+        until: None,
+        switch_to: None,
+    })
+    .unwrap();
+    db.set_directive(&DirectiveInput {
+        target: "gem-2".into(),
+        pool: "antigravity_gemini".into(),
+        action: "STAND_DOWN".into(),
+        reason: Some("only gem-2".into()),
+        until: None,
+        switch_to: None,
+    })
+    .unwrap();
+
+    // gem-1 sees only WIND_DOWN, not gem-2's STAND_DOWN.
+    let r1 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    let d1 = r1["directives"].as_array().unwrap();
+    assert_eq!(d1.len(), 1, "d1={:?}", d1);
+    assert_eq!(d1[0]["action"], "WIND_DOWN");
+
+    // gem-2 sees both.
+    let r2 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
+    let d2 = r2["directives"].as_array().unwrap();
+    assert_eq!(d2.len(), 2, "d2={:?}", d2);
+
+    // Clearing removes the key again.
+    db.sync_directives(&[]).unwrap();
+    let r3 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    assert!(r3.get("directives").is_none(), "r3={}", r3);
+}
+
+#[tokio::test]
+async fn report_summary_only_attaches_note_without_changing_status() {
+    let (db, handler, ctx) = make_handler();
+    handler
+        .call_tool("create", json!({ "id": "t1", "title": "Work" }), &ctx)
+        .await
+        .unwrap();
+    worker::call_tool(
+        &handler,
+        "my_task",
+        json!({ "worker_id": "gem-1", "task_id": "t1" }),
+    )
+    .unwrap();
+
+    let rep = worker::call_tool(
+        &handler,
+        "report",
+        json!({
+            "worker_id": "gem-1",
+            "task_id": "t1",
+            "summary": "halfway through refactor"
+        }),
+    )
+    .unwrap();
+    assert_eq!(rep["status"], "working");
+    assert_eq!(rep["attached"], json!(["note"]));
+    let notes = db.get_attachments_full("t1", true).unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|a| a.attachment_type == "note" && a.content == "halfway through refactor")
+    );
+}

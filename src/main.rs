@@ -1792,4 +1792,171 @@ mod http_tests {
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc", "abcd"));
     }
+
+    #[test]
+    fn sync_payload_parses_array_and_status_json_envelope() {
+        let bare: SyncDirectivesPayload = serde_json::from_value(json!([
+            { "target": "*", "pool": "claude", "action": "WIND_DOWN" }
+        ]))
+        .unwrap();
+        assert!(matches!(bare, SyncDirectivesPayload::List(v) if v.len() == 1));
+
+        let env: SyncDirectivesPayload = serde_json::from_value(json!({
+            "schema": 1,
+            "pools": { "claude": { "state": "OK" } },
+            "directives": [
+                { "target": "*", "pool": "antigravity_gemini", "action": "STAND_DOWN", "reason": "empty" }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            matches!(env, SyncDirectivesPayload::Envelope { directives } if directives.len() == 1)
+        );
+    }
+
+    fn test_server() -> TaskGraphServer {
+        use std::path::PathBuf;
+        use task_graph_mcp::config::{
+            AttachmentsConfig, AutoAdvanceConfig, DependenciesConfig, FeedbackConfig, IdsConfig,
+            TagsConfig,
+        };
+        let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+        let server_paths = Arc::new(ServerPaths {
+            db_path: PathBuf::from(":memory:"),
+            media_dir: PathBuf::from("test-media"),
+            log_dir: PathBuf::from("test-logs"),
+            config_path: None,
+        });
+        let app_config = AppConfig::new(
+            Arc::new(StatesConfig::default()),
+            Arc::new(PhasesConfig::default()),
+            Arc::new(DependenciesConfig::default()),
+            Arc::new(AutoAdvanceConfig::default()),
+            Arc::new(AttachmentsConfig::default()),
+            Arc::new(TagsConfig::default()),
+            Arc::new(IdsConfig::default()),
+            Arc::new(WorkflowsConfig::default()),
+            Arc::new(FeedbackConfig::default()),
+        );
+        TaskGraphServer::new(
+            db,
+            PathBuf::from("test-media"),
+            PathBuf::from("test-skills"),
+            server_paths,
+            Arc::new(Prompts::default()),
+            app_config,
+            OutputFormat::Json,
+            50,
+            Arc::new(task_graph_mcp::paths::PathMapper::default()),
+            Arc::new(LogLevelFilter::default()),
+            ToolProfile::Full,
+        )
+    }
+
+    #[test]
+    fn clone_for_session_isolates_per_client_state() {
+        let base = test_server();
+        let s1 = base.clone_for_session(ToolProfile::Full);
+        let s2 = base.clone_for_session(ToolProfile::Worker);
+
+        s1.subscriptions.subscribe("query://tasks/all");
+        assert!(s1.subscriptions.has_subscriptions());
+        assert!(!s2.subscriptions.has_subscriptions());
+
+        assert!(Arc::ptr_eq(&s1.tool_handler, &s2.tool_handler));
+        assert!(Arc::ptr_eq(&s1.event_notify, &s2.event_notify));
+        assert!(!Arc::ptr_eq(&s1.level_filter, &s2.level_filter));
+        assert_eq!(s1.profile, ToolProfile::Full);
+        assert_eq!(s2.profile, ToolProfile::Worker);
+    }
+
+    /// Minimal HTTP/1.1 client over `TcpStream` (`Connection: close`) for router tests.
+    async fn raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            method,
+            path,
+            addr,
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head.to_string(), rest.to_string())
+    }
+
+    #[tokio::test]
+    async fn http_router_auth_and_directives_endpoints() {
+        let server = test_server();
+        let app = build_http_router(server, Some("topsecret".to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // /health is unauthenticated.
+        let (st, _, body) = raw_http(addr, "GET", "/health", &[], "").await;
+        assert_eq!(st, 200);
+        assert_eq!(body, "ok");
+
+        // Protected endpoints reject missing or wrong bearer token.
+        for (m, p) in [
+            ("GET", "/api/directives"),
+            ("GET", "/api/wait?timeout_s=0"),
+            ("POST", "/mcp"),
+            ("POST", "/mcp/worker"),
+        ] {
+            let (st, _, _) = raw_http(addr, m, p, &[], "").await;
+            assert_eq!(st, 401, "{} {} without token", m, p);
+            let (st_bad, _, _) =
+                raw_http(addr, m, p, &[("Authorization", "Bearer wrong")], "").await;
+            assert_eq!(st_bad, 401, "{} {} with wrong token", m, p);
+        }
+
+        // Valid token syncs directives idempotently and lists them back.
+        let auth = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+        ];
+        let payload = r#"{"schema":1,"directives":[{"target":"*","pool":"antigravity_gemini","action":"STAND_DOWN","reason":"1%"}]}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/directives/sync", auth, payload).await;
+        assert_eq!(st, 200, "body={}", body);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["changed"], 1);
+
+        let (st, _, body) = raw_http(addr, "POST", "/api/directives/sync", auth, payload).await;
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["changed"], 0);
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/directives", auth, "").await;
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["directives"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["directives"][0]["action"], "STAND_DOWN");
+    }
 }

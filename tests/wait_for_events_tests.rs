@@ -301,3 +301,83 @@ async fn reports_stale_worker_release() {
         line
     );
 }
+
+#[tokio::test]
+async fn reports_idle_stale_worker_without_tasks() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "idle-ghost" }),
+    )
+    .await;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id = 'idle-ghost'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "timeout_s": 0, "include_stale": true, "stale_timeout_s": 60 }),
+    )
+    .await;
+    assert_eq!(res["timed_out"], false, "res={}", res);
+    assert_eq!(res["events"][0], "worker idle-ghost went stale");
+}
+
+#[tokio::test]
+async fn wakes_on_directive_and_respects_include_directives() {
+    use task_graph_mcp::db::directives::DirectiveInput;
+
+    let (db, notify, handler, ctx) = make_handler();
+    let db_spawn = Arc::clone(&db);
+    let n_spawn = Arc::clone(&notify);
+
+    let start = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        db_spawn
+            .set_directive(&DirectiveInput {
+                target: "*".into(),
+                pool: "antigravity_gemini".into(),
+                action: "STAND_DOWN".into(),
+                reason: Some("quota empty".into()),
+                until: None,
+                switch_to: None,
+            })
+            .unwrap();
+        n_spawn.notify_waiters();
+    });
+
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_directive_id": 0, "timeout_s": 10 }),
+    )
+    .await;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(res["timed_out"], false, "res={}", res);
+    let line = res["events"][0].as_str().unwrap();
+    assert!(line.contains("directive STAND_DOWN"), "line={}", line);
+    assert!(line.contains("antigravity_gemini"), "line={}", line);
+    let dir_cursor = res["directive_cursor"].as_i64().unwrap();
+    assert!(dir_cursor >= 1);
+
+    // With include_directives: false, even since_directive_id=0 skips directives.
+    let res_off = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_directive_id": 0, "include_directives": false, "timeout_s": 0 }),
+    )
+    .await;
+    assert_eq!(res_off["timed_out"], true, "res_off={}", res_off);
+}
