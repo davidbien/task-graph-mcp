@@ -6,8 +6,8 @@
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use axum::{
-    Router,
-    extract::{Request, State},
+    Json, Router,
+    extract::{Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -39,7 +39,7 @@ use task_graph_mcp::cli::diff::DiffArgs;
 use task_graph_mcp::cli::diff::DiffFormat;
 use task_graph_mcp::cli::export::ExportArgs;
 use task_graph_mcp::cli::import::ImportArgs;
-use task_graph_mcp::cli::{Cli, Command, UiMode as CliUiMode, migrate};
+use task_graph_mcp::cli::{Cli, Command, Profile as CliProfile, UiMode as CliUiMode, migrate};
 use task_graph_mcp::config::{
     AppConfig, Config, ConfigLoader, PhasesConfig, Prompts, ServerPaths, StatesConfig, UiMode,
     watcher::{WatchPaths, WatcherConfig, start_config_watcher},
@@ -56,7 +56,9 @@ use task_graph_mcp::format::OutputFormat;
 use task_graph_mcp::logging::{LogLevelFilter, Logger};
 use task_graph_mcp::resources::ResourceHandler;
 use task_graph_mcp::subscriptions::{MutationKind, SubscriptionManager};
-use task_graph_mcp::tools::{ToolContext, ToolHandler};
+use task_graph_mcp::tools::{
+    ToolContext, ToolHandler, ToolProfile, events as event_tools, worker as worker_tools,
+};
 use tokio::sync::Notify;
 use tracing::{Level, debug, info, warn};
 use tracing_subscriber::FmtSubscriber;
@@ -91,6 +93,8 @@ struct TaskGraphServer {
     subscriptions: Arc<SubscriptionManager>,
     /// Broadcast wakeup signal for in-process `wait_for_events` callers.
     event_notify: Arc<Notify>,
+    /// Tool profile exposed to this client (`Full` or slim `Worker`).
+    profile: ToolProfile,
 }
 
 impl TaskGraphServer {
@@ -106,6 +110,7 @@ impl TaskGraphServer {
         default_page_size: i32,
         path_mapper: Arc<task_graph_mcp::paths::PathMapper>,
         level_filter: Arc<LogLevelFilter>,
+        profile: ToolProfile,
     ) -> Self {
         let event_notify = Arc::new(Notify::new());
         let tool_handler = Arc::new(
@@ -137,18 +142,21 @@ impl TaskGraphServer {
             level_filter,
             subscriptions: Arc::new(SubscriptionManager::new()),
             event_notify,
+            profile,
         }
     }
 
     /// Clone shared handlers for a new HTTP MCP session, while giving the session
     /// its own independent subscription table and log-level filter.
-    fn clone_for_session(&self) -> Self {
+    fn clone_for_session(&self, profile: ToolProfile) -> Self {
         Self {
             tool_handler: Arc::clone(&self.tool_handler),
             resource_handler: Arc::clone(&self.resource_handler),
             prompts: Arc::clone(&self.prompts),
             level_filter: Arc::new(LogLevelFilter::default()),
             subscriptions: Arc::new(SubscriptionManager::new()),
+            event_notify: Arc::clone(&self.event_notify),
+            profile,
         }
     }
 }
@@ -162,11 +170,16 @@ e.g. config://current for active settings, query://tasks/ready for claimable tas
 
 impl ServerHandler for TaskGraphServer {
     fn get_info(&self) -> InitializeResult {
-        let prompts = self.prompts.load();
-        let instructions = prompts
-            .instructions
-            .clone()
-            .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string());
+        let instructions = match self.profile {
+            ToolProfile::Worker => worker_tools::WORKER_INSTRUCTIONS.to_string(),
+            ToolProfile::Full => {
+                let prompts = self.prompts.load();
+                prompts
+                    .instructions
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string())
+            }
+        };
 
         InitializeResult {
             protocol_version: Default::default(),
@@ -233,9 +246,12 @@ impl ServerHandler for TaskGraphServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        let handler = self.tool_handler.load();
+        let tools = match self.profile {
+            ToolProfile::Worker => worker_tools::get_tools(),
+            ToolProfile::Full => self.tool_handler.load().get_tools(),
+        };
         Ok(ListToolsResult {
-            tools: handler.get_tools(),
+            tools,
             next_cursor: None,
             meta: None,
         })
@@ -258,7 +274,18 @@ impl ServerHandler for TaskGraphServer {
 
         let handler = self.tool_handler.load();
         let args = Value::Object(request.arguments.unwrap_or_default());
-        match handler.call_tool(&tool_name, args, &tool_ctx).await {
+        let call_result = match self.profile {
+            ToolProfile::Worker => {
+                if worker_tools::is_worker_tool(&tool_name) {
+                    worker_tools::call_tool(&handler, &tool_name, args)
+                        .map(task_graph_mcp::format::ToolResult::Json)
+                } else {
+                    Err(ToolError::unknown_tool(&tool_name).into())
+                }
+            }
+            ToolProfile::Full => handler.call_tool(&tool_name, args, &tool_ctx).await,
+        };
+        match call_result {
             Ok(result) => {
                 let elapsed = start.elapsed();
                 debug!(tool = %tool_name, duration_ms = elapsed.as_millis() as u64, "Tool call succeeded");
@@ -410,6 +437,15 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "attach" | "detach" => vec![MutationKind::AttachmentChanged],
         // Tracking tools update agent state
         "thinking" | "log_metrics" => vec![MutationKind::AgentChanged],
+        // Slim worker profile tools
+        "my_task" => vec![MutationKind::TaskChanged, MutationKind::AgentChanged],
+        "report" => vec![
+            MutationKind::TaskChanged,
+            MutationKind::AgentChanged,
+            MutationKind::AttachmentChanged,
+        ],
+        "files" => vec![MutationKind::FileMarkChanged],
+        "ask" => vec![MutationKind::TaskChanged, MutationKind::AttachmentChanged],
         // Read-only tools cause no mutations
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
@@ -419,6 +455,14 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         name if name.starts_with("get_skill") || name.starts_with("list_skills") => vec![],
         // Unknown tools -- conservatively notify nothing
         _ => vec![],
+    }
+}
+
+/// Convert CLI Profile to ToolProfile
+fn cli_profile_to_tool_profile(p: CliProfile) -> ToolProfile {
+    match p {
+        CliProfile::Full => ToolProfile::Full,
+        CliProfile::Worker => ToolProfile::Worker,
     }
 }
 
@@ -551,6 +595,7 @@ async fn main() -> Result<()> {
                 config_path_used,
                 cli.http,
                 cli.http_token,
+                cli_profile_to_tool_profile(cli.profile),
             )
             .await?;
         }
@@ -569,6 +614,7 @@ async fn main() -> Result<()> {
                     config_path_used,
                     cli.http,
                     cli.http_token,
+                    cli_profile_to_tool_profile(cli.profile),
                 )
                 .await?;
             } else {
@@ -831,6 +877,7 @@ async fn run_server(
     config_path_used: Option<String>,
     http_addr: Option<String>,
     http_token: Option<String>,
+    profile: ToolProfile,
 ) -> Result<()> {
     // Ensure directories exist
     config.ensure_db_dir()?;
@@ -940,6 +987,7 @@ async fn run_server(
         config.server.default_page_size,
         Arc::clone(&path_mapper),
         level_filter,
+        profile,
     );
 
     // Build the reload context with immutable state needed for config hot-reload
@@ -1027,17 +1075,112 @@ async fn require_bearer_token(
     }
 }
 
-/// Build the axum router for Streamable HTTP MCP (`/mcp`) and `/health`.
+/// Query parameters for `GET /api/wait` (lightweight HTTP long-poll for background-task waiters).
+#[derive(Debug, serde::Deserialize)]
+struct WaitQuery {
+    since_id: Option<i64>,
+    timeout_s: Option<i64>,
+    /// Comma-separated statuses (e.g. `completed,failed,consult` or `*`).
+    states: Option<String>,
+    /// Comma-separated task IDs.
+    task_ids: Option<String>,
+    /// Comma-separated worker IDs.
+    worker_ids: Option<String>,
+    include_stale: Option<bool>,
+    stale_timeout_s: Option<i64>,
+    include_phases: Option<bool>,
+    limit: Option<i64>,
+}
+
+fn split_csv(raw: Option<String>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+    })
+    .filter(|v| !v.is_empty())
+}
+
+async fn api_wait_handler(
+    State(server): State<TaskGraphServer>,
+    Query(q): Query<WaitQuery>,
+) -> Response {
+    let handler = server.tool_handler.load();
+    let mut args = serde_json::Map::new();
+    if let Some(v) = q.since_id {
+        args.insert("since_id".into(), json!(v));
+    }
+    if let Some(v) = q.timeout_s {
+        args.insert("timeout_s".into(), json!(v));
+    }
+    if let Some(v) = split_csv(q.states) {
+        args.insert("states".into(), json!(v));
+    }
+    if let Some(v) = split_csv(q.task_ids) {
+        args.insert("task_ids".into(), json!(v));
+    }
+    if let Some(v) = split_csv(q.worker_ids) {
+        args.insert("worker_ids".into(), json!(v));
+    }
+    if let Some(v) = q.include_stale {
+        args.insert("include_stale".into(), json!(v));
+    }
+    if let Some(v) = q.stale_timeout_s {
+        args.insert("stale_timeout_s".into(), json!(v));
+    }
+    if let Some(v) = q.include_phases {
+        args.insert("include_phases".into(), json!(v));
+    }
+    if let Some(v) = q.limit {
+        args.insert("limit".into(), json!(v));
+    }
+
+    let opts = event_tools::WaitOptions::from_args(
+        &Value::Object(args),
+        handler.config.states.disconnect_state.clone(),
+    );
+    match event_tools::wait_for_events_raw(
+        Arc::clone(&handler.db),
+        Arc::clone(&server.event_notify),
+        opts,
+    )
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Build the axum router for Streamable HTTP MCP (`/mcp`, `/mcp/worker`),
+/// `/api/wait`, and `/health`.
 fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Router {
-    let mcp_service = StreamableHttpService::new(
-        move || Ok(server.clone_for_session()),
+    let default_profile = server.profile;
+    let full_server = server.clone();
+    let mcp_full = StreamableHttpService::new(
+        move || Ok(full_server.clone_for_session(default_profile)),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default(),
     );
 
-    let mut mcp_router = Router::new().nest_service("/mcp", mcp_service);
+    let worker_server = server.clone();
+    let mcp_worker = StreamableHttpService::new(
+        move || Ok(worker_server.clone_for_session(ToolProfile::Worker)),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+
+    let mut protected = Router::new()
+        .route_service("/mcp", mcp_full)
+        .route_service("/mcp/worker", mcp_worker)
+        .route("/api/wait", get(api_wait_handler).with_state(server));
+
     if let Some(token) = http_token.filter(|t| !t.is_empty()) {
-        mcp_router = mcp_router.layer(middleware::from_fn_with_state(
+        protected = protected.layer(middleware::from_fn_with_state(
             Arc::new(token),
             require_bearer_token,
         ));
@@ -1051,7 +1194,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
 
     Router::new()
         .route("/health", get(|| async { "ok" }))
-        .merge(mcp_router)
+        .merge(protected)
         .layer(cors)
 }
 
@@ -1067,7 +1210,7 @@ async fn run_http_server(
     let bound = listener.local_addr()?;
 
     info!(
-        "Server ready, listening on http://{}/mcp (auth={})",
+        "Server ready on http://{} — /mcp (full), /mcp/worker (slim), /api/wait, /health (auth={})",
         bound,
         if auth_enabled { "bearer" } else { "none" }
     );

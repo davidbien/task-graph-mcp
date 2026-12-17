@@ -26,6 +26,16 @@ pub enum UiMode {
     Web,
 }
 
+/// MCP tool profile exposed to connected clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Profile {
+    /// Full coordinator toolset (default)
+    #[default]
+    Full,
+    /// Slim 4-tool worker profile (my_task, report, files, ask)
+    Worker,
+}
+
 /// Default port for the web dashboard.
 pub const DEFAULT_UI_PORT: u16 = 31994;
 
@@ -75,14 +85,18 @@ pub struct Cli {
     pub stdio: bool,
 
     /// Start MCP server over Streamable HTTP at the given address (default: 127.0.0.1:31995).
-    /// Exposes the MCP endpoint at `/mcp` and a health check at `/health`.
+    /// Exposes `/mcp` (full), `/mcp/worker` (slim 4-tool), `/api/wait`, and `/health`.
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = DEFAULT_HTTP_ADDR, global = true)]
     pub http: Option<String>,
 
-    /// Optional bearer token required in `Authorization: Bearer <token>` on `/mcp` requests.
+    /// Optional bearer token required in `Authorization: Bearer <token>` on `/mcp`, `/mcp/worker`, and `/api/wait`.
     /// Can also be supplied via the `TASK_GRAPH_TOKEN` environment variable.
     #[arg(long, value_name = "TOKEN", env = "TASK_GRAPH_TOKEN", global = true)]
     pub http_token: Option<String>,
+
+    /// Tool profile exposed over MCP: full (default) or worker (4 slim tools).
+    #[arg(long, value_enum, default_value_t = Profile::Full, global = true)]
+    pub profile: Profile,
 
     #[command(subcommand)]
     pub command: Option<Command>,

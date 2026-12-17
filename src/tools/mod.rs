@@ -17,9 +17,20 @@ pub mod search;
 pub mod skills;
 pub mod tasks;
 pub mod tracking;
+pub mod worker;
 pub mod workflows;
 
 pub use context::ToolContext;
+
+/// Tool exposure profile for an MCP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    /// Full coordinator toolset (default).
+    #[default]
+    Full,
+    /// Slim 4-tool worker profile (`my_task`, `report`, `files`, `ask`).
+    Worker,
+}
 
 use crate::config::{AppConfig, Prompts, ServerPaths, workflows::WorkflowsConfig};
 use crate::db::Database;
