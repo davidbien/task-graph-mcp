@@ -11,7 +11,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use clap::Parser;
 use rmcp::{
@@ -47,6 +47,7 @@ use task_graph_mcp::config::{
 };
 use task_graph_mcp::dashboard;
 use task_graph_mcp::db::Database;
+use task_graph_mcp::db::directives::DirectiveInput;
 use task_graph_mcp::db::export::ExportOptions;
 use task_graph_mcp::db::import::ImportMode;
 use task_graph_mcp::error::ToolError;
@@ -432,7 +433,9 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         // File coordination
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle
-        "connect" | "disconnect" | "cleanup_stale" => vec![MutationKind::AgentChanged],
+        "connect" | "disconnect" | "cleanup_stale" | "set_directive" => {
+            vec![MutationKind::AgentChanged]
+        }
         // Attachments
         "attach" | "detach" => vec![MutationKind::AttachmentChanged],
         // Tracking tools update agent state
@@ -450,7 +453,9 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
-        | "list_feedback" | "scan" | "status_summary" | "wait_for_events" => vec![],
+        | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives" => {
+            vec![]
+        }
         // Skills tools are read-only
         name if name.starts_with("get_skill") || name.starts_with("list_skills") => vec![],
         // Unknown tools -- conservatively notify nothing
@@ -1079,6 +1084,7 @@ async fn require_bearer_token(
 #[derive(Debug, serde::Deserialize)]
 struct WaitQuery {
     since_id: Option<i64>,
+    since_directive_id: Option<i64>,
     timeout_s: Option<i64>,
     /// Comma-separated statuses (e.g. `completed,failed,consult` or `*`).
     states: Option<String>,
@@ -1087,6 +1093,7 @@ struct WaitQuery {
     /// Comma-separated worker IDs.
     worker_ids: Option<String>,
     include_stale: Option<bool>,
+    include_directives: Option<bool>,
     stale_timeout_s: Option<i64>,
     include_phases: Option<bool>,
     limit: Option<i64>,
@@ -1111,6 +1118,9 @@ async fn api_wait_handler(
     if let Some(v) = q.since_id {
         args.insert("since_id".into(), json!(v));
     }
+    if let Some(v) = q.since_directive_id {
+        args.insert("since_directive_id".into(), json!(v));
+    }
     if let Some(v) = q.timeout_s {
         args.insert("timeout_s".into(), json!(v));
     }
@@ -1125,6 +1135,9 @@ async fn api_wait_handler(
     }
     if let Some(v) = q.include_stale {
         args.insert("include_stale".into(), json!(v));
+    }
+    if let Some(v) = q.include_directives {
+        args.insert("include_directives".into(), json!(v));
     }
     if let Some(v) = q.stale_timeout_s {
         args.insert("stale_timeout_s".into(), json!(v));
@@ -1156,8 +1169,89 @@ async fn api_wait_handler(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct DirectivesQuery {
+    target: Option<String>,
+    pool: Option<String>,
+    include_inactive: Option<bool>,
+}
+
+async fn api_list_directives(
+    State(server): State<TaskGraphServer>,
+    Query(q): Query<DirectivesQuery>,
+) -> Response {
+    let handler = server.tool_handler.load();
+    match handler.db.list_directives(
+        q.target.as_deref(),
+        q.pool.as_deref(),
+        q.include_inactive.unwrap_or(false),
+    ) {
+        Ok(list) => Json(json!({ "directives": list })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_set_directive(
+    State(server): State<TaskGraphServer>,
+    Json(input): Json<DirectiveInput>,
+) -> Response {
+    let handler = server.tool_handler.load();
+    match handler.db.set_directive(&input) {
+        Ok(Some(d)) => {
+            server.event_notify.notify_waiters();
+            Json(json!({ "ok": true, "directive": d })).into_response()
+        }
+        Ok(None) => {
+            server.event_notify.notify_waiters();
+            Json(json!({ "ok": true, "cleared": true })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum SyncDirectivesPayload {
+    /// Bare JSON array of directives.
+    List(Vec<DirectiveInput>),
+    /// Full `ai_memory/quota/status.json` (or `{ "directives": [...] }`).
+    Envelope { directives: Vec<DirectiveInput> },
+}
+
+async fn api_sync_directives(
+    State(server): State<TaskGraphServer>,
+    Json(payload): Json<SyncDirectivesPayload>,
+) -> Response {
+    let desired = match payload {
+        SyncDirectivesPayload::List(v) => v,
+        SyncDirectivesPayload::Envelope { directives } => directives,
+    };
+    let handler = server.tool_handler.load();
+    match handler.db.sync_directives(&desired) {
+        Ok(changed) => {
+            if changed > 0 {
+                server.event_notify.notify_waiters();
+            }
+            Json(json!({ "ok": true, "changed": changed })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Build the axum router for Streamable HTTP MCP (`/mcp`, `/mcp/worker`),
-/// `/api/wait`, and `/health`.
+/// `/api/wait`, `/api/directives`, and `/health`.
 fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Router {
     let default_profile = server.profile;
     let full_server = server.clone();
@@ -1177,7 +1271,13 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
     let mut protected = Router::new()
         .route_service("/mcp", mcp_full)
         .route_service("/mcp/worker", mcp_worker)
-        .route("/api/wait", get(api_wait_handler).with_state(server));
+        .route("/api/wait", get(api_wait_handler))
+        .route(
+            "/api/directives",
+            get(api_list_directives).post(api_set_directive),
+        )
+        .route("/api/directives/sync", post(api_sync_directives))
+        .with_state(server);
 
     if let Some(token) = http_token.filter(|t| !t.is_empty()) {
         protected = protected.layer(middleware::from_fn_with_state(
@@ -1210,7 +1310,7 @@ async fn run_http_server(
     let bound = listener.local_addr()?;
 
     info!(
-        "Server ready on http://{} — /mcp (full), /mcp/worker (slim), /api/wait, /health (auth={})",
+        "Server ready on http://{} — /mcp (full), /mcp/worker (slim), /api/wait, /api/directives, /health (auth={})",
         bound,
         if auth_enabled { "bearer" } else { "none" }
     );

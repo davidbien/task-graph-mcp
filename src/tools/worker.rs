@@ -81,15 +81,45 @@ pub fn get_tools() -> Vec<Tool> {
     ]
 }
 
-/// Dispatch one of the 4 slim worker tools.
+/// Dispatch one of the 4 slim worker tools, piggybacking any active directives
+/// matching the worker (omitted when none are active so normal calls cost 0 extra tokens).
 pub fn call_tool(handler: &ToolHandler, name: &str, args: Value) -> Result<Value> {
-    match name {
-        "my_task" => my_task(handler, args),
-        "report" => report(handler, args),
-        "files" => worker_files(handler, args),
-        "ask" => ask(handler, args),
-        _ => Err(ToolError::unknown_tool(name).into()),
+    let worker_id = get_string(&args, "worker_id");
+    let mut out = match name {
+        "my_task" => my_task(handler, args)?,
+        "report" => report(handler, args)?,
+        "files" => worker_files(handler, args)?,
+        "ask" => ask(handler, args)?,
+        _ => return Err(ToolError::unknown_tool(name).into()),
+    };
+
+    if let Some(wid) = worker_id
+        && let Ok(dirs) = handler.db.list_directives(Some(&wid), None, false)
+        && !dirs.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        let compact: Vec<Value> = dirs
+            .into_iter()
+            .map(|d| {
+                let mut m = Map::new();
+                m.insert("action".into(), Value::String(d.action));
+                m.insert("pool".into(), Value::String(d.pool));
+                if let Some(r) = d.reason {
+                    m.insert("reason".into(), Value::String(r));
+                }
+                if let Some(u) = d.until {
+                    m.insert("until".into(), Value::String(u));
+                }
+                if let Some(to) = d.switch_to {
+                    m.insert("to".into(), Value::String(to));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        obj.insert("directives".into(), Value::Array(compact));
     }
+
+    Ok(out)
 }
 
 /// Ensure `worker_id` is registered and its heartbeat is fresh.

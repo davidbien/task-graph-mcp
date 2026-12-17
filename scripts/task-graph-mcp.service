@@ -1,0 +1,22 @@
+[Unit]
+Description=Task Graph MCP Server (Streamable HTTP)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set TASK_GRAPH_TOKEN in ~/.config/task-graph-mcp.env to enable bearer auth:
+#   TASK_GRAPH_TOKEN=your-secret-token
+EnvironmentFile=-%h/.config/task-graph-mcp.env
+ExecStart=/data/dv/task-graph-mcp/target/release/task-graph-mcp \
+  --http 0.0.0.0:31995 \
+  --ui web \
+  --ui-port 31994 \
+  -d %h/.local/share/task-graph-mcp/tasks.db \
+  -m %h/.local/share/task-graph-mcp/media \
+  --log-dir %h/.local/share/task-graph-mcp/logs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

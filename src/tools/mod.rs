@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod claiming;
 pub mod context;
 pub mod deps;
+pub mod directives;
 pub mod events;
 pub mod feedback;
 pub mod files;
@@ -201,6 +202,9 @@ impl ToolHandler {
 
         // Event long-poll tool
         tools.extend(events::get_tools());
+
+        // Quota/coordination directive tools
+        tools.extend(directives::get_tools());
 
         tools
     }
@@ -442,6 +446,10 @@ impl ToolHandler {
                 )
                 .await,
             ),
+
+            // Directive tools
+            "set_directive" => json(directives::set_directive(&self.db, arguments)),
+            "list_directives" => json(directives::list_directives(&self.db, arguments)),
 
             // Feedback tools (gated by config)
             "give_feedback" | "list_feedback" if !self.config.feedback.enabled => {

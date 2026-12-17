@@ -6,6 +6,7 @@
 
 use super::{get_bool, get_i64, get_string_array, make_tool};
 use crate::db::Database;
+use crate::db::directives::Directive;
 use crate::types::TaskSequenceEvent;
 use anyhow::Result;
 use rmcp::model::Tool;
@@ -32,12 +33,14 @@ const COMMIT_MAX_CHARS: usize = 12;
 #[derive(Debug, Clone)]
 pub struct WaitOptions {
     pub since_id: Option<i64>,
+    pub since_directive_id: Option<i64>,
     pub timeout_s: u64,
     pub states: Option<HashSet<String>>,
     pub match_all_states: bool,
     pub task_ids: Option<HashSet<String>>,
     pub worker_ids: Option<HashSet<String>>,
     pub include_stale: bool,
+    pub include_directives: bool,
     pub stale_timeout_s: i64,
     pub include_phases: bool,
     pub limit: usize,
@@ -47,6 +50,7 @@ pub struct WaitOptions {
 impl WaitOptions {
     pub fn from_args(args: &Value, disconnect_state: String) -> Self {
         let since_id = get_i64(args, "since_id").filter(|&id| id >= 0);
+        let since_directive_id = get_i64(args, "since_directive_id").filter(|&id| id >= 0);
         let timeout_s = get_i64(args, "timeout_s")
             .map(|t| t.clamp(0, MAX_TIMEOUT_S as i64) as u64)
             .unwrap_or(DEFAULT_TIMEOUT_S);
@@ -69,6 +73,7 @@ impl WaitOptions {
             .map(|v| v.into_iter().collect());
 
         let include_stale = get_bool(args, "include_stale").unwrap_or(true);
+        let include_directives = get_bool(args, "include_directives").unwrap_or(true);
         let stale_timeout_s = get_i64(args, "stale_timeout_s")
             .filter(|&t| t >= 0)
             .unwrap_or(DEFAULT_STALE_TIMEOUT_S);
@@ -79,12 +84,14 @@ impl WaitOptions {
 
         Self {
             since_id,
+            since_directive_id,
             timeout_s,
             states,
             match_all_states,
             task_ids,
             worker_ids,
             include_stale,
+            include_directives,
             stale_timeout_s,
             include_phases,
             limit,
@@ -102,6 +109,10 @@ pub fn get_tools() -> Vec<Tool> {
             "since_id": {
                 "type": "integer",
                 "description": "Sequence cursor from the previous call. Omit to wait only for new events starting from now."
+            },
+            "since_directive_id": {
+                "type": "integer",
+                "description": "Directive cursor from the previous call. Omit to wait only for new directives starting from now."
             },
             "timeout_s": {
                 "type": "integer",
@@ -125,6 +136,10 @@ pub fn get_tools() -> Vec<Tool> {
             "include_stale": {
                 "type": "boolean",
                 "description": "Emit events when stale workers are evicted or tasks are stale-released (default true)."
+            },
+            "include_directives": {
+                "type": "boolean",
+                "description": "Emit events when new quota/coordination directives are issued (default true)."
             },
             "stale_timeout_s": {
                 "type": "integer",
@@ -170,6 +185,16 @@ pub async fn wait_for_events_raw(
         }
     };
 
+    let mut directive_cursor = match opts.since_directive_id {
+        Some(id) => id,
+        None => {
+            let db_clone = Arc::clone(&db);
+            tokio::task::spawn_blocking(move || db_clone.get_max_directive_id())
+                .await
+                .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??
+        }
+    };
+
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
     let mut last_stale_check: Option<Instant> = None;
 
@@ -191,18 +216,27 @@ pub async fn wait_for_events_raw(
         let db_clone = Arc::clone(&db);
         let opts_clone = opts.clone();
         let current_cursor = cursor;
+        let current_dir_cursor = directive_cursor;
 
-        let (new_cursor, lines) = tokio::task::spawn_blocking(move || {
-            collect_events(&db_clone, current_cursor, &opts_clone, do_stale_check)
+        let (new_cursor, new_dir_cursor, lines) = tokio::task::spawn_blocking(move || {
+            collect_events(
+                &db_clone,
+                current_cursor,
+                current_dir_cursor,
+                &opts_clone,
+                do_stale_check,
+            )
         })
         .await
         .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??;
 
         cursor = new_cursor;
+        directive_cursor = new_dir_cursor;
 
         if !lines.is_empty() {
             return Ok(json!({
                 "cursor": cursor,
+                "directive_cursor": directive_cursor,
                 "events": lines,
                 "timed_out": false
             }));
@@ -212,6 +246,7 @@ pub async fn wait_for_events_raw(
         if remaining.is_zero() {
             return Ok(json!({
                 "cursor": cursor,
+                "directive_cursor": directive_cursor,
                 "events": [],
                 "timed_out": true
             }));
@@ -228,9 +263,10 @@ pub async fn wait_for_events_raw(
 fn collect_events(
     db: &Database,
     mut cursor: i64,
+    mut directive_cursor: i64,
     opts: &WaitOptions,
     do_stale_check: bool,
-) -> Result<(i64, Vec<String>)> {
+) -> Result<(i64, i64, Vec<String>)> {
     let mut idle_stale_lines = Vec::new();
 
     if do_stale_check
@@ -264,12 +300,29 @@ fn collect_events(
             if matches_event(&row, resolved_worker.as_deref(), opts) {
                 lines.push(format_event(db, &row, resolved_worker.as_deref()));
                 if lines.len() >= opts.limit {
-                    return Ok((cursor, lines));
+                    return Ok((cursor, directive_cursor, lines));
                 }
             }
         }
         if fetched < fetch_batch {
             break;
+        }
+    }
+
+    if opts.include_directives {
+        for d in db.get_active_directives_since(directive_cursor)? {
+            directive_cursor = d.id;
+            let target_matches = d.target == "*"
+                || opts
+                    .worker_ids
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&d.target));
+            if target_matches {
+                lines.push(format_directive(&d));
+                if lines.len() >= opts.limit {
+                    return Ok((cursor, directive_cursor, lines));
+                }
+            }
         }
     }
 
@@ -280,7 +333,30 @@ fn collect_events(
         lines.push(stale_line);
     }
 
-    Ok((cursor, lines))
+    Ok((cursor, directive_cursor, lines))
+}
+
+fn format_directive(d: &Directive) -> String {
+    let mut line = format!(
+        "[D#{}] directive {} pool={} target={}",
+        d.id, d.action, d.pool, d.target
+    );
+    if let Some(ref to) = d.switch_to {
+        line.push_str(" to=");
+        line.push_str(to);
+    }
+    if let Some(ref until) = d.until {
+        line.push_str(" until=");
+        line.push_str(until);
+    }
+    if let Some(ref reason) = d.reason {
+        let short = first_line_truncated(reason, REASON_MAX_CHARS);
+        if !short.is_empty() {
+            line.push_str(" — ");
+            line.push_str(&short);
+        }
+    }
+    line
 }
 
 fn resolve_worker(db: &Database, ev: &TaskSequenceEvent) -> Option<String> {
