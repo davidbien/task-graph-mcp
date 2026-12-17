@@ -423,4 +423,71 @@ impl Database {
             })
         })
     }
+
+    /// Return the highest `task_sequence.id`, or 0 if the table is empty.
+    pub fn get_max_sequence_id(&self) -> Result<i64> {
+        self.with_conn(|conn| {
+            let max_id: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM task_sequence", [], |r| {
+                    r.get(0)
+                })?;
+            Ok(max_id)
+        })
+    }
+
+    /// Return `task_sequence` rows strictly after `since_id`, ordered ascending.
+    pub fn get_sequence_events_since(
+        &self,
+        since_id: i64,
+        limit: i64,
+    ) -> Result<Vec<TaskSequenceEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, worker_id, status, phase, reason, timestamp, end_timestamp, concurrency
+                 FROM task_sequence
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+
+            let events = stmt
+                .query_map(params![since_id, limit], |row| {
+                    Ok(TaskSequenceEvent {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        worker_id: row.get(2)?,
+                        status: row.get(3)?,
+                        phase: row.get(4)?,
+                        reason: row.get(5)?,
+                        timestamp: row.get(6)?,
+                        end_timestamp: row.get(7)?,
+                        concurrency: row.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(events)
+        })
+    }
+
+    /// Return the most recent non-null `worker_id` recorded for `task_id` before `before_id`.
+    /// Useful when a terminal transition clears `new_owner` to `NULL` in `task_sequence`.
+    pub fn get_previous_worker_for_task(
+        &self,
+        task_id: &str,
+        before_id: i64,
+    ) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            let wid = conn
+                .query_row(
+                    "SELECT worker_id FROM task_sequence
+                     WHERE task_id = ?1 AND id < ?2 AND worker_id IS NOT NULL
+                     ORDER BY id DESC LIMIT 1",
+                    params![task_id, before_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            Ok(wid)
+        })
+    }
 }

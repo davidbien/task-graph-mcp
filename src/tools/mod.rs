@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod claiming;
 pub mod context;
 pub mod deps;
+pub mod events;
 pub mod feedback;
 pub mod files;
 pub mod gates;
@@ -29,6 +30,7 @@ use rmcp::model::Tool;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 /// Tool handler that processes MCP tool calls.
 pub struct ToolHandler {
@@ -42,6 +44,8 @@ pub struct ToolHandler {
     pub default_format: OutputFormat,
     pub default_page_size: i32,
     pub path_mapper: Arc<crate::paths::PathMapper>,
+    /// Shared wakeup signal for `wait_for_events` long-pollers.
+    pub event_notify: Arc<Notify>,
 }
 
 impl ToolHandler {
@@ -67,7 +71,15 @@ impl ToolHandler {
             default_format,
             default_page_size,
             path_mapper,
+            event_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Attach a shared `Notify` handle so mutations wake `wait_for_events` waiters
+    /// across handler reloads and sessions.
+    pub fn with_event_notify(mut self, event_notify: Arc<Notify>) -> Self {
+        self.event_notify = event_notify;
+        self
     }
 
     /// Get the workflow config for a worker.
@@ -175,6 +187,9 @@ impl ToolHandler {
         if self.config.feedback.enabled {
             tools.extend(feedback::get_tools());
         }
+
+        // Event long-poll tool
+        tools.extend(events::get_tools());
 
         tools
     }
@@ -406,6 +421,16 @@ impl ToolHandler {
 
             // Workflow discovery tools (no connection required)
             "list_workflows" => json(workflows::list_workflows(&self.config.workflows)),
+
+            "wait_for_events" => json(
+                events::wait_for_events(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.event_notify),
+                    self.config.states.disconnect_state.clone(),
+                    arguments,
+                )
+                .await,
+            ),
 
             // Feedback tools (gated by config)
             "give_feedback" | "list_feedback" if !self.config.feedback.enabled => {

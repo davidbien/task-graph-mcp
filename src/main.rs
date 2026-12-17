@@ -57,6 +57,7 @@ use task_graph_mcp::logging::{LogLevelFilter, Logger};
 use task_graph_mcp::resources::ResourceHandler;
 use task_graph_mcp::subscriptions::{MutationKind, SubscriptionManager};
 use task_graph_mcp::tools::{ToolContext, ToolHandler};
+use tokio::sync::Notify;
 use tracing::{Level, debug, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
@@ -88,6 +89,8 @@ struct TaskGraphServer {
     /// Tracks which resource URIs the client has subscribed to for update
     /// notifications, enabling interrupt-style coordination instead of polling.
     subscriptions: Arc<SubscriptionManager>,
+    /// Broadcast wakeup signal for in-process `wait_for_events` callers.
+    event_notify: Arc<Notify>,
 }
 
 impl TaskGraphServer {
@@ -104,17 +107,21 @@ impl TaskGraphServer {
         path_mapper: Arc<task_graph_mcp::paths::PathMapper>,
         level_filter: Arc<LogLevelFilter>,
     ) -> Self {
-        let tool_handler = Arc::new(ToolHandler::new(
-            Arc::clone(&db),
-            media_dir,
-            skills_dir.clone(),
-            server_paths,
-            Arc::clone(&prompts),
-            app_config.clone(),
-            default_format,
-            default_page_size,
-            path_mapper,
-        ));
+        let event_notify = Arc::new(Notify::new());
+        let tool_handler = Arc::new(
+            ToolHandler::new(
+                Arc::clone(&db),
+                media_dir,
+                skills_dir.clone(),
+                server_paths,
+                Arc::clone(&prompts),
+                app_config.clone(),
+                default_format,
+                default_page_size,
+                path_mapper,
+            )
+            .with_event_notify(Arc::clone(&event_notify)),
+        );
         // Auto-discover docs directory
         let docs_dir = discover_docs_dir();
         let mut resource_handler = ResourceHandler::new(db, app_config).with_skills_dir(skills_dir);
@@ -129,6 +136,7 @@ impl TaskGraphServer {
             prompts: Arc::new(ArcSwap::from(prompts)),
             level_filter,
             subscriptions: Arc::new(SubscriptionManager::new()),
+            event_notify,
         }
     }
 
@@ -255,12 +263,12 @@ impl ServerHandler for TaskGraphServer {
                 let elapsed = start.elapsed();
                 debug!(tool = %tool_name, duration_ms = elapsed.as_millis() as u64, "Tool call succeeded");
 
-                // Notify subscribed resources about mutations from this tool call.
-                // Only send notifications if the client has any active subscriptions
-                // to avoid unnecessary work.
-                if self.subscriptions.has_subscriptions() {
-                    let mutations = mutations_for_tool(&tool_name);
-                    if !mutations.is_empty() {
+                // Wake any in-process wait_for_events callers and notify subscribed
+                // resources about mutations from this tool call.
+                let mutations = mutations_for_tool(&tool_name);
+                if !mutations.is_empty() {
+                    self.event_notify.notify_waiters();
+                    if self.subscriptions.has_subscriptions() {
                         let affected = self.subscriptions.affected_subscriptions(&mutations);
                         if !affected.is_empty() {
                             let peer = context.peer.clone();
@@ -383,7 +391,7 @@ impl ServerHandler for TaskGraphServer {
 fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
     match tool_name {
         // Task mutations
-        "create" | "create_tree" | "delete" | "rename" | "scan" => {
+        "create" | "create_tree" | "delete" | "rename" | "bulk_update" => {
             vec![MutationKind::TaskChanged]
         }
         // Update can change status, which affects claimed/ready/blocked views
@@ -406,7 +414,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
-        | "list_feedback" => vec![],
+        | "list_feedback" | "scan" | "status_summary" | "wait_for_events" => vec![],
         // Skills tools are read-only
         name if name.starts_with("get_skill") || name.starts_with("list_skills") => vec![],
         // Unknown tools -- conservatively notify nothing
@@ -769,18 +777,21 @@ fn reload_config(server: &TaskGraphServer, reload_ctx: &ReloadContext) {
         feedback_config,
     );
 
-    // Build new ToolHandler
-    let new_tool_handler = Arc::new(ToolHandler::new(
-        Arc::clone(&reload_ctx.db),
-        reload_ctx.media_dir.clone(),
-        reload_ctx.skills_dir.clone(),
-        Arc::clone(&reload_ctx.server_paths),
-        Arc::clone(&prompts),
-        app_config.clone(),
-        reload_ctx.default_format,
-        reload_ctx.default_page_size,
-        Arc::clone(&reload_ctx.path_mapper),
-    ));
+    // Build new ToolHandler (preserving shared event_notify handle)
+    let new_tool_handler = Arc::new(
+        ToolHandler::new(
+            Arc::clone(&reload_ctx.db),
+            reload_ctx.media_dir.clone(),
+            reload_ctx.skills_dir.clone(),
+            Arc::clone(&reload_ctx.server_paths),
+            Arc::clone(&prompts),
+            app_config.clone(),
+            reload_ctx.default_format,
+            reload_ctx.default_page_size,
+            Arc::clone(&reload_ctx.path_mapper),
+        )
+        .with_event_notify(Arc::clone(&server.event_notify)),
+    );
 
     // Build new ResourceHandler
     let docs_dir = discover_docs_dir();
