@@ -126,6 +126,14 @@ pub struct DashboardWorker {
     pub id: String,
     pub current_thought: Option<String>,
     pub claim_count: i32,
+    pub is_coordinator: bool,
+    pub model_kind: Option<String>,
+    pub effort: Option<String>,
+    pub worktree_id: Option<String>,
+    pub is_worktree_active: bool,
+    pub active_task_id: Option<String>,
+    pub active_task_title: Option<String>,
+    pub active_task_status: Option<String>,
 }
 
 /// Extended task info for worker detail view.
@@ -216,19 +224,42 @@ impl Database {
 
             let mut stmt = conn.prepare(
                 "SELECT w.id,
-                        (SELECT current_thought FROM tasks WHERE worker_id = w.id AND status = 'working' AND current_thought IS NOT NULL LIMIT 1),
-                        (SELECT COUNT(*) FROM tasks WHERE worker_id = w.id AND status = 'working')
+                        (SELECT current_thought FROM tasks WHERE worker_id = w.id AND status = 'working' AND deleted_at IS NULL AND current_thought IS NOT NULL LIMIT 1),
+                        (SELECT COUNT(*) FROM tasks WHERE worker_id = w.id AND status = 'working' AND deleted_at IS NULL),
+                        CASE WHEN w.tags IS NOT NULL AND TRIM(w.tags) != ''
+                             THEN EXISTS (SELECT 1 FROM json_each(w.tags) WHERE value = 'coordinator')
+                             ELSE 0 END,
+                        w.model_kind,
+                        w.effort,
+                        w.worktree_id,
+                        (w.worktree_id IS NOT NULL AND wt.active_worker_id = w.id),
+                        (SELECT id FROM tasks WHERE worker_id = w.id AND status IN ('working', 'assigned') AND deleted_at IS NULL
+                         ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1),
+                        (SELECT title FROM tasks WHERE worker_id = w.id AND status IN ('working', 'assigned') AND deleted_at IS NULL
+                         ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1),
+                        (SELECT status FROM tasks WHERE worker_id = w.id AND status IN ('working', 'assigned') AND deleted_at IS NULL
+                         ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1)
                  FROM workers w
+                 LEFT JOIN worktrees wt ON wt.id = w.worktree_id
                  WHERE w.last_heartbeat > ?1
-                 ORDER BY w.last_heartbeat DESC"
+                 ORDER BY w.id ASC",
             )?;
 
             let workers = stmt
                 .query_map(params![cutoff], |row| {
-                    let id: String = row.get(0)?;
-                    let current_thought: Option<String> = row.get(1)?;
-                    let claim_count: i32 = row.get(2)?;
-                    Ok(DashboardWorker { id, current_thought, claim_count })
+                    Ok(DashboardWorker {
+                        id: row.get(0)?,
+                        current_thought: row.get(1)?,
+                        claim_count: row.get(2)?,
+                        is_coordinator: row.get::<_, i64>(3)? != 0,
+                        model_kind: row.get(4)?,
+                        effort: row.get(5)?,
+                        worktree_id: row.get(6)?,
+                        is_worktree_active: row.get::<_, i64>(7)? != 0,
+                        active_task_id: row.get(8)?,
+                        active_task_title: row.get(9)?,
+                        active_task_status: row.get(10)?,
+                    })
                 })?
                 .filter_map(|r| r.ok())
                 .collect();

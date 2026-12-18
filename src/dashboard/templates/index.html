@@ -259,7 +259,49 @@
         }
         
         .status-dot.online { background-color: var(--success); }
+        .status-dot.assigned { background-color: var(--info); }
         .status-dot.offline { background-color: var(--text-secondary); }
+
+        .coord-row {
+            background-color: rgba(15, 52, 96, 0.55);
+        }
+        .worker-indent {
+            padding-left: 1.75rem;
+        }
+        .worker-row.is-idle td {
+            color: var(--text-secondary);
+        }
+        .worker-row.is-working td:nth-child(2) {
+            color: var(--success);
+            font-weight: 500;
+        }
+        .project-pill {
+            display: inline-block;
+            font-size: 0.72rem;
+            padding: 0.08rem 0.4rem;
+            margin-left: 0.35rem;
+            border-radius: 999px;
+            background-color: var(--bg-tertiary);
+            color: var(--text-secondary);
+            vertical-align: middle;
+        }
+        .lease-badge {
+            display: inline-block;
+            font-size: 0.72rem;
+            padding: 0.08rem 0.4rem;
+            border-radius: 0.25rem;
+        }
+        .lease-badge.active {
+            background-color: rgba(74, 222, 128, 0.16);
+            color: var(--success);
+        }
+        .lease-badge.standby {
+            background-color: rgba(160, 160, 160, 0.14);
+            color: var(--text-secondary);
+        }
+        .muted {
+            color: var(--text-secondary);
+        }
     </style>
 </head>
 <body>

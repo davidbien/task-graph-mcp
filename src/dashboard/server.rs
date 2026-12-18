@@ -153,28 +153,164 @@ async fn api_recent_tasks(State(state): State<DashboardServer>) -> Html<String> 
 }
 
 /// Active workers API endpoint for htmx - returns HTML fragment.
-async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
-    let workers = state.db().get_active_workers().unwrap_or_default();
+/// Extract the project suffix of a seat name (`<worker>-<station>-<project>` -> `<project>`).
+fn seat_project(seat_id: &str) -> &str {
+    seat_id.rsplit_once('-').map(|(_, p)| p).unwrap_or(seat_id)
+}
 
+fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> String {
+    let mut working = 0usize;
+    let mut assigned = 0usize;
+    let mut idle = 0usize;
+    for w in members {
+        match w.active_task_status.as_deref() {
+            Some("working") => working += 1,
+            Some("assigned") => assigned += 1,
+            _ => idle += 1,
+        }
+    }
+    if assigned > 0 {
+        format!("{working} working / {assigned} assigned / {idle} idle")
+    } else {
+        format!("{working} working / {idle} idle")
+    }
+}
+
+fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker]) -> String {
     if workers.is_empty() {
-        return Html(r#"<div class="empty-state">No active workers</div>"#.to_string());
+        return r#"<div class="empty-state">No active workers</div>"#.to_string();
     }
 
+    let mut coords_by_proj: std::collections::BTreeMap<
+        &str,
+        Vec<&crate::db::dashboard::DashboardWorker>,
+    > = std::collections::BTreeMap::new();
+    let mut seats_by_proj: std::collections::BTreeMap<
+        &str,
+        Vec<&crate::db::dashboard::DashboardWorker>,
+    > = std::collections::BTreeMap::new();
+
+    for w in workers {
+        let proj = seat_project(&w.id);
+        if w.is_coordinator {
+            coords_by_proj.entry(proj).or_default().push(w);
+        } else {
+            seats_by_proj.entry(proj).or_default().push(w);
+        }
+    }
+
+    let dash = || r#"<span class="muted">-</span>"#.to_string();
     let mut html = String::from(
-        "<table><thead><tr><th>Worker</th><th>Status</th><th>Claims</th></tr></thead><tbody>",
+        "<table><thead><tr><th>Seat</th><th>State</th><th>Model</th><th>Effort</th><th>Lease</th></tr></thead><tbody>",
     );
 
-    for worker in workers {
-        html.push_str(&format!(
-            r#"<tr><td><div class="worker-status"><span class="status-dot online"></span>{}</div></td><td>{}</td><td>{}</td></tr>"#,
-            html_escape(&worker.id),
-            worker.current_thought.as_deref().unwrap_or("idle"),
-            worker.claim_count
+    let append_worker_row = |out: &mut String, w: &crate::db::dashboard::DashboardWorker| {
+        let (dot_class, row_class, state_text) = match (
+            w.active_task_status.as_deref(),
+            w.active_task_id.as_deref(),
+            w.active_task_title.as_deref(),
+        ) {
+            (Some("working"), Some(tid), Some(title)) if !title.trim().is_empty() => (
+                "online",
+                "is-working",
+                format!("working {}: {}", html_escape(tid), html_escape(title)),
+            ),
+            (Some("working"), Some(tid), _) => (
+                "online",
+                "is-working",
+                format!("working {}", html_escape(tid)),
+            ),
+            (Some("assigned"), Some(tid), _) => (
+                "assigned",
+                "is-assigned",
+                format!("assigned {}", html_escape(tid)),
+            ),
+            _ => ("offline", "is-idle", "idle".to_string()),
+        };
+        let model_html = w
+            .model_kind
+            .as_deref()
+            .map(html_escape)
+            .unwrap_or_else(dash);
+        let effort_html = w.effort.as_deref().map(html_escape).unwrap_or_else(dash);
+        let lease_html = if w.worktree_id.is_some() {
+            if w.is_worktree_active {
+                r#"<span class="lease-badge active">active</span>"#.to_string()
+            } else {
+                r#"<span class="lease-badge standby">standby</span>"#.to_string()
+            }
+        } else {
+            dash()
+        };
+        out.push_str(&format!(
+            r#"<tr class="worker-row {row_class}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
+            html_escape(&w.id),
         ));
+    };
+
+    // 1. Projects with one or more active coordinators (alphabetical by project).
+    for (proj, mut coords) in coords_by_proj {
+        coords.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut members = seats_by_proj.remove(proj).unwrap_or_default();
+        members.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let names_html = coords
+            .iter()
+            .map(|c| html_escape(&c.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let models: Vec<String> = coords
+            .iter()
+            .filter_map(|c| c.model_kind.as_deref())
+            .map(html_escape)
+            .collect();
+        let efforts: Vec<String> = coords
+            .iter()
+            .filter_map(|c| c.effort.as_deref())
+            .map(html_escape)
+            .collect();
+        let model_html = if models.is_empty() {
+            dash()
+        } else {
+            models.join(", ")
+        };
+        let effort_html = if efforts.is_empty() {
+            dash()
+        } else {
+            efforts.join(", ")
+        };
+        let summary = format_worker_counts(&members);
+        let proj_html = html_escape(proj);
+
+        html.push_str(&format!(
+            r#"<tr class="coord-row"><td><strong>{names_html}</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{model_html}</td><td>{effort_html}</td><td><span class="muted">coord</span></td></tr>"#
+        ));
+        for w in &members {
+            append_worker_row(&mut html, w);
+        }
+    }
+
+    // 2. Remaining projects with no active coordinator (last, alphabetical by project).
+    for (proj, mut members) in seats_by_proj {
+        members.sort_by(|a, b| a.id.cmp(&b.id));
+        let summary = format_worker_counts(&members);
+        let proj_html = html_escape(proj);
+        let d = dash();
+        html.push_str(&format!(
+            r#"<tr class="coord-row orphan-row"><td><strong>No coordinator</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>"#
+        ));
+        for w in &members {
+            append_worker_row(&mut html, w);
+        }
     }
 
     html.push_str("</tbody></table>");
-    Html(html)
+    html
+}
+
+async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
+    let workers = state.db().get_active_workers().unwrap_or_default();
+    Html(render_active_workers_html(&workers))
 }
 
 /// Format milliseconds as human-readable time ago string.
@@ -2977,5 +3113,134 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("healthy"));
         assert!(json.contains("0.1.0"));
+    }
+
+    #[tokio::test]
+    async fn test_active_workers_grouped_by_coordinator() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let ids_cfg = crate::config::IdsConfig::default();
+        let states_cfg = Arc::new(StatesConfig::default());
+
+        // Coordinators: two on `alpha`, one on `beta`.
+        for (id, model, effort) in [
+            ("orc1-linux-alpha", "claude-opus", "high"),
+            ("orc2-linux-alpha", "gemini-neon", "medium"),
+            ("orc-linux-beta", "claude-opus", "low"),
+        ] {
+            db.register_worker(
+                Some(id.to_string()),
+                vec!["coordinator".to_string()],
+                true,
+                &ids_cfg,
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+            db.set_worker_profile(id, Some(model), Some(effort))
+                .unwrap();
+        }
+
+        // Workers on `alpha`: w1 working (active on worktree), w2 idle (standby), w3 assigned.
+        for (id, wt_active) in [
+            ("w1-linux-alpha", Some(true)),
+            ("w2-linux-alpha", Some(false)),
+        ] {
+            db.bind_worktree(&crate::db::worktrees::BindWorktreeInput {
+                worker_id: id.to_string(),
+                worktree: Some("vengeance:/data/dv/alpha".to_string()),
+                machine: None,
+                path: None,
+                project: Some("alpha".to_string()),
+                pool: Some("claude".to_string()),
+                model_kind: Some("claude-opus".to_string()),
+                effort: None,
+                make_active: wt_active,
+            })
+            .unwrap();
+        }
+        db.set_worker_profile("w1-linux-alpha", None, Some("high"))
+            .unwrap();
+        db.register_worker(
+            Some("w3-linux-alpha".to_string()),
+            vec![],
+            true,
+            &ids_cfg,
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        // Worker on `beta` (idle) and orphan worker on `solo` (idle, no coordinator).
+        for id in ["w1-linux-beta", "stray-linux-solo"] {
+            db.register_worker(
+                Some(id.to_string()),
+                vec![],
+                true,
+                &ids_cfg,
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+
+        // Tasks: T-1 working by w1-linux-alpha, T-2 assigned to w3-linux-alpha.
+        db.with_conn(|conn| {
+            let now = crate::db::now_ms();
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, worker_id, priority, created_at, updated_at)
+                 VALUES ('T-1', 'Build widget', 'working', 'w1-linux-alpha', 5, ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, worker_id, priority, created_at, updated_at)
+                 VALUES ('T-2', 'Queued item', 'assigned', 'w3-linux-alpha', 5, ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let server = DashboardServer::new(Arc::clone(&db), 0, states_cfg);
+        let html = api_active_workers(State(server)).await.0;
+        println!("=== ACTIVE WORKERS HTML ===\n{}\n=== END ===", html);
+
+        // Two coordinators on `alpha` appear in order, before `beta`, before `No coordinator`.
+        let pos_alpha = html
+            .find("orc1-linux-alpha")
+            .expect("missing orc1-linux-alpha");
+        let pos_alpha2 = html
+            .find("orc2-linux-alpha")
+            .expect("missing orc2-linux-alpha");
+        let pos_w1_a = html.find("w1-linux-alpha").expect("missing w1-linux-alpha");
+        let pos_beta = html.find("orc-linux-beta").expect("missing orc-linux-beta");
+        let pos_w1_b = html.find("w1-linux-beta").expect("missing w1-linux-beta");
+        let pos_orphan_hdr = html
+            .find("No coordinator")
+            .expect("missing No coordinator group");
+        let pos_stray = html
+            .find("stray-linux-solo")
+            .expect("missing stray-linux-solo");
+
+        assert!(pos_alpha < pos_alpha2 && pos_alpha2 < pos_w1_a);
+        assert!(pos_w1_a < pos_beta && pos_beta < pos_w1_b);
+        assert!(pos_w1_b < pos_orphan_hdr && pos_orphan_hdr < pos_stray);
+
+        // States, model/effort, worktree roles, and coordinator counts.
+        assert!(html.contains("working T-1: Build widget"), "html={}", html);
+        assert!(html.contains("assigned T-2"), "html={}", html);
+        assert!(html.contains("idle"), "html={}", html);
+        assert!(html.contains("claude-opus"), "html={}", html);
+        assert!(html.contains("high"), "html={}", html);
+        assert!(html.contains("active"), "html={}", html);
+        assert!(html.contains("standby"), "html={}", html);
+        assert!(
+            html.contains("1 working / 1 assigned / 1 idle"),
+            "html={}",
+            html
+        );
+        assert!(html.contains("0 working / 1 idle"), "html={}", html);
     }
 }
