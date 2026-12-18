@@ -7,7 +7,7 @@ use axum::{
     Router,
     extract::{Form, Path, Query, State},
     response::{Html, IntoResponse, Json, Redirect},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1824,6 +1824,51 @@ async fn api_finding_grade(
     }
 }
 
+/// Scheduled notices page ( S1 ): list and cancel scheduled notices.
+async fn notices_page() -> Html<&'static str> {
+    Html(templates::NOTICES_TEMPLATE)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ScheduledNoticesQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+/// `GET /api/notices/scheduled`: notices still to go out, soonest first ( `?all=true`: sent and cancelled too ).
+async fn api_list_scheduled_notices(
+    State(state): State<DashboardServer>,
+    Query(q): Query<ScheduledNoticesQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.db().list_scheduled_notices(q.all) {
+        Ok(rows) => {
+            axum::Json(serde_json::json!({ "notices": rows, "count": rows.len() })).into_response()
+        }
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `DELETE /api/notices/scheduled/{id}`: cancel a notice still to go out.
+async fn api_cancel_scheduled_notice(
+    State(state): State<DashboardServer>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.db().cancel_scheduled_notice(id) {
+        Ok(n) => axum::Json(serde_json::json!({ "ok": true, "cancelled": n })).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn file_marks_page() -> Html<&'static str> {
     Html(templates::FILE_MARKS_TEMPLATE)
 }
@@ -2937,6 +2982,12 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/findings", get(findings_page))
         .route("/api/findings", get(api_findings))
         .route("/api/findings/{task_id}/grade", post(api_finding_grade))
+        .route("/notices", get(notices_page))
+        .route("/api/notices/scheduled", get(api_list_scheduled_notices))
+        .route(
+            "/api/notices/scheduled/{id}",
+            delete(api_cancel_scheduled_notice),
+        )
         .route("/metrics", get(metrics_page))
         .route("/quota", get(quota_page))
         .route("/api/quota/series", get(api_quota_series))
@@ -3471,5 +3522,147 @@ mod tests {
         let resp =
             api_finding_grade(State(server), Path("NO-SUCH-TASK".to_string()), Json(req)).await;
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    async fn http_req(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn notices_page_serves_menu_and_api_cancels_from_list() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let states_cfg = Arc::new(StatesConfig::default());
+        let now = now_ms();
+        let n1 = db
+            .schedule_notice(
+                &["linux-invalid".to_string()],
+                &[],
+                "orc-linux-task",
+                "03:00: start the ASan run",
+                true,
+                now + 3_600_000,
+                None,
+            )
+            .unwrap();
+        let n2 = db
+            .schedule_notice(
+                &["coordinators".to_string()],
+                &[],
+                "orc-linux-task",
+                "daily quota review",
+                false,
+                now + 7_200_000,
+                Some("daily"),
+            )
+            .unwrap();
+
+        let server = DashboardServer::new(Arc::clone(&db), 0, states_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(server)).await;
+        });
+
+        // GET /notices answers 200 and holds the shared menu.
+        let (status, html) = http_req(addr, "GET", "/notices").await;
+        assert_eq!(status, 200);
+        for href in [
+            "href=\"/\"",
+            "href=\"/workers\"",
+            "href=\"/tasks\"",
+            "href=\"/findings\"",
+            "href=\"/notices\"",
+            "href=\"/graph\"",
+            "href=\"/activity\"",
+            "href=\"/file-marks\"",
+            "href=\"/metrics\"",
+            "href=\"/quota\"",
+            "href=\"/settings\"",
+            "href=\"/sql\"",
+        ] {
+            assert!(html.contains(href), "missing {} in /notices", href);
+        }
+
+        // Every template keeps the Notices link right after Findings.
+        for (name, tpl) in [
+            ("base", templates::BASE_TEMPLATE),
+            ("index", templates::INDEX_TEMPLATE),
+            ("workers", templates::WORKERS_TEMPLATE),
+            ("tasks", templates::TASKS_TEMPLATE),
+            ("task_detail", templates::TASK_DETAIL_TEMPLATE),
+            ("activity", templates::ACTIVITY_TEMPLATE),
+            ("findings", templates::FINDINGS_TEMPLATE),
+            ("notices", templates::NOTICES_TEMPLATE),
+            ("file_marks", templates::FILE_MARKS_TEMPLATE),
+            ("metrics", templates::METRICS_TEMPLATE),
+            ("dep_graph", templates::DEP_GRAPH_TEMPLATE),
+            ("sql_query", templates::SQL_QUERY_TEMPLATE),
+            ("quota", templates::QUOTA_TEMPLATE),
+            ("settings", templates::SETTINGS_TEMPLATE),
+        ] {
+            let pf = tpl
+                .find("href=\"/findings\"")
+                .unwrap_or_else(|| panic!("{} missing /findings nav link", name));
+            let pn = tpl
+                .find("href=\"/notices\"")
+                .unwrap_or_else(|| panic!("{} missing /notices nav link", name));
+            let pg = tpl
+                .find("href=\"/graph\"")
+                .unwrap_or_else(|| panic!("{} missing /graph nav link", name));
+            assert!(
+                pf < pn && pn < pg,
+                "{}: /notices must sit between /findings and /graph",
+                name
+            );
+        }
+
+        // GET /api/notices/scheduled lists both scheduled notices.
+        let (status, body) = http_req(addr, "GET", "/api/notices/scheduled").await;
+        assert_eq!(status, 200);
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["count"], 2, "{}", body);
+
+        // DELETE /api/notices/scheduled/{id} cancels n1 and removes it from the scheduled list.
+        let (status, body) =
+            http_req(addr, "DELETE", &format!("/api/notices/scheduled/{}", n1.id)).await;
+        assert_eq!(status, 200, "{}", body);
+        let del: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(del["ok"], true);
+        assert_eq!(del["cancelled"]["status"], "cancelled");
+
+        let (status, body) = http_req(addr, "GET", "/api/notices/scheduled").await;
+        assert_eq!(status, 200);
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["count"], 1, "{}", body);
+        assert_eq!(j["notices"][0]["id"], n2.id);
+
+        // ?all=true still includes the cancelled notice, and cancelling again returns 400.
+        let (status, body) = http_req(addr, "GET", "/api/notices/scheduled?all=true").await;
+        assert_eq!(status, 200);
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(j["count"], 2, "{}", body);
+
+        let (status, _) =
+            http_req(addr, "DELETE", &format!("/api/notices/scheduled/{}", n1.id)).await;
+        assert_eq!(status, 400);
+
+        task.abort();
     }
 }

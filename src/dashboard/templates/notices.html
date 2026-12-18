@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Notices - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #0c0a16;
+            --bg-secondary: #141127;
+            --bg-tertiary: #2b2452;
+            --text-primary: #aca8b8;
+            --text-secondary: #7c7790;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #a5b4fc;
+            --series-1: #338ced;
+            --grid: rgba(255, 255, 255, 0.07);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
+        .bar { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
+        .bar select, .bar button {
+            background: var(--bg-secondary); color: var(--text-primary);
+            border: 1px solid var(--bg-tertiary); padding: 0.35rem 0.65rem;
+            border-radius: 4px; font: inherit; font-size: 0.875rem; cursor: pointer;
+        }
+        .bar button:hover { background: var(--bg-tertiary); }
+        #counts { margin-top: 0.5rem; color: var(--text-secondary); font-size: 0.9rem; }
+        #err { color: var(--accent); margin-top: 0.5rem; }
+        table.n { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.9rem; }
+        table.n th, table.n td {
+            text-align: left; padding: 0.5rem 0.65rem;
+            border-bottom: 1px solid var(--bg-tertiary); vertical-align: top;
+        }
+        table.n th { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+        table.n tr:hover td { background: var(--bg-tertiary); }
+        td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+        tr.closed td { opacity: 0.55; }
+        .pill {
+            display: inline-block; font-size: 0.75rem; font-weight: 600;
+            padding: 0.1rem 0.45rem; border-radius: 1rem; border: 1px solid var(--bg-tertiary);
+        }
+        .pill-scheduled { color: var(--info); border-color: var(--info); }
+        .pill-sent { color: var(--success); border-color: var(--success); }
+        .pill-cancelled { color: var(--text-secondary); border-color: var(--text-secondary); }
+        .pill-hold { color: var(--warning); border-color: var(--warning); margin-left: 0.3rem; }
+        .late { color: var(--warning); font-weight: 600; }
+        .ontime { color: var(--text-secondary); }
+        .muted { color: var(--text-secondary); font-size: 0.8rem; }
+        .cancel-btn {
+            background: var(--bg-secondary); color: var(--accent);
+            border: 1px solid var(--accent); border-radius: 4px;
+            padding: 0.2rem 0.55rem; font: inherit; font-size: 0.8rem; cursor: pointer;
+        }
+        .cancel-btn:hover { background: var(--accent); color: var(--bg-primary); }
+        .cancel-btn:disabled { opacity: 0.5; cursor: wait; }
+        .empty { color: var(--text-secondary); padding: 1.5rem 0; }
+    </style>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/findings">Findings</a>
+            <a href="/notices" class="active">Notices</a>
+            <a href="/graph">Graph</a>
+            <a href="/activity">Activity</a>
+            <a href="/file-marks">File Marks</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota">Quota</a>
+            <a href="/settings">Settings</a>
+            <a href="/sql">SQL</a>
+        </div>
+    </nav>
+    <main>
+        <h1>Scheduled Notices</h1>
+        <div class="sub">Notices queued to wake seats at a set local time, once or daily.</div>
+        <div class="bar">
+            <label>Show
+                <select id="show">
+                    <option value="scheduled">scheduled</option>
+                    <option value="all">all (including sent &amp; cancelled)</option>
+                </select>
+            </label>
+            <button type="button" id="refresh">Refresh</button>
+        </div>
+        <div id="err"></div>
+        <div id="counts"></div>
+        <table class="n">
+            <thead>
+                <tr>
+                    <th>Id</th>
+                    <th>To</th>
+                    <th>From</th>
+                    <th>Text</th>
+                    <th>Due at</th>
+                    <th>Repeat</th>
+                    <th>Last sent</th>
+                    <th>Late</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+        </table>
+    </main>
+<script type="module">
+const LATE_AFTER_MS = 5 * 60 * 1000;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function fmtLocal(ms) {
+  if (ms == null) return "-";
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function lateInfo(n) {
+  const now = Date.now();
+  if (n.status === "scheduled" && now - n.due_at > LATE_AFTER_MS) {
+    const mins = Math.round((now - n.due_at) / 60000);
+    return { late: true, tip: `Overdue by ${mins}m` };
+  }
+  if (n.last_sent_at != null) {
+    if (n.repeat === "daily") {
+      const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})$/.exec(n.due_local || "");
+      if (m) {
+        const dueMin = Number(m[2]) * 60 + Number(m[3]);
+        const sd = new Date(n.last_sent_at);
+        const sentMin = sd.getHours() * 60 + sd.getMinutes();
+        const diff = (sentMin - dueMin + 1440) % 1440;
+        if (diff > 5 && diff < 720) {
+          return { late: true, tip: `Last sent ${diff}m after scheduled time` };
+        }
+      }
+    } else if (n.last_sent_at - n.due_at > LATE_AFTER_MS) {
+      const mins = Math.round((n.last_sent_at - n.due_at) / 60000);
+      return { late: true, tip: `Sent ${mins}m after due time` };
+    }
+  }
+  return { late: false, tip: "" };
+}
+
+function syncUrl() {
+  const all = document.getElementById("show").value === "all";
+  const q = all ? "?all=true" : "";
+  history.replaceState(null, "", q || location.pathname);
+}
+
+async function load() {
+  syncUrl();
+  const all = document.getElementById("show").value === "all";
+  const r = await fetch("/api/notices/scheduled" + (all ? "?all=true" : ""));
+  const j = await r.json();
+  if (!r.ok) {
+    document.getElementById("err").textContent = j.error || `Failed to load (${r.status})`;
+    return;
+  }
+  document.getElementById("err").textContent = "";
+  const list = j.notices || [];
+  const tbody = document.getElementById("rows");
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="10" class="empty">No scheduled notices.</td></tr>`;
+    document.getElementById("counts").textContent = "0 notices";
+    return;
+  }
+  tbody.innerHTML = list.map(n => {
+    const closed = n.status !== "scheduled";
+    const toText = (n.to || []).join(", ");
+    const exceptHtml = n.except && n.except.length ? `<div class="muted">except ${esc(n.except.join(", "))}</div>` : "";
+    const holdHtml = n.hold ? `<span class="pill pill-hold" title="Held until seat is idle">hold</span>` : "";
+    const dueText = n.due_local || fmtLocal(n.due_at);
+    const repeatText = n.repeat === "daily" ? "daily" : "once";
+    const lastSentText = n.last_sent_at != null
+      ? `${fmtLocal(n.last_sent_at)}${n.sent_count > 1 ? ` (${n.sent_count}x)` : ""}`
+      : "-";
+    const lastSentTip = n.last_sent_to && n.last_sent_to.length
+      ? ` title="Last sent to: ${esc(n.last_sent_to.join(", "))}"`
+      : "";
+    const li = lateInfo(n);
+    const lateHtml = li.late
+      ? `<span class="late" title="${esc(li.tip)}">late</span>`
+      : `<span class="ontime">no</span>`;
+    const statusCls = n.status === "scheduled" ? "pill-scheduled" : n.status === "sent" ? "pill-sent" : "pill-cancelled";
+    const actionHtml = n.status === "scheduled"
+      ? `<button type="button" class="cancel-btn" data-id="${n.id}">Cancel</button>`
+      : "-";
+    return `<tr class="${closed ? "closed" : ""}">
+      <td class="num">#${n.id}</td>
+      <td>${esc(toText)}${holdHtml}${exceptHtml}</td>
+      <td>${esc(n.from)}</td>
+      <td>${esc(n.text)}</td>
+      <td class="num">${esc(dueText)}</td>
+      <td>${esc(repeatText)}</td>
+      <td class="num"${lastSentTip}>${esc(lastSentText)}</td>
+      <td>${lateHtml}</td>
+      <td><span class="pill ${statusCls}">${esc(n.status)}</span></td>
+      <td>${actionHtml}</td>
+    </tr>`;
+  }).join("");
+
+  const by = {};
+  for (const n of list) by[n.status] = (by[n.status] || 0) + 1;
+  const parts = ["scheduled", "sent", "cancelled"].filter(s => by[s]).map(s => `${by[s]} ${s}`);
+  document.getElementById("counts").textContent = `${list.length} notice${list.length === 1 ? "" : "s"}` + (parts.length ? ": " + parts.join(", ") : "");
+}
+
+document.getElementById("rows").addEventListener("click", async e => {
+  const btn = e.target.closest("button.cancel-btn");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (!confirm(`Cancel scheduled notice #${id}?`)) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch(`/api/notices/scheduled/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const j = await r.json();
+    if (!r.ok) {
+      document.getElementById("err").textContent = j.error || `Cancel failed (${r.status})`;
+      btn.disabled = false;
+      return;
+    }
+    document.getElementById("err").textContent = "";
+    await load();
+  } catch (err) {
+    document.getElementById("err").textContent = String(err);
+    btn.disabled = false;
+  }
+});
+
+const p = new URLSearchParams(location.search);
+if (p.get("all") === "true") document.getElementById("show").value = "all";
+document.getElementById("show").addEventListener("change", load);
+document.getElementById("refresh").addEventListener("click", load);
+load();
+</script>
+</body>
+</html>

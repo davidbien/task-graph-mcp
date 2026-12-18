@@ -21,8 +21,13 @@ pub const TASK_DETAIL_TEMPLATE: &str = include_str!("templates/task_detail.html"
 /// The activity feed page template showing recent events.
 pub const ACTIVITY_TEMPLATE: &str = include_str!("templates/activity.html");
 
-/// The file marks coordination page template.
+/// The findings page template ( project issue database ).
 pub const FINDINGS_TEMPLATE: &str = include_str!("templates/findings.html");
+
+/// The scheduled notices page template.
+pub const NOTICES_TEMPLATE: &str = include_str!("templates/notices.html");
+
+/// The file marks coordination page template.
 pub const FILE_MARKS_TEMPLATE: &str = include_str!("templates/file_marks.html");
 
 /// The metrics dashboard page template with project health overview.
