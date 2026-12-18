@@ -45,12 +45,8 @@ fn is_option_line(l: &str) -> bool {
 }
 
 fn clean(l: &str) -> String {
-    let t: String = l
-        .trim_matches(|c: char| c.is_whitespace() || c == '\u{2502}')
-        .chars()
-        .take(200)
-        .collect();
-    t.trim().to_string()
+    l.trim_matches(|c: char| c.is_whitespace() || c == '\u{2502}')
+        .to_string()
 }
 
 /// The question a client's screen is blocked on, if it shows one ( task-SEAT-QUESTION-1 ): Claude Code's

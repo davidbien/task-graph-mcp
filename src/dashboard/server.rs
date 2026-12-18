@@ -197,7 +197,7 @@ fn waiting_badge_html(question: Option<&str>) -> String {
         Some(q) => format!(
             r#" <span class="asks-badge" title="{}">&#9873; asks: {}</span>"#,
             html_escape(q),
-            html_escape(&q.chars().take(80).collect::<String>())
+            html_escape(q)
         ),
         None => String::new(),
     }

@@ -520,16 +520,13 @@ async fn completion_wake_line_keeps_multiline_note_and_marks_truncation() {
     )
     .await;
     let line2 = res2["events"][0].as_str().unwrap();
+    // task-NO-TRUNCATE-1: a report arrives whole, every character, never cut.
     assert!(
-        line2.len() < 3000,
-        "expected truncation, len={}",
-        line2.len()
-    );
-    assert!(
-        line2.contains("truncated"),
-        "expected explicit truncation marker: {:?}",
+        line2.ends_with(long_note.trim()),
+        "the report was cut: {:?}",
         &line2[line2.len().saturating_sub(80)..]
     );
+    assert!(!line2.contains("truncated") && !line2.contains('\u{2026}'));
 }
 
 #[tokio::test]
@@ -1027,4 +1024,74 @@ async fn default_wait_wakes_when_a_seat_puts_a_task_in_testing() {
     let line = ev[0].as_str().unwrap();
     assert!(line.contains("t1 testing by seat1"), "{}", line);
     assert!(line.contains("asan pending"), "{}", line);
+}
+
+/// task-NO-TRUNCATE-1: a long notice and a long many-line report reach a wait whole, every character.
+#[tokio::test]
+async fn long_notices_and_reports_arrive_whole() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    let report: String = (0..60)
+        .map(|i| {
+            format!(
+                "line {i}: {} \u{2014} '<ubl:Invoice xmlns:ubl=\"x\">'\n",
+                "y".repeat(80)
+            )
+        })
+        .collect();
+    let report = report.trim().to_string();
+
+    let since = cursors_now(&handler, &ctx).await;
+    db.post_notice(&["w1".to_string()], &[], "orc", &report)
+        .unwrap();
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    let all = res["events"].to_string();
+    let events: Vec<String> = res["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        events.iter().any(|e| e.ends_with(&report)),
+        "notice cut: {}",
+        &all[..all.len().min(300)]
+    );
+
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "worker_id": "w1", "id": "t-many", "title": "t" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "w1", "task": "t-many", "status": "working" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "w1", "task": "t-many", "status": "completed", "reason": report }),
+    )
+    .await;
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": 0, "timeout_s": 0, "limit": 200 }),
+    )
+    .await;
+    assert!(
+        res["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().ends_with(&report)),
+        "report cut"
+    );
 }

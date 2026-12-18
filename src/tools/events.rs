@@ -36,10 +36,6 @@ const DEFAULT_STALE_TIMEOUT_S: i64 = 300;
 const MIN_STALE_TIMEOUT_S: i64 = 30;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-const REASON_MAX_CHARS: usize = 120;
-const STATUS_REASON_MAX_CHARS: usize = 2000;
-/// A notice's line in a wait result: room for a subject and its files.
-const NOTICE_MAX_CHARS: usize = 400;
 const COMMIT_MAX_CHARS: usize = 12;
 
 /// Parsed options for [`wait_for_events_raw`].
@@ -554,11 +550,7 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
             return None;
         }
         let from = wev.peer_worker_id.as_deref().unwrap_or("-");
-        let text = wev
-            .details
-            .as_deref()
-            .map(|d| first_line_truncated(d, NOTICE_MAX_CHARS))
-            .unwrap_or_default();
+        let text = wev.details.as_deref().map(whole).unwrap_or_default();
         return Some(format!(
             "[N#{}] notice to={} from={} — {}",
             wev.id, wev.worker_id, from, text
@@ -626,7 +618,7 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
             ),
         };
         if let Some(ref det) = wev.details {
-            let short = first_line_truncated(det, REASON_MAX_CHARS);
+            let short = whole(det);
             if !short.is_empty() {
                 line.push_str(" — ");
                 line.push_str(&short);
@@ -701,7 +693,7 @@ fn format_directive(d: &Directive) -> String {
         line.push_str(until);
     }
     if let Some(ref reason) = d.reason {
-        let short = first_line_truncated(reason, REASON_MAX_CHARS);
+        let short = whole(reason);
         if !short.is_empty() {
             line.push_str(" — ");
             line.push_str(&short);
@@ -823,7 +815,7 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
             }
         }
         if let Some(ref reason) = ev.reason {
-            let formatted = format_reason_full_or_truncated(reason, STATUS_REASON_MAX_CHARS);
+            let formatted = whole(reason);
             if !formatted.is_empty() {
                 line.push_str(" — ");
                 line.push_str(&formatted);
@@ -837,7 +829,7 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
     }
 
     if let Some(ref reason) = ev.reason {
-        let short = first_line_truncated(reason, REASON_MAX_CHARS);
+        let short = whole(reason);
         if !short.is_empty() {
             return format!("[#{}] {} {} by {}", ev.id, ev.task_id, short, worker);
         }
@@ -846,25 +838,8 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
     format!("[#{}] {} updated by {}", ev.id, ev.task_id, worker)
 }
 
-fn format_reason_full_or_truncated(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    let total = trimmed.chars().count();
-    if total <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars).collect();
-        out.push_str(&format!("… (truncated, {} more chars)", total - max_chars));
-        out
-    }
-}
-
-fn first_line_truncated(s: &str, max_chars: usize) -> String {
-    let trimmed = s.lines().next().unwrap_or("").trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars).collect();
-        out.push('…');
-        out
-    }
+/// A message's text, whole ( task-NO-TRUNCATE-1, David 2026-12-18: no message is ever cut short; keeping it short is
+/// the sender's job ). Only the ends' white space goes.
+fn whole(s: &str) -> String {
+    s.trim().to_string()
 }

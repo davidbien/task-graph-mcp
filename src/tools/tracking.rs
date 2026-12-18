@@ -416,12 +416,7 @@ pub fn project_history(
                         "ongoing".to_string()
                     };
                     let agent = event.worker_id.as_deref().unwrap_or("-");
-                    let short_task = if event.task_id.chars().count() > 12 {
-                        let prefix: String = event.task_id.chars().take(12).collect();
-                        format!("{}...", prefix)
-                    } else {
-                        event.task_id.clone()
-                    };
+                    let short_task = event.task_id.clone();
                     let status = event.status.as_deref().unwrap_or("-");
                     md.push_str(&format!(
                         "| {} | {} | {} | {} | {} | {} |\n",
