@@ -780,6 +780,48 @@ async fn reconnect_after_stale_eviction_is_a_join() {
     assert!(joins[0].contains("worker w1 joined"), "res={}", res);
 }
 
+/// A seat kept registered ( e.g. bound to its tree as standby, so never evicted ) that went down and
+/// reconnects - linux1-task after the 2026-12-18 reboot - has joined.
+#[tokio::test]
+async fn force_reconnect_of_a_down_seat_is_a_join() {
+    let (db, _notify, handler, ctx) = make_handler();
+    // w1 holds the tree; w2 is its standby, which the stale check never evicts.
+    for w in ["w1", "w2"] {
+        call_json(&handler, &ctx, "connect", json!({ "worker_id": w })).await;
+        call_json(
+            &handler,
+            &ctx,
+            "bind_worktree",
+            json!({ "worker_id": w, "worktree": "box:/src/a" }),
+        )
+        .await;
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id = 'w2'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let since = cursors_now(&handler, &ctx).await;
+    assert!(
+        db.get_worker("w2").unwrap().is_some(),
+        "the standby seat must still be registered"
+    );
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w2", "force": true }),
+    )
+    .await;
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    let joins = joined_lines(&res);
+    assert_eq!(joins.len(), 1, "res={}", res);
+    assert!(joins[0].contains("worker w2 joined"), "res={}", res);
+}
+
 #[tokio::test]
 async fn include_joins_false_hears_no_join() {
     let (_db, _notify, handler, ctx) = make_handler();

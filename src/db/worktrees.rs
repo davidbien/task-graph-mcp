@@ -567,12 +567,7 @@ impl Database {
                 .unwrap_or(1);
 
             // A seat whose row this bind creates has joined ( recorded below, once bound ).
-            let existed: bool = tx
-                .query_row("SELECT 1 FROM workers WHERE id = ?1", params![wid], |_| {
-                    Ok(true)
-                })
-                .optional()?
-                .unwrap_or(false);
+            let joined = !super::agents::seat_is_live(&tx, wid, now)?;
 
             tx.execute(
                 "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence, pool, model_kind, effort)
@@ -630,7 +625,7 @@ impl Database {
                 )?;
             }
 
-            if !existed {
+            if joined {
                 super::agents::insert_joined_event(&tx, wid, now)?;
             }
 

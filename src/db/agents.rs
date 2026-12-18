@@ -83,6 +83,20 @@ pub(crate) fn insert_joined_event(conn: &Connection, worker_id: &str, now: i64) 
     Ok(())
 }
 
+/// Whether `worker_id` has a row that is live, for deciding whether a (re)registration is a join:
+/// `false` when there is no row ( a new seat, or one evicted ) or its heartbeat is older than
+/// [`SEAT_DOWN_AFTER_MS`] ( a down seat kept bound to its tree, coming back, e.g. after a reboot ).
+pub(crate) fn seat_is_live(conn: &Connection, worker_id: &str, now: i64) -> Result<bool> {
+    let hb: Option<i64> = conn
+        .query_row(
+            "SELECT last_heartbeat FROM workers WHERE id = ?1",
+            params![worker_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hb.is_some_and(|hb| now - hb <= crate::types::SEAT_DOWN_AFTER_MS))
+}
+
 /// Internal helper to get a worker using an existing connection (avoids deadlock).
 fn get_worker_internal(conn: &Connection, worker_id: &str) -> Result<Option<Worker>> {
     let mut stmt = conn.prepare(
@@ -175,7 +189,7 @@ impl Database {
         .map(|(worker, _)| worker)
     }
 
-    /// As [`Database::register_worker`], also saying whether the seat's row was created
+    /// As [`Database::register_worker`], also saying whether the seat joined: its row was created, or it was down
     /// ( `true`: a new seat, or one back after a stale eviction deleted its row ) or only
     /// refreshed by a `force` reconnect of a seat that is still registered ( `false` ).
     #[allow(clippy::too_many_arguments)]
@@ -230,6 +244,8 @@ impl Database {
             let exists: bool = conn
                 .query_row("SELECT 1 FROM workers WHERE id = ?1", params![&id], |_| Ok(true))
                 .unwrap_or(false);
+            // A join: no row, or a row whose seat was down ( back after a reboot )
+            let joined = !seat_is_live(conn, &id, now)?;
 
             // Get current max claim sequence + 1 to initialize poll position.
             // This ensures first poll returns empty (no events since registration).
@@ -270,7 +286,7 @@ impl Database {
                     workflow,
                     overlays,
                 },
-                !exists,
+                joined,
             ))
         })
     }
@@ -451,14 +467,7 @@ impl Database {
         let effort = effort.map(str::trim).filter(|s| !s.is_empty());
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existed: bool = tx
-                .query_row(
-                    "SELECT 1 FROM workers WHERE id = ?1",
-                    params![worker_id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
+            let joined = !seat_is_live(&tx, worker_id, now)?;
             let initial_sequence: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(id), 0) + 1 FROM claim_sequence",
@@ -481,11 +490,11 @@ impl Database {
                     params![worker_id, model, effort],
                 )?;
             }
-            if !existed {
+            if joined {
                 insert_joined_event(&tx, worker_id, now)?;
             }
             tx.commit()?;
-            Ok(!existed)
+            Ok(joined)
         })
     }
 
