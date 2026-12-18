@@ -1734,6 +1734,7 @@ dependencies = [
  "clap",
  "dirs",
  "flate2",
+ "futures-core",
  "heck",
  "notify",
  "notify-debouncer-mini",

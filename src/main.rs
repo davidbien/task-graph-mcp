@@ -17,18 +17,27 @@ use clap::Parser;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, Content, InitializeResult,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientJsonRpcMessage,
+        ClientNotification, ClientRequest, Content, Implementation, InitializeRequest,
+        InitializeRequestParams, InitializeResult, InitializedNotification,
         ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-        ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-        ResourceUpdatedNotificationParam, ServerCapabilities, SubscribeRequestParams,
-        UnsubscribeRequestParams,
+        ReadResourceRequestParams, ReadResourceResult, RequestId, ResourceContents,
+        ResourceUpdatedNotificationParam, ServerCapabilities, ServerJsonRpcMessage,
+        SubscribeRequestParams, UnsubscribeRequestParams,
     },
     service::{Peer, RequestContext},
     transport::{
+        TransportAdapterIdentity, WorkerTransport,
         io::stdio,
         streamable_http_server::{
             StreamableHttpServerConfig, StreamableHttpService,
-            session::local::{LocalSessionManager, SessionConfig},
+            session::{
+                ServerSseMessage, SessionId, SessionManager,
+                local::{
+                    LocalSessionManager, LocalSessionManagerError, LocalSessionWorker,
+                    SessionConfig, create_local_session,
+                },
+            },
         },
     },
 };
@@ -1838,14 +1847,195 @@ fn new_expiring_session_manager() -> Arc<LocalSessionManager> {
     })
 }
 
+/// Well-formed `rmcp` session IDs are standard 36-char lowercase/uppercase UUIDs (`8-4-4-4-12` hex).
+fn is_well_formed_session_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// SessionManager wrapper that revives unknown well-formed `mcp-session-id`s after a server restart
+/// ( S2 ): creates the session under the same ID, completes a synthetic MCP `initialize` +
+/// `notifications/initialized` handshake with the server's own protocol version, and serves the
+/// request without requiring the client to re-initialize. Malformed IDs still return `false` (404).
+struct RevivingSessionManager {
+    inner: Arc<LocalSessionManager>,
+    service_factory: Arc<dyn Fn() -> TaskGraphServer + Send + Sync>,
+    route: &'static str,
+    cancellation_token: tokio_util::sync::CancellationToken,
+    revive_lock: tokio::sync::Mutex<()>,
+}
+
+impl RevivingSessionManager {
+    fn new(
+        route: &'static str,
+        service_factory: impl Fn() -> TaskGraphServer + Send + Sync + 'static,
+        cancellation_token: tokio_util::sync::CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: new_expiring_session_manager(),
+            service_factory: Arc::new(service_factory),
+            route,
+            cancellation_token,
+            revive_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn revive_session(&self, id: &SessionId) -> Result<(), LocalSessionManagerError> {
+        let (handle, worker) = create_local_session(id.clone(), self.inner.session_config.clone());
+        let transport = WorkerTransport::spawn(worker);
+        let service = (self.service_factory)();
+        let protocol_version = service.get_info().protocol_version;
+
+        let inner = Arc::clone(&self.inner);
+        let sid = id.clone();
+        let ct = self.cancellation_token.child_token();
+        tokio::spawn(async move {
+            let running = rmcp::service::serve_server_with_ct::<
+                TaskGraphServer,
+                WorkerTransport<LocalSessionWorker>,
+                _,
+                TransportAdapterIdentity,
+            >(service, transport, ct)
+            .await;
+            match running {
+                Ok(running) => {
+                    let _ = running.waiting().await;
+                }
+                Err(e) => {
+                    tracing::error!(session_id = %sid, "Revived MCP session failed: {e}");
+                }
+            }
+            let _ = inner.close_session(&sid).await;
+        });
+
+        let init_params = InitializeRequestParams {
+            meta: None,
+            protocol_version,
+            capabilities: ClientCapabilities::default(),
+            client_info: Implementation {
+                name: "revived".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            },
+        };
+        let init_msg = ClientJsonRpcMessage::request(
+            ClientRequest::InitializeRequest(InitializeRequest::new(init_params)),
+            RequestId::Number(0),
+        );
+        handle.initialize(init_msg).await?;
+
+        let inited_msg = ClientJsonRpcMessage::notification(
+            ClientNotification::InitializedNotification(InitializedNotification::default()),
+        );
+        handle.push_message(inited_msg, None).await?;
+
+        self.inner.sessions.write().await.insert(id.clone(), handle);
+        tracing::info!(session_id = %id, route = self.route, "revived unknown MCP session");
+        Ok(())
+    }
+}
+
+impl SessionManager for RevivingSessionManager {
+    type Error = LocalSessionManagerError;
+    type Transport = WorkerTransport<LocalSessionWorker>;
+
+    async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
+        self.inner.create_session().await
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<ServerJsonRpcMessage, Self::Error> {
+        self.inner.initialize_session(id, message).await
+    }
+
+    async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        if self.inner.has_session(id).await? {
+            return Ok(true);
+        }
+        if !is_well_formed_session_id(id) {
+            return Ok(false);
+        }
+        let _guard = self.revive_lock.lock().await;
+        if self.inner.has_session(id).await? {
+            return Ok(true);
+        }
+        self.revive_session(id).await?;
+        Ok(true)
+    }
+
+    async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
+        self.inner.close_session(id).await
+    }
+
+    async fn create_stream(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<
+        impl futures_core::Stream<Item = ServerSseMessage> + Send + Sync + 'static,
+        Self::Error,
+    > {
+        self.inner.create_stream(id, message).await
+    }
+
+    async fn accept_message(
+        &self,
+        id: &SessionId,
+        message: ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.inner.accept_message(id, message).await
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &SessionId,
+    ) -> Result<
+        impl futures_core::Stream<Item = ServerSseMessage> + Send + Sync + 'static,
+        Self::Error,
+    > {
+        self.inner.create_standalone_stream(id).await
+    }
+
+    async fn resume(
+        &self,
+        id: &SessionId,
+        last_event_id: String,
+    ) -> Result<
+        impl futures_core::Stream<Item = ServerSseMessage> + Send + Sync + 'static,
+        Self::Error,
+    > {
+        self.inner.resume(id, last_event_id).await
+    }
+}
+
 /// Build the axum router for Streamable HTTP MCP (`/mcp`, `/mcp/worker`),
 /// `/api/wait`, `/api/directives`, and `/health`.
 fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Router {
     let default_profile = server.profile;
     let full_server = server.clone();
+    let full_revive_server = server.clone();
     let mcp_full = StreamableHttpService::new(
         move || Ok(full_server.clone_for_session(default_profile)),
-        new_expiring_session_manager(),
+        RevivingSessionManager::new(
+            "/mcp",
+            move || full_revive_server.clone_for_session(default_profile),
+            server.shutdown_token.child_token(),
+        ),
         StreamableHttpServerConfig {
             cancellation_token: server.shutdown_token.child_token(),
             ..Default::default()
@@ -1853,9 +2043,14 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
     );
 
     let worker_server = server.clone();
+    let worker_revive_server = server.clone();
     let mcp_worker = StreamableHttpService::new(
         move || Ok(worker_server.clone_for_session(ToolProfile::Worker)),
-        new_expiring_session_manager(),
+        RevivingSessionManager::new(
+            "/mcp/worker",
+            move || worker_revive_server.clone_for_session(ToolProfile::Worker),
+            server.shutdown_token.child_token(),
+        ),
         StreamableHttpServerConfig {
             cancellation_token: server.shutdown_token.child_token(),
             ..Default::default()
@@ -2736,16 +2931,16 @@ mod http_tests {
         assert_eq!(handoff_val["handoff"]["to_worker_id"], "opus-1");
         assert_eq!(handoff_val["handoff"]["lease_epoch"], 2);
 
-        // Stale mcp-session-id with a valid bearer token returns 404 (not 401)
-        // so MCP clients re-initialize instead of triggering OAuth DCR.
+        // S2: unknown well-formed mcp-session-id with a valid bearer token revives transparently
+        // on both /mcp and /mcp/worker (POST tools/list, a second request on the same id, and GET SSE).
         let stale_headers = &[
             ("Authorization", "Bearer topsecret"),
             ("Content-Type", "application/json"),
             ("Accept", "application/json, text/event-stream"),
             ("mcp-session-id", "00000000-0000-0000-0000-000000000000"),
         ];
-        for p in ["/mcp", "/mcp/worker"] {
-            let (st_stale, _, _) = raw_http(
+        for (p, expected_tool) in [("/mcp", "list_tasks"), ("/mcp/worker", "my_task")] {
+            let (st1, _, body1) = raw_http(
                 addr,
                 "POST",
                 p,
@@ -2753,9 +2948,95 @@ mod http_tests {
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             )
             .await;
-            assert_eq!(st_stale, 404, "stale session on {} must return 404", p);
+            assert_eq!(st1, 200, "revived POST on {} must return 200: {}", p, body1);
+            assert!(
+                body1.contains("\"tools\"") && body1.contains(expected_tool),
+                "revived POST on {} must return tools/list with {}: {}",
+                p,
+                expected_tool,
+                body1
+            );
 
-            // Missing bearer token with a stale mcp-session-id still returns 401.
+            // A second request on the same revived session ID also succeeds.
+            let (st2, _, body2) = raw_http(
+                addr,
+                "POST",
+                p,
+                stale_headers,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            )
+            .await;
+            assert_eq!(st2, 200, "second POST on {} must return 200: {}", p, body2);
+            assert!(
+                body2.contains("\"tools\"") && body2.contains(expected_tool),
+                "second POST on {} must return tools/list: {}",
+                p,
+                body2
+            );
+
+            // GET (standalone SSE) with a never-seen well-formed session ID revives and answers 200.
+            let sse_headers = &[
+                ("Authorization", "Bearer topsecret"),
+                ("Accept", "text/event-stream"),
+                ("mcp-session-id", "11111111-2222-3333-4444-555555555555"),
+            ];
+            let (st_sse, sse_head) = {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\n", p, addr);
+                for (k, v) in sse_headers {
+                    req.push_str(&format!("{}: {}\r\n", k, v));
+                }
+                req.push_str("\r\n");
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                        .expect("SSE response timed out")
+                        .unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let status: u16 = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(0);
+                (status, text)
+            };
+            assert_eq!(
+                st_sse, 200,
+                "revived GET SSE on {} must return 200: {}",
+                p, sse_head
+            );
+            assert!(
+                sse_head.to_ascii_lowercase().contains("text/event-stream"),
+                "GET SSE on {} must return text/event-stream: {}",
+                p,
+                sse_head
+            );
+
+            // Malformed session ID still gets 404 (not revived).
+            let bad_id_headers = &[
+                ("Authorization", "Bearer topsecret"),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("mcp-session-id", "not-a-well-formed-id"),
+            ];
+            let (st_bad, _, _) = raw_http(
+                addr,
+                "POST",
+                p,
+                bad_id_headers,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+            )
+            .await;
+            assert_eq!(st_bad, 404, "malformed session id on {} must return 404", p);
+
+            // Missing bearer token with a well-formed mcp-session-id still returns 401.
             let (st_noauth, _, _) = raw_http(
                 addr,
                 "POST",

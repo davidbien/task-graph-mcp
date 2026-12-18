@@ -17,6 +17,7 @@ rmcp = { version = "0.14", features = ["server", "transport-io", "transport-stre
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+futures-core = "0.3"
 
 # Database
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
