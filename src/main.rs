@@ -1220,6 +1220,8 @@ struct WaitQuery {
     task_ids: Option<String>,
     /// Comma-separated worker IDs.
     worker_ids: Option<String>,
+    /// Optional caller seat ID; when set, `notice` events are delivered only when addressed to this seat.
+    seat: Option<String>,
     /// Optional worker ID of the caller itself; refreshes `last_heartbeat` while parked.
     heartbeat_worker: Option<String>,
     include_stale: Option<bool>,
@@ -1266,6 +1268,9 @@ async fn api_wait_handler(
     }
     if let Some(v) = split_csv(q.worker_ids) {
         args.insert("worker_ids".into(), json!(v));
+    }
+    if let Some(v) = q.seat {
+        args.insert("seat".into(), json!(v));
     }
     if let Some(v) = q.heartbeat_worker {
         args.insert("heartbeat_worker".into(), json!(v));
@@ -2717,6 +2722,98 @@ mod http_tests {
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
             json!(["orc-a", "orc-b"])
+        );
+    }
+
+    #[tokio::test]
+    async fn all_wait_with_seat_sees_only_own_notices() {
+        let server = test_server();
+        {
+            let handler = server.tool_handler.load();
+            let ids_cfg = &handler.config.ids;
+            for id in ["orc-a", "orc-b"] {
+                handler
+                    .db
+                    .register_worker(
+                        Some(id.to_string()),
+                        vec!["coordinator".to_string()],
+                        true,
+                        ids_cfg,
+                        None,
+                        vec![],
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        let app = build_http_router(server, Some("topsecret".to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+        ];
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
+        assert_eq!(st, 200);
+        let wc = serde_json::from_str::<Value>(&body).unwrap()["worker_event_cursor"]
+            .as_i64()
+            .unwrap();
+
+        let payload =
+            r#"{"to":["coordinators"],"from":"ai-memory","text":"ai_memory changed: both"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
+        assert_eq!(st, 200, "body={}", body);
+
+        // --all wait with seat=orc-a sees only the line addressed to orc-a.
+        let (st, _, body_a) = raw_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/wait?timeout_s=0&since_worker_event_id={}&seat=orc-a&include_handoffs=false&include_stale=false",
+                wc
+            ),
+            auth,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let ev_a = serde_json::from_str::<Value>(&body_a).unwrap()["events"].clone();
+        let arr_a = ev_a.as_array().unwrap();
+        assert_eq!(
+            arr_a.len(),
+            1,
+            "expected 1 notice for orc-a, got {:?}",
+            arr_a
+        );
+        assert!(
+            arr_a[0].as_str().unwrap().contains("to=orc-a"),
+            "{:?}",
+            arr_a
+        );
+
+        // --all wait without seat still sees both notices.
+        let (st, _, body_all) = raw_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/wait?timeout_s=0&since_worker_event_id={}&include_handoffs=false&include_stale=false",
+                wc
+            ),
+            auth,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let ev_all = serde_json::from_str::<Value>(&body_all).unwrap()["events"].clone();
+        assert_eq!(
+            ev_all.as_array().unwrap().len(),
+            2,
+            "expected 2 notices without seat, got {:?}",
+            ev_all
         );
     }
 }

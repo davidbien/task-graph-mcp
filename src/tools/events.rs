@@ -51,6 +51,8 @@ pub struct WaitOptions {
     pub match_all_states: bool,
     pub task_ids: Option<HashSet<String>>,
     pub worker_ids: Option<HashSet<String>>,
+    /// When set, `notice` events are delivered only if addressed to this seat (`wev.worker_id == seat`).
+    pub seat: Option<String>,
     pub heartbeat_worker: Option<String>,
     pub include_stale: bool,
     pub include_directives: bool,
@@ -95,6 +97,9 @@ impl WaitOptions {
         {
             s.insert(SEAT_WAKE_STATE.to_string());
         }
+        let seat = get_string(args, "seat")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let heartbeat_worker = get_string(args, "heartbeat_worker")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -119,6 +124,7 @@ impl WaitOptions {
             match_all_states,
             task_ids,
             worker_ids,
+            seat,
             heartbeat_worker,
             include_stale,
             include_directives,
@@ -502,7 +508,13 @@ fn query_worker_events_since(
 
 fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
     if wev.event_type == "notice" {
-        // A notice to one seat (e.g. "ai_memory changed" to a coordinator): its own wait, or a --all wait.
+        // A notice to one seat (e.g. "ai_memory changed" to a coordinator): when `seat` is set,
+        // only deliver notices addressed to that seat; otherwise match `worker_ids` (or any for --all).
+        if let Some(ref seat) = opts.seat
+            && wev.worker_id != *seat
+        {
+            return None;
+        }
         let matches_worker = opts
             .worker_ids
             .as_ref()
