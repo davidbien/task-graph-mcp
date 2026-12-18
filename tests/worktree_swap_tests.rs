@@ -1699,3 +1699,69 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
         .collect();
     assert!(ids_after.contains(&"FD-LEGACY"), "{:?}", ids_after);
 }
+
+/// Q-swap-message: a graceful swap's reply says "switching ... requested" ( not "switched" );
+/// a forced swap says "switched".
+#[tokio::test]
+async fn graceful_swap_reply_says_requested_not_switched() {
+    let (_db, _notify, handler, ctx) = make_env();
+
+    for (wid, pool) in [("gem-q", "antigravity_gemini"), ("opus-q", "claude")] {
+        handler
+            .call_tool(
+                "bind_worktree",
+                json!({
+                    "worker_id": wid,
+                    "worktree": "vengeance:/data/dv/q-slot",
+                    "pool": pool
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Graceful swap (force=false): only requests hand-off.
+    let graceful = jv(handler
+        .call_tool(
+            "swap_worktree",
+            json!({
+                "worktree": "vengeance:/data/dv/q-slot",
+                "to_worker": "opus-q",
+                "force": false,
+                "reason": "quota"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(graceful["state"], "requested", "{}", graceful);
+    let msg = graceful["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("switching") && msg.contains("requested") && !msg.contains("switched"),
+        "graceful swap must say requested, not switched: {}",
+        graceful
+    );
+
+    // Forced swap (force=true): actually switches immediately.
+    let forced = jv(handler
+        .call_tool(
+            "swap_worktree",
+            json!({
+                "worktree": "vengeance:/data/dv/q-slot",
+                "to_worker": "opus-q",
+                "force": true,
+                "reason": "exhausted"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(forced["state"], "completed", "{}", forced);
+    let fmsg = forced["message"].as_str().unwrap_or("");
+    assert!(
+        fmsg.contains("switched") && !fmsg.contains("requested"),
+        "forced swap must say switched: {}",
+        forced
+    );
+}

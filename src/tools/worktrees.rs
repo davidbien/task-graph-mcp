@@ -112,9 +112,11 @@ pub fn swap_worktree(db: &Database, args: Value) -> Result<Value> {
         timeout_s: get_i64(&args, "timeout_s"),
     };
     let res = db.swap_worktree(&input)?;
+    let message = res.message();
     Ok(json!({
         "ok": true,
         "state": res.state,
+        "message": message,
         "worktree": res.worktree,
         "handoff": res.handoff
     }))

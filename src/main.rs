@@ -1696,9 +1696,11 @@ async fn api_swap_worktree(
                 ],
                 "http_swap_worktree",
             );
+            let message = outcome.message();
             Json(json!({
                 "ok": true,
                 "state": outcome.state,
+                "message": message,
                 "worktree": outcome.worktree,
                 "handoff": outcome.handoff
             }))
@@ -2712,9 +2714,13 @@ mod http_tests {
         )
         .await;
         assert_eq!(st, 200, "swap body={}", body);
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["state"],
-            "requested"
+        let swap_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(swap_val["state"], "requested");
+        let msg = swap_val["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("switching") && msg.contains("requested") && !msg.contains("switched"),
+            "graceful swap reply must say switching ... requested, not switched: {}",
+            body
         );
 
         let (st, _, body) = raw_http(

@@ -153,6 +153,31 @@ pub struct SwapWorktreeResult {
     pub handoff: WorktreeHandoff,
 }
 
+impl SwapWorktreeResult {
+    /// Human-readable status line: says "switching ... requested" for a graceful pending hand-off,
+    /// and "switched ..." only once the swap has actually flipped (forced or idle worktree).
+    pub fn message(&self) -> String {
+        let to = &self.handoff.to_worker_id;
+        match (self.state.as_str(), self.handoff.from_worker_id.as_deref()) {
+            ("requested", Some(from)) => {
+                format!(
+                    "switching {} ( {} -> {} ) requested",
+                    self.worktree.id, from, to
+                )
+            }
+            ("requested", None) => {
+                format!("switching {} to {} requested", self.worktree.id, to)
+            }
+            (_, Some(from)) => {
+                format!("switched {} ( {} -> {} )", self.worktree.id, from, to)
+            }
+            (_, None) => {
+                format!("switched {} to {}", self.worktree.id, to)
+            }
+        }
+    }
+}
+
 /// Input payload when outgoing AI declares `"I'm ready for handoff"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffReadyInput {
