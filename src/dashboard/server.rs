@@ -452,6 +452,35 @@ fn format_time_ago(ms_ago: i64) -> (String, &'static str) {
     (text, class)
 }
 
+/// Rank of an effort level, for sorting: low < medium < high < xhigh < max; none or unknown first.
+fn effort_rank(effort: Option<&str>) -> u8 {
+    match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => 1,
+        Some("medium") => 2,
+        Some("high") => 3,
+        Some("xhigh") => 4,
+        Some("max") => 5,
+        _ => 0,
+    }
+}
+
+/// The `data-k-*` attributes a row of the workers table is sorted by ( workers.html sorts on the client, so the
+/// order survives the 5 s refresh ): text for names, numbers for effort rank, times in ms and claims.
+fn worker_sort_attrs(w: &crate::types::WorkerInfo) -> String {
+    let attr = html_escape;
+    format!(
+        r#"data-k-id="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-tags="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
+        attr(&w.id.to_lowercase()),
+        attr(&w.model_kind.as_deref().unwrap_or("").to_lowercase()),
+        effort_rank(w.effort.as_deref()),
+        attr(&w.worktree_id.as_deref().unwrap_or("").to_lowercase()),
+        attr(&w.tags.join(" ").to_lowercase()),
+        w.registered_at,
+        w.last_heartbeat,
+        w.claim_count,
+    )
+}
+
 /// Workers list API endpoint for htmx - returns HTML fragment with full worker details.
 async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state
@@ -477,14 +506,14 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         <thead>
             <tr>
                 <th></th>
-                <th>Worker ID</th>
-                <th>Model</th>
-                <th>Effort</th>
-                <th>Workspace</th>
-                <th>Tags</th>
-                <th>Registered</th>
-                <th>Last Heartbeat</th>
-                <th>Claims</th>
+                <th class="sortable" data-sort="id">Worker ID</th>
+                <th class="sortable" data-sort="model">Model</th>
+                <th class="sortable" data-sort="effort" data-num="1">Effort</th>
+                <th class="sortable" data-sort="workspace">Workspace</th>
+                <th class="sortable" data-sort="tags">Tags</th>
+                <th class="sortable" data-sort="registered" data-num="1">Registered</th>
+                <th class="sortable" data-sort="heartbeat" data-num="1">Last Heartbeat</th>
+                <th class="sortable" data-sort="claims" data-num="1">Claims</th>
             </tr>
         </thead>
         <tbody>"#,
@@ -545,7 +574,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         let worker_id_attr = worker.id.replace('"', "&quot;").replace('\'', "&#39;");
 
         html.push_str(&format!(
-            r#"<tr class="expandable-row" onclick="toggleWorkerDetail('{worker_id_attr}')">
+            r#"<tr class="expandable-row" {sort_attrs} onclick="toggleWorkerDetail('{worker_id_attr}')">
                 <td><span id="expand-icon-{worker_id_attr}" class="expand-icon">&#9654;</span></td>
                 <td><div class="worker-status"><span class="status-dot {status_class}"></span>{worker_id_escaped}</div></td>
                 <td>{model_html}</td>
@@ -566,6 +595,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                     </div>
                 </td>
             </tr>"#,
+            sort_attrs = worker_sort_attrs(worker),
             worker_id_attr = worker_id_attr,
             worker_id_escaped = worker_id_escaped,
             model_html = model_html,
@@ -3371,6 +3401,37 @@ pub fn start_server_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_rows_carry_sort_keys_for_every_sortable_column() {
+        let w = crate::types::WorkerInfo {
+            id: "Neon1-Linux-Task".into(),
+            tags: vec!["worker".into(), "a\"b".into()],
+            max_claims: 1,
+            claim_count: 2,
+            current_thought: None,
+            registered_at: 1000,
+            last_heartbeat: 2000,
+            last_status: None,
+            last_phase: None,
+            last_task_id: None,
+            workflow: None,
+            overlays: vec![],
+            pool: None,
+            model_kind: Some("Neon".into()),
+            effort: Some("High".into()),
+            worktree_id: None,
+            lease_role: None,
+        };
+        let a = worker_sort_attrs(&w);
+        assert_eq!(
+            a,
+            r#"data-k-id="neon1-linux-task" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-tags="worker a&quot;b" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+        );
+        assert!(effort_rank(None) < effort_rank(Some("low")));
+        assert!(effort_rank(Some("high")) < effort_rank(Some("xhigh")));
+        assert!(effort_rank(Some("xhigh")) < effort_rank(Some("max")));
+    }
 
     #[test]
     fn quota_series_buckets_newest_per_5_minutes_and_skips_old_and_bad_lines() {

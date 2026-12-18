@@ -164,6 +164,13 @@
             background-color: var(--bg-tertiary);
         }
 
+        /* Sortable headers: a click sorts by the column, a second click reverses */
+        th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+        th.sortable:hover { color: var(--text-primary); }
+        th.sortable::after { content: " \2195"; opacity: 0.35; }
+        th.sortable.sort-asc::after { content: " \25B2"; opacity: 1; color: var(--accent); }
+        th.sortable.sort-desc::after { content: " \25BC"; opacity: 1; color: var(--accent); }
+
         /* Expandable rows */
         .expandable-row {
             cursor: pointer;
@@ -514,8 +521,58 @@
             }
         }
 
+        // The column the table is sorted by, and which way. Kept here, on the client, so every 5 s redraw
+        // is sorted again the same way; kept in the URL hash too, so a reload keeps it.
+        let workerSort = { col: null, desc: false };
+        (function () {
+            const m = /^#sort=([a-z]+)(-desc)?$/.exec(location.hash);
+            if (m) workerSort = { col: m[1], desc: !!m[2] };
+        })();
+
+        function applyWorkerSort() {
+            const table = document.querySelector('#workers-list table');
+            if (!table) return;
+            table.querySelectorAll('th.sortable').forEach(function (th) {
+                th.classList.remove('sort-asc', 'sort-desc');
+                if (th.dataset.sort === workerSort.col) th.classList.add(workerSort.desc ? 'sort-desc' : 'sort-asc');
+            });
+            if (!workerSort.col) return;
+            const th = table.querySelector('th.sortable[data-sort="' + workerSort.col + '"]');
+            if (!th) return;
+            const numeric = th.dataset.num === '1';
+            const key = 'k' + workerSort.col.charAt(0).toUpperCase() + workerSort.col.slice(1);
+            const tbody = table.tBodies[0];
+            // Each worker row is followed by its detail row: they move as a pair.
+            const pairs = Array.from(tbody.querySelectorAll('tr.expandable-row')).map(function (row) {
+                return [row, row.nextElementSibling && row.nextElementSibling.classList.contains('detail-row') ? row.nextElementSibling : null];
+            });
+            pairs.sort(function (a, b) {
+                const x = a[0].dataset[key] || '', y = b[0].dataset[key] || '';
+                let c = numeric ? (Number(x) - Number(y)) : x.localeCompare(y, undefined, { numeric: true });
+                if (c === 0) c = (a[0].dataset.kId || '').localeCompare(b[0].dataset.kId || '', undefined, { numeric: true });
+                return workerSort.desc ? -c : c;
+            });
+            for (const [row, detail] of pairs) {
+                tbody.appendChild(row);
+                if (detail) tbody.appendChild(detail);
+            }
+        }
+
+        // A header click sorts; it is on the header row, so no worker row's onclick fires.
+        document.getElementById('workers-list').addEventListener('click', function (evt) {
+            const th = evt.target.closest('th.sortable');
+            if (!th) return;
+            evt.stopPropagation();
+            workerSort = (workerSort.col === th.dataset.sort)
+                ? { col: th.dataset.sort, desc: !workerSort.desc }
+                : { col: th.dataset.sort, desc: false };
+            history.replaceState(null, '', '#sort=' + workerSort.col + (workerSort.desc ? '-desc' : ''));
+            applyWorkerSort();
+        });
+
         document.body.addEventListener('htmx:afterSwap', function(evt) {
             if (evt.detail.target && evt.detail.target.id === 'workers-list') {
+                applyWorkerSort();
                 for (const workerId of Array.from(openWorkerDetails)) {
                     if (!showWorkerDetail(workerId)) openWorkerDetails.delete(workerId);
                 }
