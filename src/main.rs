@@ -1223,6 +1223,8 @@ struct WaitQuery {
     worker_ids: Option<String>,
     /// Optional caller seat ID; when set, `notice` events are delivered only when addressed to this seat.
     seat: Option<String>,
+    /// Only this project's seats ( named <project> or ending -<project> ) ( P1 ).
+    project: Option<String>,
     /// Optional worker ID of the caller itself; refreshes `last_heartbeat` while parked.
     heartbeat_worker: Option<String>,
     include_stale: Option<bool>,
@@ -1273,6 +1275,9 @@ async fn api_wait_handler(
     }
     if let Some(v) = q.seat {
         args.insert("seat".into(), json!(v));
+    }
+    if let Some(v) = q.project {
+        args.insert("project".into(), json!(v));
     }
     if let Some(v) = q.heartbeat_worker {
         args.insert("heartbeat_worker".into(), json!(v));
@@ -2930,6 +2935,113 @@ mod http_tests {
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
             json!(["orc-a", "orc-b"])
+        );
+    }
+
+    #[tokio::test]
+    async fn project_wait_sees_only_its_seats_and_coordinators_project_notice() {
+        let server = test_server();
+        let handler = server.tool_handler.load_full();
+        let call = |name: &str, args: Value| handler.call_tool_sync(name, args).unwrap();
+        for id in ["orc-linux-task", "linux-invalid"] {
+            call(
+                "connect",
+                json!({ "worker_id": id, "tags": ["coordinator"], "max_claims": 0 }),
+            );
+        }
+        let app = build_http_router(server, Some("topsecret".to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+        ];
+        let (_, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let (c, wc) = (
+            v["cursor"].as_i64().unwrap(),
+            v["worker_event_cursor"].as_i64().unwrap(),
+        );
+
+        // Two projects' seats join and each finishes a task.
+        for (seat, task) in [
+            ("linux2-task", "t-task"),
+            ("carbon1-linux-invalid", "invalid-x"),
+        ] {
+            call("connect", json!({ "worker_id": seat }));
+            call("create", json!({ "id": task, "title": task }));
+            call(
+                "update",
+                json!({ "worker_id": seat, "task": task, "status": "working" }),
+            );
+            call(
+                "update",
+                json!({ "worker_id": seat, "task": task, "status": "completed" }),
+            );
+        }
+        // A notice to one project's coordinators reaches that project's alone.
+        let payload =
+            r#"{"to":["coordinators:invalid"],"from":"ai-memory","text":"projects: invalid only"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
+        assert_eq!(st, 200, "body={}", body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
+            json!(["linux-invalid"])
+        );
+
+        let wait = |q: String| async move {
+            let (st, _, body) = raw_http(addr, "GET", &q, auth, "").await;
+            assert_eq!(st, 200);
+            serde_json::from_str::<Value>(&body).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let task_lines = wait(format!(
+            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=orc-linux-task&heartbeat_worker=orc-linux-task&project=task",
+            c, wc
+        ))
+        .await;
+        let joined = task_lines.join("\n");
+        assert!(joined.contains("t-task completed"), "{}", joined);
+        assert!(joined.contains("worker linux2-task joined"), "{}", joined);
+        assert!(
+            !joined.contains("invalid"),
+            "nothing of invalid: {}",
+            joined
+        );
+
+        let invalid_lines = wait(format!(
+            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=linux-invalid&heartbeat_worker=linux-invalid&project=invalid",
+            c, wc
+        ))
+        .await;
+        let joined = invalid_lines.join("\n");
+        assert!(joined.contains("invalid-x completed"), "{}", joined);
+        assert!(
+            joined.contains("worker carbon1-linux-invalid joined"),
+            "{}",
+            joined
+        );
+        assert!(joined.contains("projects: invalid only"), "{}", joined);
+        assert!(!joined.contains("t-task"), "nothing of task: {}", joined);
+
+        // Without a project an --all wait still sees both.
+        let all_lines = wait(format!(
+            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}",
+            c, wc
+        ))
+        .await;
+        let joined = all_lines.join("\n");
+        assert!(
+            joined.contains("t-task completed") && joined.contains("invalid-x completed"),
+            "{}",
+            joined
         );
     }
 

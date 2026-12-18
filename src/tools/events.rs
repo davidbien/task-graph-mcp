@@ -8,6 +8,7 @@
 use super::{get_bool, get_i64, get_string, get_string_array, make_tool};
 use crate::db::Database;
 use crate::db::agents::WorkerEventRecord;
+use crate::db::agents::seat_in_project;
 use crate::db::directives::Directive;
 use crate::types::TaskSequenceEvent;
 use anyhow::Result;
@@ -53,6 +54,9 @@ pub struct WaitOptions {
     pub worker_ids: Option<HashSet<String>>,
     /// When set, `notice` events are delivered only if addressed to this seat (`wev.worker_id == seat`).
     pub seat: Option<String>,
+    /// A coordinator's wait for one project ( P1, David 2026-12-18 ): only seats named `<project>` or
+    /// `...-<project>` count ( their task events, joins, stale evictions, hand-offs, directives ).
+    pub project: Option<String>,
     pub heartbeat_worker: Option<String>,
     pub include_stale: bool,
     pub include_directives: bool,
@@ -102,6 +106,9 @@ impl WaitOptions {
         let seat = get_string(args, "seat")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let project = get_string(args, "project")
+            .map(|s| s.trim().trim_start_matches('-').to_string())
+            .filter(|s| !s.is_empty());
         let heartbeat_worker = get_string(args, "heartbeat_worker")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -128,6 +135,7 @@ impl WaitOptions {
             task_ids,
             worker_ids,
             seat,
+            project,
             heartbeat_worker,
             include_stale,
             include_directives,
@@ -177,6 +185,10 @@ pub fn get_tools() -> Vec<Tool> {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional list of worker IDs to filter by."
+            },
+            "project": {
+                "type": "string",
+                "description": "Only this project's seats ( named <project> or ending -<project>, e.g. task for orc-linux-task ): their task events, joins, stale evictions, hand-offs and directives. Notices still follow `seat`."
             },
             "include_stale": {
                 "type": "boolean",
@@ -390,10 +402,11 @@ fn collect_events(
             for d in query_directive_events_since(conn, directive_cursor)? {
                 directive_cursor = d.id;
                 let target_matches = d.target == "*"
-                    || opts
+                    || (opts
                         .worker_ids
                         .as_ref()
-                        .is_none_or(|allowed| allowed.contains(&d.target));
+                        .is_none_or(|allowed| allowed.contains(&d.target))
+                        && in_project(opts, Some(&d.target)));
                 if target_matches {
                     lines.push(format_directive(&d));
                     if lines.len() >= opts.limit {
@@ -514,6 +527,15 @@ fn query_worker_events_since(
     Ok(rows)
 }
 
+/// No project on the wait, or the seat is the project's.
+fn in_project(opts: &WaitOptions, seat: Option<&str>) -> bool {
+    match (&opts.project, seat) {
+        (None, _) => true,
+        (Some(p), Some(s)) => seat_in_project(s, p),
+        (Some(_), None) => false,
+    }
+}
+
 fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
     if wev.event_type == "notice" {
         // A notice to one seat (e.g. "ai_memory changed" to a coordinator): when `seat` is set,
@@ -553,7 +575,8 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
         let matches_worker = opts
             .worker_ids
             .as_ref()
-            .is_none_or(|allowed| allowed.contains(&wev.worker_id));
+            .is_none_or(|allowed| allowed.contains(&wev.worker_id))
+            && in_project(opts, Some(&wev.worker_id));
         if matches_worker {
             return Some(format!("worker {} went stale", wev.worker_id));
         }
@@ -571,7 +594,10 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
                     .as_deref()
                     .is_some_and(|p| allowed.contains(p))
         });
-        if !matches_worker {
+        if !matches_worker
+            || !(in_project(opts, Some(&wev.worker_id))
+                || in_project(opts, wev.peer_worker_id.as_deref()))
+        {
             return None;
         }
         let wt = wev.worktree_id.as_deref().unwrap_or("unknown");
@@ -619,6 +645,9 @@ fn format_join(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
     }
     let me = wev.worker_id.as_str();
     if opts.seat.as_deref() == Some(me) || opts.heartbeat_worker.as_deref() == Some(me) {
+        return None;
+    }
+    if !in_project(opts, Some(me)) {
         return None;
     }
     let details: Value = wev
@@ -726,6 +755,17 @@ fn matches_event(ev: &TaskSequenceEvent, worker: Option<&str>, opts: &WaitOption
         match worker {
             Some(wid) if allowed_workers.contains(wid) => {}
             _ => return false,
+        }
+    }
+
+    // A project's wait: the event's seat is the project's, or ( no seat ) the task's id is `<project>-...`.
+    if let Some(ref project) = opts.project {
+        let ours = match worker {
+            Some(wid) => seat_in_project(wid, project),
+            None => ev.task_id.starts_with(&format!("{}-", project)),
+        };
+        if !ours {
+            return false;
         }
     }
 

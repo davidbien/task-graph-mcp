@@ -1308,7 +1308,7 @@ impl Database {
     }
 
     /// Post a notice to seats: `to` names worker IDs, or is `["coordinators"]` for every seat tagged
-    /// `coordinator`. Any worker ID listed in `except` is dropped from the target list after expansion
+    /// `coordinator`, or `"coordinators:<project>"` for that project's coordinators ( P1 ). Any worker ID listed in `except` is dropped from the target list after expansion
     /// and deduplication (so e.g. a coordinator is not woken by its own push). Each remaining target
     /// gets one `notice` worker event, which wakes its `tg-wait` (and any `--all` wait). Returns
     /// `(event id, worker id)` of each notice; unknown names and excluded seats get none.
@@ -1348,6 +1348,21 @@ impl Database {
                         .query_map([], |r| r.get::<_, String>(0))?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     targets.extend(ids);
+                } else if let Some(project) = t.strip_prefix("coordinators:") {
+                    // One project's coordinators ( P1 ): tagged coordinator, named <project> or ...-<project>.
+                    let project = project.trim();
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM workers WHERE EXISTS
+                             (SELECT 1 FROM json_each(workers.tags) WHERE value = 'coordinator')
+                         ORDER BY id",
+                    )?;
+                    let ids = stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    targets.extend(ids.into_iter().filter(|id| {
+                        !project.is_empty()
+                            && seat_in_project(id, project)
+                    }));
                 } else if !t.is_empty() {
                     let known: bool = tx
                         .query_row("SELECT 1 FROM workers WHERE id = ?1", params![t], |_| Ok(true))
@@ -1451,6 +1466,11 @@ impl Database {
             Ok(())
         })
     }
+}
+
+/// Whether a seat belongs to a project: named `<project>` or ending `-<project>` ( orc-linux-task is `task`'s ) ( P1 ).
+pub fn seat_in_project(seat: &str, project: &str) -> bool {
+    seat == project || seat.ends_with(&format!("-{}", project))
 }
 
 /// What posting a notice did: (event id, seat) for each sent now, and the seats it is held for ( H1 ).
