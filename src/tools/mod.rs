@@ -328,6 +328,7 @@ impl ToolHandler {
                 ))
             }
             "handoff_self" => json(agents::handoff_self(&self.db, arguments)),
+            "set_remote_url" => json(agents::set_remote_url(&self.db, arguments)),
             "disconnect" => json(agents::disconnect(&self.db, &self.config.states, arguments)),
             "list_agents" => agents::list_agents(
                 &self.db,

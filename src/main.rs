@@ -527,6 +527,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         }
         // Update can change status, which affects claimed/ready/blocked views
         "update" => vec![MutationKind::TaskChanged],
+        // A seat's Remote Control link shows on the dashboard
+        "set_remote_url" => vec![MutationKind::AgentChanged],
         // A recorded run attaches gates and may complete findings
         "gate_run" => vec![MutationKind::TaskChanged, MutationKind::AttachmentChanged],
         // Claiming changes task status and agent claims

@@ -333,15 +333,18 @@ async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String
     )))
 }
 
-/// The seats with their Remote Control links from the tmux panes ( newer than one given at connect ), and every
+/// The seats with their Remote Control links, from the tmux panes where a seat sent none, and every
 /// tmux session with a link whose seat is not registered, as a row of its own ( David, 2026-12-18: every working
 /// seat and its link ).
 fn with_tmux_links(
     mut workers: Vec<crate::db::dashboard::DashboardWorker>,
     links: &std::collections::HashMap<String, String>,
 ) -> Vec<crate::db::dashboard::DashboardWorker> {
+    // The link a seat sent wins; the pane's is a fallback for a seat that sent none ( David, 2026-12-18 ).
     for w in workers.iter_mut() {
-        if let Some(l) = links.get(&w.id) {
+        if w.remote_url.is_none()
+            && let Some(l) = links.get(&w.id)
+        {
             w.remote_url = Some(l.clone());
         }
     }
@@ -400,12 +403,11 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         return Html(r#"<div class="empty-state">No workers registered</div>"#.to_string());
     }
 
-    let mut remote_urls = state.db().worker_remote_urls().unwrap_or_default();
-    remote_urls.extend(
-        tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
-            .await
-            .unwrap_or_default(),
-    );
+    // The link a seat sent wins; its tmux pane's is the fallback.
+    let mut remote_urls = tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
+        .await
+        .unwrap_or_default();
+    remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
     let now = now_ms();
     let mut html = String::from(
         r#"<table>
@@ -3801,13 +3803,20 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert_eq!(
             out[0].remote_url.as_deref(),
-            Some("https://claude.ai/code/session_01new")
+            Some("https://claude.ai/code/session_01old"),
+            "the link the seat sent wins over its pane's"
         );
         assert!(out[1].remote_url.is_none());
         assert!(out[2].tmux_only && out[2].id == "neon1-linux-x");
         let html = render_active_workers_html(&out);
         assert!(html.contains(">neon1-linux-x</a>") && html.contains("in tmux, not connected"));
-        assert!(html.contains("https://claude.ai/code/session_01new"));
+        assert!(html.contains("https://claude.ai/code/session_01old"));
+        let out = with_tmux_links(vec![w("opus1-linux-x", None)], &links);
+        assert_eq!(
+            out[0].remote_url.as_deref(),
+            Some("https://claude.ai/code/session_01new"),
+            "none sent: the pane's"
+        );
     }
 
     #[tokio::test]

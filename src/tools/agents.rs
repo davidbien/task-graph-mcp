@@ -84,6 +84,16 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
             prompts,
         ),
         make_tool_with_prompts(
+            "set_remote_url",
+            "Set or update your Remote Control link after connecting ( Remote Control often comes on after start-up: /remote-control ). The dashboard shows your seat's name as this link. An empty string clears it.",
+            json!({
+                "worker_id": { "type": "string", "description": "Your seat name (worker ID)." },
+                "remote_url": { "type": "string", "description": "Your link: https://claude.ai/code/session_... ( Claude Code ) or https://antigravity.google.com/r/... ( agy ); empty clears it." }
+            }),
+            vec!["worker_id", "remote_url"],
+            prompts,
+        ),
+        make_tool_with_prompts(
             "handoff_self",
             "Hand off to yourself: store a note for this seat's next context, before a /clear (Claude Code) or a new chat (Gemini). The note says what is true, what is next, and what waits on the user. It stays pending until the seat's next connect returns it; a newer note replaces a pending one.",
             json!({
@@ -797,4 +807,33 @@ pub fn valid_remote_url(u: &str) -> bool {
         && !u.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`')
         })
+}
+
+/// Set or clear a seat's Remote Control link after connect ( David, 2026-12-18 ).
+pub fn set_remote_url(db: &Database, args: Value) -> Result<Value> {
+    let worker_id =
+        get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
+    let url = get_string(&args, "remote_url").unwrap_or_default();
+    let url = url.trim();
+    if !url.is_empty() && !valid_remote_url(url) {
+        return Err(ToolError::new(
+            crate::error::ErrorCode::InvalidFieldValue,
+            format!(
+                "remote_url must be an https:// link with no spaces or quotes ( at most 2048 characters ), got '{}'",
+                url
+            ),
+        )
+        .into());
+    }
+    if db.get_worker(&worker_id)?.is_none() {
+        return Err(ToolError::new(
+            crate::error::ErrorCode::InvalidFieldValue,
+            format!("Seat '{}' is not connected: connect first", worker_id),
+        )
+        .into());
+    }
+    db.set_worker_remote_url(&worker_id, Some(url))?;
+    Ok(
+        json!({ "worker_id": worker_id, "remote_url": if url.is_empty() { Value::Null } else { json!(url) } }),
+    )
 }

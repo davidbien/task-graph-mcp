@@ -1016,3 +1016,46 @@ fn connect_remote_url_is_stored_kept_and_cleared() {
     assert!(r.get("remote_url").is_none(), "an empty string clears it");
     assert!(db.worker_remote_urls().unwrap().is_empty());
 }
+
+/// set_remote_url: a connected seat sets, changes and clears its link after connect; an unknown seat or a bad link
+/// is refused.
+#[test]
+fn set_remote_url_after_connect() {
+    let db = setup_db();
+    let server_paths = test_server_paths();
+    let app_config = default_app_config();
+    agents::connect(
+        ConnectOptions {
+            db: &db,
+            server_paths: &server_paths,
+            config: &app_config,
+            workflows: &WorkflowsConfig::default(),
+        },
+        json!({ "worker_id": "opus9-linux-x" }),
+    )
+    .unwrap();
+    let url = "https://claude.ai/code/session_01Xkodh9";
+    let r = agents::set_remote_url(
+        &db,
+        json!({ "worker_id": "opus9-linux-x", "remote_url": url }),
+    )
+    .unwrap();
+    assert_eq!(r["remote_url"], url);
+    assert_eq!(db.worker_remote_urls().unwrap()["opus9-linux-x"], url);
+    assert!(
+        agents::set_remote_url(
+            &db,
+            json!({ "worker_id": "opus9-linux-x", "remote_url": "ftp://x" })
+        )
+        .is_err()
+    );
+    assert!(
+        agents::set_remote_url(&db, json!({ "worker_id": "nobody-x", "remote_url": url })).is_err()
+    );
+    agents::set_remote_url(
+        &db,
+        json!({ "worker_id": "opus9-linux-x", "remote_url": "" }),
+    )
+    .unwrap();
+    assert!(db.worker_remote_urls().unwrap().is_empty());
+}
