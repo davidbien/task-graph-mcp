@@ -159,6 +159,13 @@ pub fn normalise(input: &GradeInput) -> Result<GradeInput> {
     }
     if let Some(p) = g.project.as_mut() {
         *p = p.trim().to_string();
+        if p.contains('-') {
+            return Err(anyhow!(
+                "project '{}' has a dash; join a part with an underscore: {}",
+                p,
+                p.replace('-', "_")
+            ));
+        }
     }
     Ok(g)
 }

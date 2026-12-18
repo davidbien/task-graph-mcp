@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// The JSON schema of a grade's fields, shared by `grade` and `create`'s `grade` object.
 pub fn grade_properties() -> Value {
     json!({
-        "project": { "type": "string", "description": "The project: the seat-name suffix ( task, invalid, pente; a sub-project ends the name: pente-ui )." },
+        "project": { "type": "string", "description": "The project: the seat-name suffix ( task, invalid, pente; parts join with an underscore, never a dash: pente_ui )." },
         "class": { "type": "string", "enum": CLASSES, "description": "release, soon, nit or later." },
         "set": { "type": "string", "description": "Who it is dealt to: opus/neon ( medium-end ) or fable/carbon ( high-end ). A model name or medium/high also works." },
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "The effort level that set runs it at." },
@@ -48,7 +48,7 @@ pub fn get_tools() -> Vec<Tool> {
             "findings",
             "The chart: a project's findings, one row each ( Id, What, Class, Deal to, Effort, Estimate, Sanitizer, Status, Waits on ) with counts by set and effort. Filter by project, class, set, open/closed, and a closed-date range ( closed_since=\"today\" ).",
             json!({
-                "project": { "type": "string", "description": "Project ( seat-name suffix ); also lists its sub-projects ( pente lists pente-ui ). Omit for all." },
+                "project": { "type": "string", "description": "Project ( seat-name suffix ); also lists its sub-projects ( parts join with an underscore, never a dash: pente lists pente_ui ). Omit for all." },
                 "class": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "release, soon, nit, later, or several." },
                 "set": { "type": "string", "description": "opus/neon or fable/carbon." },
                 "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "open ( default ): not completed or cancelled. closed: completed or cancelled." },
@@ -284,7 +284,7 @@ pub fn findings(
         .into_iter()
         .filter(|f| match (&project, &f.grade.project) {
             (None, _) => true,
-            (Some(p), Some(fp)) => fp == p || fp.starts_with(&format!("{}-", p)),
+            (Some(p), Some(fp)) => fp == p || fp.starts_with(&format!("{}_", p)),
             (Some(_), None) => false,
         })
         .filter(|f| {

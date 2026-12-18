@@ -1000,7 +1000,7 @@ async fn finding_filed_regraded_and_charted() {
     handler
         .call_tool(
             "create",
-            json!({ "id": "F2", "title": "Pente UI nit", "grade": { "project": "pente-ui", "class": "nit" } }),
+            json!({ "id": "F2", "title": "Pente UI nit", "grade": { "project": "pente_ui", "class": "nit" } }),
             &ctx,
         )
         .await
@@ -1526,4 +1526,176 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
         db.grade_task_from_dashboard("FP1", "david", &Default::default(), &["project".into()])
             .is_err()
     );
+}
+
+/// F2: project parts join with an underscore, never a dash; findings(project=...) matches `<p>_*` only;
+/// V017 rewrites existing dashed project rows ( current and history ).
+#[tokio::test]
+async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
+    let (db, _notify, handler, ctx) = make_env();
+
+    // Dashed project is refused on create ( naming the underscore form ) and makes no task.
+    let err = handler
+        .call_tool(
+            "create",
+            json!({
+                "id": "FD-BAD",
+                "title": "Bad dashed project",
+                "grade": { "project": "invalid-docket", "class": "soon" }
+            }),
+            &ctx,
+        )
+        .await
+        .expect_err("dashed project must be refused");
+    assert_eq!(
+        err.to_string(),
+        "project 'invalid-docket' has a dash; join a part with an underscore: invalid_docket"
+    );
+    assert!(db.get_task("FD-BAD").unwrap().is_none());
+
+    // Valid underscore sub-project and base project are accepted.
+    handler
+        .call_tool(
+            "create",
+            json!({
+                "id": "FD-BASE",
+                "title": "Base invalid finding",
+                "grade": { "project": "invalid", "class": "release" }
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "create",
+            json!({
+                "id": "FD-SUB",
+                "title": "Docket finding",
+                "grade": { "project": "invalid_docket", "class": "soon" }
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // Dashed project is also refused on `grade` and dashboard grading.
+    let err = handler
+        .call_tool(
+            "grade",
+            json!({ "worker_id": "orc8", "task": "FD-BASE", "project": "invalid-ios" }),
+            &ctx,
+        )
+        .await
+        .expect_err("grade must refuse dashed project");
+    assert!(
+        err.to_string().contains(
+            "project 'invalid-ios' has a dash; join a part with an underscore: invalid_ios"
+        ),
+        "{}",
+        err
+    );
+    let err = db
+        .grade_task_from_dashboard(
+            "FD-BASE",
+            "david",
+            &task_graph_mcp::db::grades::GradeInput {
+                project: Some("invalid-docket".into()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect_err("dashboard grade must refuse dashed project");
+    assert!(
+        err.to_string().contains(
+            "project 'invalid-docket' has a dash; join a part with an underscore: invalid_docket"
+        ),
+        "{}",
+        err
+    );
+
+    // Insert a legacy dashed finding (with two history rows) directly into SQLite to verify matching and V017.
+    handler
+        .call_tool(
+            "create",
+            json!({ "id": "FD-LEGACY", "title": "Legacy dashed row" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    db.with_conn(|conn| {
+        let now = task_graph_mcp::db::now_ms();
+        conn.execute(
+            "INSERT INTO task_grades (task_id, project, class, graded_by, graded_at)
+             VALUES ('FD-LEGACY', 'invalid-ios-v1', 'nit', 'reader', ?1)",
+            rusqlite::params![now - 1000],
+        )?;
+        conn.execute(
+            "INSERT INTO task_grades (task_id, project, class, graded_by, graded_at)
+             VALUES ('FD-LEGACY', 'invalid-docket', 'soon', 'orc', ?1)",
+            rusqlite::params![now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // findings(project="invalid") lists invalid and invalid_docket, NOT the dashed row.
+    let listed = jv(handler
+        .call_tool(
+            "findings",
+            json!({ "project": "invalid", "format": "json" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    let ids: Vec<&str> = listed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["task_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"FD-BASE"), "{:?}", ids);
+    assert!(ids.contains(&"FD-SUB"), "{:?}", ids);
+    assert!(!ids.contains(&"FD-LEGACY"), "{:?}", ids);
+
+    // Verify V017 is registered in migrations and rewrites dashed current + history rows to underscores.
+    let has_v17: bool = db
+        .with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM refinery_schema_history WHERE version = 17",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(count == 1)
+        })
+        .unwrap();
+    assert!(has_v17, "V017 must be applied by open_in_memory");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(include_str!("../migrations/V017__project_underscores.sql"))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let hist = db.grade_history("FD-LEGACY").unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].project.as_deref(), Some("invalid_ios_v1"));
+    assert_eq!(hist[1].project.as_deref(), Some("invalid_docket"));
+
+    // Now findings(project="invalid") includes the migrated row too.
+    let after = jv(handler
+        .call_tool(
+            "findings",
+            json!({ "project": "invalid", "format": "json" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    let ids_after: Vec<&str> = after["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["task_id"].as_str().unwrap())
+        .collect();
+    assert!(ids_after.contains(&"FD-LEGACY"), "{:?}", ids_after);
 }
