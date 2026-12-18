@@ -640,6 +640,7 @@ Worker B: mark_file("worker-b", "src/main.rs", "adding tests")
 | [PROCESSES.md](docs/PROCESSES.md) | Release process, changelog maintenance |
 | [GATES.md](docs/GATES.md) | Workflow gate conditions and enforcement |
 | [METRICS.md](docs/METRICS.md) | Experiment metrics definitions and SQL examples |
+| [IDEAS.md](docs/IDEAS.md) | Ideas raised but not yet decided |
 
 ## License
 
