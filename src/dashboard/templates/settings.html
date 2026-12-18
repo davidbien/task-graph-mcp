@@ -85,6 +85,15 @@
         .msg { margin-left: 1rem; font-size: 0.875rem; }
         .msg.saved { color: var(--success); }
         .msg.err { color: var(--accent); }
+        details.card > summary { list-style: none; cursor: pointer; user-select: none; }
+        details.card > summary::-webkit-details-marker { display: none; }
+        details.card > summary h2::before {
+            content: "−"; display: inline-block; width: 1.4rem; height: 1.4rem; line-height: 1.3rem; text-align: center;
+            border: 1px solid var(--text-secondary); border-radius: 0.25rem; color: var(--text-secondary); font-weight: 400;
+        }
+        details.card:not([open]) > summary h2::before { content: "+"; }
+        details.card:not([open]) > summary h2 { margin-bottom: 0; }
+        details.card > summary .hint { color: var(--text-secondary); font-size: 0.8rem; font-weight: 400; }
         h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-top: 1rem; }
     </style>
 </head>
@@ -139,9 +148,19 @@
     // A datetime-local value ( local time ) as qc.iso writes it: "2026-12-18T05:00:00Z".
     const isoOf = v => new Date(v).toISOString().replace(/\.\d{3}Z$/, "Z");
     let POOLS = [];
+    // The page's order ( David, 2026-12-17 ): Antigravity's Claude and GPT, the smallest quota, last.
+    const ORDER = ["claude", "antigravity_gemini", "antigravity_claude_gpt"];
+    const byOrder = (a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99);
+    // Which pools are folded, kept in this browser.
+    const folded = () => { try { return JSON.parse(localStorage.getItem("settings.folded") || "[]"); } catch { return []; } };
+    function remember() {
+        localStorage.setItem("settings.folded", JSON.stringify(
+            [...document.querySelectorAll("details.card")].filter(d => !d.open).map(d => d.dataset.pool)));
+    }
 
     function render(view) {
-        POOLS = view.pools;
+        POOLS = [...view.pools].sort(byOrder);
+        const shut = folded();
         document.getElementById("path").textContent = view.path;
         const st = view.settings || {}, policy = view.policy || {}, cfgSwitch = view.switch_to || {};
         document.getElementById("pools").innerHTML = POOLS.map(p => {
@@ -153,7 +172,11 @@
                     <input name="${p}.${k}" inputmode="decimal" value="${esc(ps[k])}" placeholder="${esc(dflt)}"></div>`;
             }).join("");
             const opts = STATES.map(([v, t]) => `<option value="${v}"${(ov.state || "") === v ? " selected" : ""}>${esc(t)}</option>`).join("");
-            return `<div class="card"><h2>${esc(LABELS[p] || p)}</h2>
+            const brief = [ps.worker_reserve_pct != null ? `workers stop at ${ps.worker_reserve_pct}%` : "",
+                           ps.swap === false ? "hot switch off" : "hot switch on", ov.state ? `override ${ov.state}` : ""]
+                .filter(Boolean).join(" · ");
+            return `<details class="card" data-pool="${p}"${shut.includes(p) ? "" : " open"}>
+                <summary><h2>${esc(LABELS[p] || p)} <span class="hint">${esc(brief)}</span></h2></summary>
                 <div class="grid">${nums}</div>
                 <label class="check"><input type="checkbox" name="${p}.swap"${ps.swap === false ? "" : " checked"}>Hot switch: hand each tree to its standby seat of another pool when this pool stands down</label>
                 <label>Hand trees to, in order<small>pool names, the first that is OK is used: ${esc(POOLS.filter(x => x !== p).join(", "))}</small></label>
@@ -164,8 +187,9 @@
                     <div><label>Until<small>empty: until you clear it; local time</small></label>
                         <input type="datetime-local" name="${p}.override_until" value="${esc(localInput(ov.until))}" style="width: 14em"></div>
                     <div style="flex: 3 1 300px"><label>Reason</label><input class="wide" name="${p}.override_reason" value="${esc(ov.reason)}"></div>
-                </div></div>`;
+                </div></details>`;
         }).join("");
+        document.querySelectorAll("details.card").forEach(d => d.addEventListener("toggle", remember));
     }
 
     // The form as settings, as ai-monitor-web's settings_of_form makes them ( the server checks them as qc does ).
