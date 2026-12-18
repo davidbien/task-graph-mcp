@@ -8,7 +8,7 @@ use crate::config::{GateDefinition, GateEnforcement};
 use crate::db::Database;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Result of evaluating a single gate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +32,12 @@ pub struct GateCheckResult {
     pub unsatisfied_gates: Vec<GateResult>,
 }
 
+/// Whether a `gate/*` attachment's content passes its gate: it begins `pass` or `n/a`, case ignored.
+pub fn gate_content_passes(content: &str) -> bool {
+    let c = content.trim_start().to_ascii_lowercase();
+    c.starts_with("pass") || c.starts_with("n/a")
+}
+
 /// Evaluate gates for a task against its attachments.
 /// Returns only unsatisfied gates.
 ///
@@ -52,8 +58,27 @@ pub fn evaluate_gates(
 ) -> Result<GateCheckResult> {
     // Get all attachment types for this task
     let attachments = db.get_attachments(task_id)?;
+    // A `gate/*` gate passes only when its newest attachment begins `pass` or `n/a` ( task-GATES-1 ): a recorded
+    // failure, or a later run that failed, does not pass it. Other types ( commit, report ) count by being there.
+    let mut newest_gate: HashMap<String, String> = HashMap::new();
+    if attachments
+        .iter()
+        .any(|a| a.attachment_type.starts_with("gate/"))
+    {
+        for a in db.get_attachments_full(task_id, true)? {
+            if a.attachment_type.starts_with("gate/") {
+                newest_gate.insert(a.attachment_type.clone(), a.content.clone());
+            }
+        }
+    }
     let attachment_types: HashSet<String> = attachments
         .iter()
+        .filter(|a| {
+            !a.attachment_type.starts_with("gate/")
+                || newest_gate
+                    .get(&a.attachment_type)
+                    .is_some_and(|c| gate_content_passes(c))
+        })
         .map(|a| a.attachment_type.clone())
         .collect();
 

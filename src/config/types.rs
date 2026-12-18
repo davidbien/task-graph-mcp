@@ -275,6 +275,18 @@ pub struct GateDefinition {
     /// Human-readable description of what this gate requires.
     #[serde(default)]
     pub description: String,
+
+    /// Statuses this gate guards the move to ( e.g. `[completed]` ); empty: every move out ( task-GATES-1 ).
+    /// A finding in `testing` sent back to `pending` after a failed run is not held by its test gates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+}
+
+impl GateDefinition {
+    /// Whether this gate guards a move to `new_status`.
+    pub fn applies_to(&self, new_status: &str) -> bool {
+        self.to.is_empty() || self.to.iter().any(|s| s == new_status)
+    }
 }
 
 /// Definition of a preconfigured attachment key.
@@ -834,11 +846,25 @@ fn default_state_definitions() -> HashMap<String, StateDefinition> {
         StateDefinition {
             exits: vec![
                 "completed".to_string(),
+                "testing".to_string(),
                 "failed".to_string(),
                 "pending".to_string(),
                 "consult".to_string(),
             ],
             timed: true,
+        },
+    );
+
+    defs.insert(
+        "testing".to_string(),
+        StateDefinition {
+            exits: vec![
+                "completed".to_string(),
+                "pending".to_string(),
+                "working".to_string(),
+                "cancelled".to_string(),
+            ],
+            timed: false,
         },
     );
 

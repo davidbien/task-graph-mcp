@@ -1131,7 +1131,7 @@ skipping directly to a terminal state is not permitted.",
             let owner_moved = assignee.is_some() && new_owner != task.worker_id;
             if status_changed || owner_moved {
                 let transition_worker = new_owner.as_deref().or_else(|| {
-                    if new_is_terminal || new_status == "completed" {
+                    if new_is_terminal || new_status == "completed" || new_status == "testing" {
                         Some(agent_id)
                             .filter(|s| !s.is_empty())
                             .or(task.worker_id.as_deref())

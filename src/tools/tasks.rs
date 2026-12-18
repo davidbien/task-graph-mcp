@@ -1114,7 +1114,11 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
 
         if &current_task.status != new_status {
             // Status is changing - check exit gates for the CURRENT status
-            let exit_gates = workflows.get_status_exit_gates(&current_task.status);
+            let exit_gates: Vec<_> = workflows
+                .get_status_exit_gates(&current_task.status)
+                .into_iter()
+                .filter(|g| g.applies_to(new_status))
+                .collect();
 
             if !exit_gates.is_empty() {
                 // Convert references to owned GateDefinitions for evaluate_gates

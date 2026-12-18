@@ -561,6 +561,29 @@ fn append_optional_prompt(target: &mut Option<String>, source: &Option<String>, 
 fn default_state_workflows() -> HashMap<String, StateWorkflow> {
     let mut states = HashMap::new();
 
+    // In test ( task-GATES-1 ): the fix is committed, its test gates are still open. Untimed, so the seat's
+    // claim is freed; a project overlay gates the move to completed on `gate/*` attachments.
+    states.insert(
+        "testing".to_string(),
+        StateWorkflow {
+            exits: vec![
+                "completed".to_string(),
+                "pending".to_string(),
+                "working".to_string(),
+                "cancelled".to_string(),
+            ],
+            timed: false,
+            prompts: TransitionPrompts {
+                enter: Some(
+                    "In test: the fix is committed and its test gates are open. Each gate passes by an attachment \
+whose content begins `pass` or `n/a`: attach(task, type=\"gate/<name>\", content=\"pass at <commit>, <run>\")."
+                        .to_string(),
+                ),
+                exit: None,
+            },
+        },
+    );
+
     states.insert(
         "pending".to_string(),
         StateWorkflow {
@@ -597,6 +620,7 @@ fn default_state_workflows() -> HashMap<String, StateWorkflow> {
         StateWorkflow {
             exits: vec![
                 "completed".to_string(),
+                "testing".to_string(),
                 "failed".to_string(),
                 "pending".to_string(),
             ],
@@ -1219,6 +1243,7 @@ mod tests {
                 gate_type: "gate/commit".to_string(),
                 enforcement: super::super::types::GateEnforcement::Warn,
                 description: "Changes should be committed.".to_string(),
+                to: Vec::new(),
             }],
         );
 

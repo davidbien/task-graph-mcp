@@ -9626,6 +9626,130 @@ mod update_prompts_param_tests {
         assert_eq!(done["status"], "completed");
     }
 
+    /// task-GATES-1: invalid's overlay. A fix goes working -> testing ( commit and report attached ), and leaves
+    /// testing for completed only when every gate/* has passed: its newest attachment begins `pass` or `n/a`.
+    /// A failed run sends it back to pending, not held by the test gates.
+    #[test]
+    fn invalid_overlay_testing_completes_only_when_test_gates_pass() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let mut workflows = WorkflowsConfig::default();
+        let overlay: WorkflowsConfig =
+            serde_yaml::from_str(include_str!("../task-graph/overlay-invalid.yaml"))
+                .expect("overlay parses");
+        workflows.apply_overlay(&overlay);
+        let up = |args: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                args,
+            )
+        };
+        let attach = |t: &str, c: &str| {
+            up(json!({ "worker_id": worker_id, "task": task_id,
+                       "attachments": [{ "type": t, "content": c }] }))
+            .unwrap();
+        };
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+        attach("commit", "abc1234");
+        attach("report", "fixed; the failing test passes");
+        attach("gate/unit", "pass at abc1234: test_x and ctest -R area");
+        let t = up(json!({ "worker_id": worker_id, "task": task_id, "status": "testing" }))
+            .expect("working -> testing with commit and report");
+        assert_eq!(t["status"], "testing");
+        assert!(
+            db.get_task(&task_id).unwrap().unwrap().worker_id.is_none(),
+            "testing is untimed: the seat's claim is freed"
+        );
+
+        // A different seat ( the coordinator ) records the scheduled runs.
+        let coord = "coord-gates";
+        let upc = |args: serde_json::Value| {
+            let mut a = args;
+            a["worker_id"] = json!(coord);
+            a["task"] = json!(task_id);
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                a,
+            )
+        };
+        db.register_worker(
+            Some(coord.into()),
+            vec![],
+            false,
+            &default_ids_config(),
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        let err = upc(json!({ "status": "completed" })).expect_err("ctest, asan, ubsan open");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gate/ctest") && msg.contains("gate/asan") && msg.contains("gate/ubsan"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("gate/unit"), "gate/unit passed: {msg}");
+
+        upc(json!({ "attachments": [{ "type": "gate/ctest", "content": "pass at def5678, nightly" }] }))
+            .unwrap();
+        upc(json!({ "attachments": [{ "type": "gate/ubsan", "content": "n/a: no undefined-behaviour surface" }] }))
+            .unwrap();
+        upc(json!({ "attachments": [{ "type": "gate/asan", "content": "fail at def5678: heap-use-after-free" }] }))
+            .unwrap();
+        let err = upc(json!({ "status": "completed" })).expect_err("asan failed: still open");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gate/asan") && !msg.contains("gate/ctest"),
+            "got: {msg}"
+        );
+
+        // A failed run sends it back, not held by the open test gates.
+        let back = upc(json!({ "status": "pending", "reason": "asan failed at def5678" }))
+            .expect("testing -> pending is not gated");
+        assert_eq!(back["status"], "pending");
+
+        // Fixed again: back in testing, the newest asan run passes, and it completes.
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "testing" })).unwrap();
+        upc(json!({ "attachments": [{ "type": "gate/asan", "content": "Pass at 9abc012, nightly" }] }))
+            .unwrap();
+        let done = upc(json!({ "status": "completed" })).expect("every gate passed: completes");
+        assert_eq!(done["status"], "completed");
+    }
+
+    /// task-GATES-1: `testing` is a base state, so any seat can use it; with no overlay its move to completed
+    /// is not gated.
+    #[test]
+    fn testing_is_a_base_state() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        let up = |args: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                args,
+            )
+        };
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "testing" }))
+            .expect("working -> testing");
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "completed" }))
+            .expect("no overlay: testing -> completed ungated");
+    }
+
     /// Without the overlay ( another project's seats ), the same completion is not gated.
     #[test]
     fn without_project_overlay_completion_is_not_gated() {

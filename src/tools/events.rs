@@ -22,7 +22,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// Default statuses watched when `states` is omitted.
-pub const DEFAULT_WATCH_STATES: &[&str] = &["completed", "failed", "consult"];
+/// `testing`: a seat put a finding down in test ( task-GATES-1 ), which is its report.
+pub const DEFAULT_WATCH_STATES: &[&str] = &["completed", "testing", "failed", "consult"];
 
 /// Also watched by default when the wait names seats ( `worker_ids` ): a task dealt to the seat.
 pub const SEAT_WAKE_STATE: &str = "assigned";

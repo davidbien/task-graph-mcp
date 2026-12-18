@@ -1001,6 +1001,11 @@ async fn task_detail_page(
     } else {
         ""
     };
+    let status_testing = if task.status == "testing" {
+        "selected"
+    } else {
+        ""
+    };
     let status_completed = if task.status == "completed" {
         "selected"
     } else {
@@ -1061,6 +1066,7 @@ async fn task_detail_page(
         .replace("{{status_assigned}}", status_assigned)
         .replace("{{status_working}}", status_working)
         .replace("{{status_completed}}", status_completed)
+        .replace("{{status_testing}}", status_testing)
         .replace("{{status_failed}}", status_failed)
         .replace("{{status_cancelled}}", status_cancelled)
         .replace("{{message}}", &message);
@@ -2297,6 +2303,7 @@ async fn api_metrics_distribution(State(state): State<DashboardServer>) -> Html<
         "pending",
         "assigned",
         "working",
+        "testing",
         "completed",
         "failed",
         "cancelled",

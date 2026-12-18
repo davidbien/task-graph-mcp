@@ -987,3 +987,44 @@ async fn force_reconnect_without_tags_keeps_stored_tags() {
     .await;
     assert_eq!(re3["tags"], json!([]), "re3={}", re3);
 }
+
+/// task-GATES-1: a seat putting a finding in test is its report: a default wait wakes on it, naming the seat.
+#[tokio::test]
+async fn default_wait_wakes_when_a_seat_puts_a_task_in_testing() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat1" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t1", "title": "One" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "seat1", "task": "t1", "status": "working" }),
+    )
+    .await;
+    let start = db.get_max_sequence_id().unwrap();
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "seat1", "task": "t1", "status": "testing", "reason": "unit passed; asan pending" }),
+    )
+    .await;
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start, "timeout_s": 0 }),
+    )
+    .await;
+    let ev = res["events"].as_array().unwrap();
+    assert_eq!(ev.len(), 1, "res={}", res);
+    let line = ev[0].as_str().unwrap();
+    assert!(line.contains("t1 testing by seat1"), "{}", line);
+    assert!(line.contains("asan pending"), "{}", line);
+}
