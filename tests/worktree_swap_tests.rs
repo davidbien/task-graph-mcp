@@ -932,3 +932,44 @@ async fn freed_dealt_task_wakes_its_seat() {
     assert!(n[0].starts_with("next: f-t is free to start"), "{:?}", n);
     assert!(notices_for(&db, "linux9-task").is_empty());
 }
+
+/// list_tasks with several statuses lists every one of them, not just the first ( 2026-12-18: an assigned task
+/// was missing from status=["pending","assigned","working"] ).
+#[tokio::test]
+async fn list_tasks_with_several_statuses_lists_all() {
+    let (_db, _notify, handler, ctx) = make_env();
+    for id in ["orc8", "linux8-task"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    for id in ["s-pending", "s-assigned"] {
+        handler
+            .call_tool("create", json!({ "id": id, "title": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "s-assigned", "assignee": "linux8-task" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let r = handler
+        .call_tool(
+            "list_tasks",
+            json!({ "status": ["pending", "assigned", "working"], "format": "json" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let text = match r {
+        task_graph_mcp::format::ToolResult::Json(v) => v.to_string(),
+        task_graph_mcp::format::ToolResult::Raw(s) => s,
+    };
+    assert!(text.contains("s-pending"), "{}", text);
+    assert!(text.contains("s-assigned"), "{}", text);
+}

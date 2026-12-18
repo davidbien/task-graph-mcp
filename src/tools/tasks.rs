@@ -764,8 +764,11 @@ pub fn list_tasks(
 
             // Check if tag filtering or agent qualification filtering is needed
             let has_tag_filters = tags_any.is_some() || tags_all.is_some() || agent_id.is_some();
+            // Several statuses go by the filtered query too: the plain one takes a single status, and took only the
+            // first of a list ( status=["pending","assigned"] listed no assigned task ).
+            let several_statuses = status_vec.as_ref().is_some_and(|v| v.len() > 1);
 
-            if has_tag_filters {
+            if has_tag_filters || several_statuses {
                 // Use the tag-filtered query
                 // When agent is provided without ready=true, filter by agent's qualification
                 let qualified_agent_tags = if let Some(aid) = &agent_id {
