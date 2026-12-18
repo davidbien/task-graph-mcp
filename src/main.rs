@@ -527,8 +527,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         // File coordination
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle & worktree hot-swap
-        "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive" | "add_overlay"
-        | "remove_overlay" | "bind_worktree" => {
+        "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive"
+        | "add_overlay" | "remove_overlay" | "bind_worktree" => {
             vec![MutationKind::AgentChanged]
         }
         "swap_worktree" | "handoff_ready" | "assume_handoff" => {
@@ -1446,6 +1446,9 @@ async fn api_sync_worker_profiles(
 struct NoticePayload {
     /// Worker IDs, or "coordinators" for every seat tagged coordinator.
     to: Vec<String>,
+    /// Worker IDs to exclude from delivery after expanding and deduplicating `to`.
+    #[serde(default)]
+    except: Vec<String>,
     from: String,
     text: String,
 }
@@ -1463,10 +1466,12 @@ async fn api_post_notice(
             .into_response();
     }
     let db = Arc::clone(&server.tool_handler.load().db);
-    let res = tokio::task::spawn_blocking(move || db.post_notice(&p.to, p.from.trim(), &p.text))
-        .await
-        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
-        .and_then(|r| r);
+    let res = tokio::task::spawn_blocking(move || {
+        db.post_notice(&p.to, &p.except, p.from.trim(), &p.text)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
     match res {
         Ok(sent) => {
             if !sent.is_empty() {
@@ -2501,11 +2506,16 @@ mod http_tests {
         // Notices: a known seat gets one, an unknown name none; its wait sees it, another seat's does not.
         let (st, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
         assert_eq!(st, 200);
-        let wc = serde_json::from_str::<Value>(&body).unwrap()["worker_event_cursor"].as_i64().unwrap();
+        let wc = serde_json::from_str::<Value>(&body).unwrap()["worker_event_cursor"]
+            .as_i64()
+            .unwrap();
         let notice = r#"{"to":["gem-1","ghost-9"],"from":"ai-memory","text":"ai_memory changed: abc1234 test\nsecond line"}"#;
         let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, notice).await;
         assert_eq!(st, 200, "notice body={}", body);
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sent_to"], json!(["gem-1"]));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
+            json!(["gem-1"])
+        );
         let (st, _, body) = raw_http(
             addr,
             "GET",
@@ -2517,17 +2527,29 @@ mod http_tests {
         assert_eq!(st, 200);
         let events = serde_json::from_str::<Value>(&body).unwrap()["events"].clone();
         assert_eq!(events.as_array().unwrap().len(), 1, "events={}", events);
-        assert!(events[0].as_str().unwrap().contains("notice to=gem-1 from=ai-memory — ai_memory changed: abc1234 test"));
+        assert!(
+            events[0]
+                .as_str()
+                .unwrap()
+                .contains("notice to=gem-1 from=ai-memory — ai_memory changed: abc1234 test")
+        );
         let (st, _, body) = raw_http(
             addr,
             "GET",
-            &format!("/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=opus-1", wc),
+            &format!(
+                "/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=opus-1",
+                wc
+            ),
             auth,
             "",
         )
         .await;
         assert_eq!(st, 200);
-        assert!(!body.contains("notice"), "a worker's own wait must not see another seat's notice: {}", body);
+        assert!(
+            !body.contains("notice"),
+            "a worker's own wait must not see another seat's notice: {}",
+            body
+        );
 
         let (st, _, body) = raw_http(
             addr,
@@ -2600,5 +2622,101 @@ mod http_tests {
             let (st_nf, _, _) = raw_http(addr, "GET", p, &[], "").await;
             assert_eq!(st_nf, 404, "unmatched {} must return 404", p);
         }
+    }
+
+    #[tokio::test]
+    async fn post_notice_except_excludes_named_coordinators() {
+        let server = test_server();
+        {
+            let handler = server.tool_handler.load();
+            let ids_cfg = &handler.config.ids;
+            for (id, tags) in [
+                ("orc-a", vec!["coordinator".to_string()]),
+                ("orc-b", vec!["coordinator".to_string()]),
+                ("worker-1", vec!["claude".to_string()]),
+            ] {
+                handler
+                    .db
+                    .register_worker(
+                        Some(id.to_string()),
+                        tags,
+                        true,
+                        ids_cfg,
+                        None,
+                        vec![],
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        let app = build_http_router(server, Some("topsecret".to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+        ];
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
+        assert_eq!(st, 200);
+        let wc = serde_json::from_str::<Value>(&body).unwrap()["worker_event_cursor"]
+            .as_i64()
+            .unwrap();
+
+        // With `except`: orc-a is excluded, orc-b gets the notice, worker-1 is untouched.
+        let payload = r#"{"to":["coordinators"],"except":["orc-a"],"from":"ai-memory","text":"ai_memory changed: push1"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
+        assert_eq!(st, 200, "body={}", body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
+            json!(["orc-b"])
+        );
+
+        let (_, _, body_a) = raw_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=orc-a&include_handoffs=false&include_stale=false",
+                wc
+            ),
+            auth,
+            "",
+        )
+        .await;
+        assert!(
+            !body_a.contains("push1"),
+            "excluded coordinator must get no notice: {}",
+            body_a
+        );
+
+        let (_, _, body_b) = raw_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=orc-b&include_handoffs=false&include_stale=false",
+                wc
+            ),
+            auth,
+            "",
+        )
+        .await;
+        assert!(
+            body_b.contains("notice to=orc-b from=ai-memory"),
+            "other coordinator must receive notice: {}",
+            body_b
+        );
+
+        // Without `except`: both coordinators receive the notice.
+        let payload_all =
+            r#"{"to":["coordinators"],"from":"ai-memory","text":"ai_memory changed: push2"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload_all).await;
+        assert_eq!(st, 200, "body={}", body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
+            json!(["orc-a", "orc-b"])
+        );
     }
 }

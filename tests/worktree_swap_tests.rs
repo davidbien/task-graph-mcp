@@ -594,7 +594,10 @@ async fn worker_info_reports_model_effort_and_workspace() {
     assert_eq!(orc.effort.as_deref(), Some("medium"));
     assert_eq!(orc.worktree_id, None);
     assert_eq!(orc.lease_role, None);
-    assert!(orc.tags.is_empty(), "model and effort must not leak into tags");
+    assert!(
+        orc.tags.is_empty(),
+        "model and effort must not leak into tags"
+    );
 }
 
 /// Notices to "coordinators" reach the seats tagged coordinator, and no others.
@@ -613,6 +616,7 @@ async fn notice_to_coordinators_reaches_coordinator_tagged_seats_only() {
     let sent = db
         .post_notice(
             &["coordinators".to_string(), "nobody".to_string()],
+            &[],
             "ai-memory",
             "ai_memory changed: abc1234",
         )

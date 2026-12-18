@@ -1179,7 +1179,9 @@ impl Database {
                     out.updated.push(id.to_string());
                 } else {
                     let exists: bool = tx
-                        .query_row("SELECT 1 FROM workers WHERE id = ?1", params![id], |_| Ok(true))
+                        .query_row("SELECT 1 FROM workers WHERE id = ?1", params![id], |_| {
+                            Ok(true)
+                        })
                         .optional()?
                         .unwrap_or(false);
                     if exists {
@@ -1195,9 +1197,17 @@ impl Database {
     }
 
     /// Post a notice to seats: `to` names worker IDs, or is `["coordinators"]` for every seat tagged
-    /// `coordinator`. Each target gets one `notice` worker event, which wakes its `tg-wait` (and any
-    /// `--all` wait). Returns (event id, worker id) of each notice; an unknown name gets none.
-    pub fn post_notice(&self, to: &[String], from: &str, text: &str) -> Result<Vec<(i64, String)>> {
+    /// `coordinator`. Any worker ID listed in `except` is dropped from the target list after expansion
+    /// and deduplication (so e.g. a coordinator is not woken by its own push). Each remaining target
+    /// gets one `notice` worker event, which wakes its `tg-wait` (and any `--all` wait). Returns
+    /// `(event id, worker id)` of each notice; unknown names and excluded seats get none.
+    pub fn post_notice(
+        &self,
+        to: &[String],
+        except: &[String],
+        from: &str,
+        text: &str,
+    ) -> Result<Vec<(i64, String)>> {
         let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1226,6 +1236,14 @@ impl Database {
             }
             targets.sort();
             targets.dedup();
+            if !except.is_empty() {
+                let excluded: std::collections::HashSet<&str> = except
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                targets.retain(|wid| !excluded.contains(wid.as_str()));
+            }
             let mut out = Vec::new();
             for wid in targets {
                 tx.execute(
