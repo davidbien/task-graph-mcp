@@ -1599,6 +1599,93 @@ async fn metrics_page() -> Html<&'static str> {
     Html(templates::METRICS_TEMPLATE)
 }
 
+/// Quota page - each pool's remaining capacity and its burn rate over time.
+async fn quota_page() -> Html<&'static str> {
+    Html(templates::QUOTA_TEMPLATE)
+}
+
+/// The quota poller's state directory: `TASK_GRAPH_QUOTA_DIR`, else `~/.local/share/quota-poller`.
+fn quota_dir() -> std::path::PathBuf {
+    std::env::var_os("TASK_GRAPH_QUOTA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share/quota-poller")))
+        .unwrap_or_default()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuotaSeriesQuery {
+    hours: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuotaReading {
+    observed_at: Option<i64>,
+    pool: String,
+    window: String,
+    remaining_pct: Option<f64>,
+    resets_at: Option<i64>,
+}
+
+/// Bucket width for the quota series: one point per pool and window every 5 minutes (the newest in it).
+const QUOTA_BUCKET_S: i64 = 300;
+
+/// Read the poller's history (one JSON reading a line) into `{ "pool/window": [[t, pct, resets_at], ...] }`,
+/// newest reading per bucket, oldest first; readings older than `since` are left out.
+fn quota_series_from(history: &str, since: i64) -> serde_json::Map<String, serde_json::Value> {
+    use std::collections::BTreeMap;
+    let mut by: BTreeMap<String, BTreeMap<i64, (i64, f64, Option<i64>)>> = BTreeMap::new();
+    for line in history.lines() {
+        let Ok(r) = serde_json::from_str::<QuotaReading>(line) else {
+            continue;
+        };
+        let (Some(t), Some(pct)) = (r.observed_at, r.remaining_pct) else {
+            continue;
+        };
+        if t < since {
+            continue;
+        }
+        let key = format!("{}/{}", r.pool, r.window);
+        let bucket = by.entry(key).or_default().entry(t / QUOTA_BUCKET_S).or_insert((t, pct, r.resets_at));
+        if t >= bucket.0 {
+            *bucket = (t, pct, r.resets_at);
+        }
+    }
+    by.into_iter()
+        .map(|(k, pts)| {
+            let arr: Vec<serde_json::Value> = pts
+                .into_values()
+                .map(|(t, pct, reset)| serde_json::json!([t, pct, reset]))
+                .collect();
+            (k, serde_json::Value::Array(arr))
+        })
+        .collect()
+}
+
+/// Quota series API: `{ now, hours, series: { "pool/window": [[t, pct, resets_at]] }, pools: <last.json pools> }`.
+async fn api_quota_series(Query(q): Query<QuotaSeriesQuery>) -> Json<serde_json::Value> {
+    let hours = q.hours.unwrap_or(72).clamp(1, 24 * 14) as i64;
+    let dir = quota_dir();
+    let res = tokio::task::spawn_blocking(move || {
+        let now = now_ms() / 1000;
+        let history = std::fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
+        let series = quota_series_from(&history, now - hours * 3600);
+        let last: serde_json::Value = std::fs::read_to_string(dir.join("last.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "now": now,
+            "hours": hours,
+            "series": series,
+            "pools": last.get("pools").cloned().unwrap_or(serde_json::Value::Null),
+            "updated_at": last.get("updated_at").cloned().unwrap_or(serde_json::Value::Null),
+        })
+    })
+    .await
+    .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
+    Json(res)
+}
+
 /// File marks stats API endpoint for htmx - returns HTML fragment with stats.
 async fn api_file_marks_stats(State(state): State<DashboardServer>) -> Html<String> {
     let stats = state.db().get_file_marks_stats().unwrap_or({
@@ -2546,6 +2633,8 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/activity", get(activity_page))
         .route("/file-marks", get(file_marks_page))
         .route("/metrics", get(metrics_page))
+        .route("/quota", get(quota_page))
+        .route("/api/quota/series", get(api_quota_series))
         .route("/graph", get(graph_page))
         .route("/sql", get(sql_query_page))
         // htmx fragment routes (for periodic refresh)
@@ -2783,6 +2872,30 @@ pub fn start_server_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_series_buckets_newest_per_5_minutes_and_skips_old_and_bad_lines() {
+        let h = [
+            r#"{"observed_at": 1000, "pool": "claude", "window": "weekly", "remaining_pct": 90.0, "resets_at": 9000}"#,
+            r#"{"observed_at": 1100, "pool": "claude", "window": "weekly", "remaining_pct": 89.0, "resets_at": 9000}"#,
+            r#"{"observed_at": 1300, "pool": "claude", "window": "weekly", "remaining_pct": 88.0, "resets_at": 9000}"#,
+            r#"{"observed_at": 50, "pool": "claude", "window": "weekly", "remaining_pct": 99.0}"#,
+            r#"not json"#,
+            r#"{"observed_at": 1200, "pool": "antigravity_gemini", "window": "five_hour", "remaining_pct": 40.0, "resets_at": null}"#,
+        ]
+        .join("\n");
+        let s = quota_series_from(&h, 900);
+        // 1000 and 1100 share bucket 3 (900..1200): the newer wins; 1300 is bucket 4; 50 is too old.
+        assert_eq!(
+            s["claude/weekly"],
+            serde_json::json!([[1100, 89.0, 9000], [1300, 88.0, 9000]])
+        );
+        assert_eq!(
+            s["antigravity_gemini/five_hour"],
+            serde_json::json!([[1200, 40.0, null]])
+        );
+        assert_eq!(s.len(), 2);
+    }
 
     #[test]
     fn test_health_response_serialization() {

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quota - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #1a1a2e;
+            --bg-secondary: #16213e;
+            --bg-tertiary: #0f3460;
+            --text-primary: #eaeaea;
+            --text-secondary: #a0a0a0;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #60a5fa;
+            --series-1: #338ced;   /* validated: dark mode on #16213e */
+            --grid: rgba(255, 255, 255, 0.07);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
+        .filters { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1.25rem; }
+        .filters button {
+            background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--bg-tertiary);
+            border-radius: 0.375rem; padding: 0.35rem 0.9rem; cursor: pointer; font: inherit; font-size: 0.875rem;
+        }
+        .filters button.active { color: var(--text-primary); background: var(--bg-tertiary); }
+        .card { background: var(--bg-secondary); border: 1px solid var(--bg-tertiary); border-radius: 0.5rem;
+                padding: 1.25rem; margin-bottom: 1.5rem; }
+        .card h2 { font-size: 1.1rem; margin-bottom: 0.25rem; display: flex; gap: 0.75rem; align-items: center; }
+        .reason { color: var(--text-secondary); font-size: 0.8rem; margin-bottom: 0.75rem; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+        th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--bg-tertiary); }
+        th { color: var(--text-secondary); font-weight: 500; }
+        td.num { font-variant-numeric: tabular-nums; }
+        .state { font-size: 0.75rem; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 1rem; border: 1px solid; }
+        .state.ok { color: var(--success); }
+        .state.warn { color: var(--warning); }
+        .state.bad { color: var(--accent); }
+        .window { margin-top: 0.75rem; }
+        .window h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-bottom: 0.25rem; }
+        .chart { position: relative; }
+        .chart .label { font-size: 0.75rem; color: var(--text-secondary); margin: 0.4rem 0 0.1rem; }
+        svg { display: block; width: 100%; height: auto; }
+        svg text { fill: var(--text-secondary); font-size: 11px; font-family: inherit; }
+        .tip {
+            position: absolute; pointer-events: none; background: var(--bg-primary); color: var(--text-primary);
+            border: 1px solid var(--bg-tertiary); border-radius: 0.375rem; padding: 0.3rem 0.5rem;
+            font-size: 0.75rem; white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
+        }
+        .empty { color: var(--text-secondary); font-size: 0.875rem; padding: 0.5rem 0; }
+    </style>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota" class="active">Quota</a>
+        </div>
+    </nav>
+
+    <main>
+        <h1>Quota</h1>
+        <div class="sub" id="sub">Each pool's capacity left, and how fast it is being spent ( its first derivative ), from the quota poller.</div>
+
+        <div class="filters" id="filters">
+            <button data-hours="24">24 h</button>
+            <button data-hours="72" class="active">3 days</button>
+            <button data-hours="192">8 days</button>
+        </div>
+
+        <div class="card">
+            <table>
+                <thead><tr><th>Pool</th><th>Window</th><th>Left</th><th>Burn ( 3 h )</th><th>Empties</th><th>Resets</th><th>State</th></tr></thead>
+                <tbody id="summary"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+            </table>
+        </div>
+
+        <div id="pools"></div>
+    </main>
+
+    <script>
+    const WINDOWS = [["five_hour", "5-hour window"], ["weekly", "Weekly window"]];
+    const RATE_SPAN_S = 30 * 60;      // burn rate: the drop over the last 30 minutes ...
+    const RATE_MIN_S = 10 * 60;       // ... once at least 10 minutes of readings are in hand
+    const GAP_S = 20 * 60;            // no line across a 20-minute hole in the readings
+    let hours = 72;
+
+    const fmtTime = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const fmtTick = (t, step) => new Date(t * 1000).toLocaleString([], step >= 24 * 3600
+        ? { month: "short", day: "numeric" }
+        : step >= 12 * 3600 ? { month: "short", day: "numeric", hour: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
+    // A clean axis top: 1, 2, 2.5 or 5 times a power of ten, in 4 steps.
+    function niceMax(v) {
+        const raw = Math.max(v, 0.4) / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+        const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+        return step * 4;
+    }
+    const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const stateClass = s => s === "OK" ? "ok" : (s === "WIND_DOWN" || s === "WAIT" ? "warn" : "bad");
+    const stateIcon = s => s === "OK" ? "●" : (stateClass(s) === "warn" ? "▲" : "■");
+
+    // A reset (capacity jumps back up, or the reset time moves) starts a new segment: no line or rate across it.
+    function segments(points) {
+        const segs = [];
+        let cur = [];
+        for (const p of points) {
+            const prev = cur[cur.length - 1];
+            const reset = prev && (p[1] > prev[1] + 0.5 || (p[2] && prev[2] && Math.abs(p[2] - prev[2]) > 600));
+            if (prev && (reset || p[0] - prev[0] > GAP_S)) { segs.push(cur); cur = []; }
+            cur.push(p);
+        }
+        if (cur.length) segs.push(cur);
+        return segs;
+    }
+
+    // The first derivative of the descent, as a burn rate ( %/h, positive while capacity is spent ).
+    function burn(segs) {
+        return segs.map(seg => {
+            const out = [];
+            let j = 0;
+            for (let i = 0; i < seg.length; i++) {
+                while (seg[i][0] - seg[j][0] > RATE_SPAN_S) j++;
+                const dt = seg[i][0] - seg[j][0];
+                // Capacity only rises at a reset ( which starts a new segment ): a rise within one is jitter, shown as 0.
+                if (dt >= RATE_MIN_S) out.push([seg[i][0], Math.max(0, (seg[j][1] - seg[i][1]) / (dt / 3600))]);
+            }
+            return out;
+        }).filter(s => s.length);
+    }
+
+    const W = 900, H = 150, M = { l: 44, r: 12, t: 8, b: 22 };
+
+    function chart(segs, x0, x1, yMax, yFmt, tipFmt) {
+        const pw = W - M.l - M.r, ph = H - M.t - M.b;
+        const yMin = 0;
+        const sx = t => M.l + (t - x0) / (x1 - x0) * pw;
+        const sy = v => M.t + ph - (v - yMin) / (yMax - yMin || 1) * ph;
+        let g = "";
+        for (let k = 0; k <= 4; k++) {
+            const v = yMin + (yMax - yMin) * k / 4, y = sy(v);
+            g += `<line x1="${M.l}" x2="${W - M.r}" y1="${y}" y2="${y}" stroke="var(--grid)"/>`;
+            g += `<text x="${M.l - 6}" y="${y + 4}" text-anchor="end">${yFmt(v, yMax)}</text>`;
+        }
+        const span = x1 - x0, step = span <= 26 * 3600 ? 4 * 3600 : span <= 80 * 3600 ? 12 * 3600 : 24 * 3600;
+        const off = new Date().getTimezoneOffset() * 60;
+        for (let t = Math.ceil((x0 - off) / step) * step + off; t <= x1; t += step) {
+            g += `<text x="${sx(t)}" y="${H - 6}" text-anchor="middle">${esc(fmtTick(t, step))}</text>`;
+        }
+        const lines = segs.map(s => s.length === 1
+            ? `<circle cx="${sx(s[0][0])}" cy="${sy(s[0][1])}" r="2" fill="var(--series-1)"/>`
+            : `<path d="${s.map((p, i) => (i ? "L" : "M") + sx(p[0]).toFixed(1) + "," + sy(p[1]).toFixed(1)).join("")}"
+                     fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`).join("");
+        const svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img">${g}${lines}
+            <line class="xh" y1="${M.t}" y2="${M.t + ph}" stroke="var(--text-secondary)" stroke-dasharray="3 3" visibility="hidden"/>
+            <circle class="dot" r="4" fill="var(--series-1)" stroke="var(--bg-secondary)" stroke-width="2" visibility="hidden"/>
+            <rect class="hit" x="${M.l}" y="0" width="${pw}" height="${H}" fill="transparent"/></svg>`;
+        const el = document.createElement("div");
+        el.className = "chart";
+        el.innerHTML = svg + `<div class="tip"></div>`;
+        const pts = segs.flat();
+        const s = el.querySelector("svg"), tip = el.querySelector(".tip");
+        const xh = s.querySelector(".xh"), dot = s.querySelector(".dot");
+        s.querySelector(".hit").addEventListener("mousemove", ev => {
+            if (!pts.length) return;
+            const r = s.getBoundingClientRect();
+            const t = x0 + ((ev.clientX - r.left) / r.width * W - M.l) / pw * (x1 - x0);
+            let best = pts[0];
+            for (const p of pts) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+            const px = sx(best[0]), py = sy(best[1]);
+            xh.setAttribute("x1", px); xh.setAttribute("x2", px); xh.setAttribute("visibility", "visible");
+            dot.setAttribute("cx", px); dot.setAttribute("cy", py); dot.setAttribute("visibility", "visible");
+            tip.textContent = fmtTime(best[0]) + " — " + tipFmt(best[1]);
+            tip.style.display = "block";
+            const left = px / W * r.width;
+            tip.style.left = Math.min(left + 10, r.width - tip.offsetWidth - 4) + "px";
+            tip.style.top = Math.max(0, py / H * r.height - 34) + "px";
+        });
+        s.querySelector(".hit").addEventListener("mouseleave", () => {
+            xh.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.style.display = "none";
+        });
+        return el;
+    }
+
+    function render(data) {
+        const pools = data.pools || {};
+        const names = Array.from(new Set([...Object.keys(pools),
+            ...Object.keys(data.series || {}).map(k => k.split("/")[0])])).sort();
+        document.getElementById("sub").textContent =
+            "Each pool's capacity left, and how fast it is being spent ( its first derivative ), from the quota poller" +
+            (data.updated_at ? " — last poll " + fmtTime(Date.parse(data.updated_at) / 1000) : "") + ".";
+        // Summary table: also the table view of the charts below.
+        const rows = [];
+        for (const pool of names) {
+            for (const [w, wname] of WINDOWS) {
+                const ws = (pools[pool] || {})[w];
+                if (!ws) continue;
+                const st = ws.state || (pools[pool] || {}).state || "";
+                rows.push(`<tr><td>${esc(pool)}</td><td>${esc(wname)}</td>
+                    <td class="num">${ws.remaining_pct != null ? ws.remaining_pct.toFixed(0) + "%" : "-"}</td>
+                    <td class="num">${ws.rate_pct_per_hour != null ? ws.rate_pct_per_hour.toFixed(2) + " %/h" : "-"}</td>
+                    <td class="num">${ws.empties_at ? esc(fmtTime(ws.empties_at)) : "-"}</td>
+                    <td class="num">${ws.resets_at ? esc(fmtTime(ws.resets_at)) : "-"}</td>
+                    <td>${st ? `<span class="state ${stateClass(st)}">${stateIcon(st)} ${esc(st)}</span>` : ""}</td></tr>`);
+            }
+        }
+        document.getElementById("summary").innerHTML = rows.join("") ||
+            `<tr><td colspan="7" class="empty">No quota status: is the quota poller running on this machine?</td></tr>`;
+
+        const x1 = data.now, x0 = data.now - data.hours * 3600;
+        const root = document.getElementById("pools");
+        root.innerHTML = "";
+        for (const pool of names) {
+            const p = pools[pool] || {};
+            const card = document.createElement("div");
+            card.className = "card";
+            card.innerHTML = `<h2>${esc(pool)} ${p.state ? `<span class="state ${stateClass(p.state)}">${stateIcon(p.state)} ${esc(p.state)}</span>` : ""}</h2>
+                <div class="reason">${esc(p.reason || "")}</div>`;
+            let any = false;
+            for (const [w, wname] of WINDOWS) {
+                const pts = (data.series || {})[pool + "/" + w];
+                if (!pts || !pts.length) continue;
+                any = true;
+                const segs = segments(pts);
+                const rate = burn(segs);
+                const box = document.createElement("div");
+                box.className = "window";
+                box.innerHTML = `<h3>${esc(wname)}</h3><div class="label">Remaining ( % of the window )</div>`;
+                box.appendChild(chart(segs, x0, x1, 100, v => v.toFixed(0) + "%", v => v.toFixed(1) + "% left"));
+                const lab = document.createElement("div");
+                lab.className = "label";
+                lab.textContent = "Burn rate ( %/h, the drop over the last 30 minutes; a reset breaks the line )";
+                box.appendChild(lab);
+                const rMax = niceMax(Math.max(0, ...rate.flat().map(q => q[1])));
+                box.appendChild(rate.length
+                    ? chart(rate, x0, x1, rMax, (v, top) => v.toFixed(top < 4 ? 1 : 0), v => v.toFixed(2) + " %/h")
+                    : Object.assign(document.createElement("div"), { className: "empty", textContent: "Not enough readings for a rate yet." }));
+                card.appendChild(box);
+            }
+            if (!any) card.appendChild(Object.assign(document.createElement("div"),
+                { className: "empty", textContent: "No readings in this range." }));
+            root.appendChild(card);
+        }
+    }
+
+    async function load() {
+        try {
+            const r = await fetch("/api/quota/series?hours=" + hours);
+            render(await r.json());
+        } catch (e) {
+            document.getElementById("summary").innerHTML = `<tr><td colspan="7" class="empty">Could not load: ${esc(e)}</td></tr>`;
+        }
+    }
+
+    document.getElementById("filters").addEventListener("click", ev => {
+        const b = ev.target.closest("button");
+        if (!b) return;
+        hours = +b.dataset.hours;
+        document.querySelectorAll("#filters button").forEach(x => x.classList.toggle("active", x === b));
+        load();
+    });
+    load();
+    setInterval(load, 60000);
+    </script>
+</body>
+</html>

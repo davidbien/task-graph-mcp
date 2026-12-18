@@ -32,3 +32,6 @@ pub const DEP_GRAPH_TEMPLATE: &str = include_str!("templates/dep_graph.html");
 
 /// The SQL query interface page template for power users.
 pub const SQL_QUERY_TEMPLATE: &str = include_str!("templates/sql_query.html");
+
+/// The quota page: each pool's remaining capacity and burn rate over time.
+pub const QUOTA_TEMPLATE: &str = include_str!("templates/quota.html");
