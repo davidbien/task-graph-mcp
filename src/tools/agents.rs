@@ -66,6 +66,14 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
                 "max_claims": {
                     "type": "integer",
                     "description": "Maximum concurrent task claims (default: 1). Use 0 for unlimited."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Model this seat runs (e.g. opus, neon, carbon). Shown on the dashboard, apart from tags."
+                },
+                "effort": {
+                    "type": "string",
+                    "description": "Effort level this seat runs at (e.g. low, medium, high, xhigh, max). Shown on the dashboard."
                 }
             }),
             vec![],
@@ -258,6 +266,11 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
     let overlays = get_string_array(&args, "overlays").unwrap_or_default();
     let worker = db.register_worker(
         worker_id, tags, force, ids_config, workflow, overlays, max_claims,
+    )?;
+    db.set_worker_profile(
+        &worker.id,
+        get_string(&args, "model").as_deref(),
+        get_string(&args, "effort").as_deref(),
     )?;
 
     // Build config summary for the response

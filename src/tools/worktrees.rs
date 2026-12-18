@@ -22,6 +22,7 @@ pub fn get_tools() -> Vec<Tool> {
                 "project": { "type": "string", "description": "Optional project key grouping worktrees." },
                 "pool": { "type": "string", "description": "Quota pool for this seat (e.g. claude, antigravity_gemini, antigravity_claude_gpt)." },
                 "model_kind": { "type": "string", "description": "Optional model label (e.g. opus, carbon, neon)." },
+                "effort": { "type": "string", "description": "Optional effort level the seat runs at (e.g. low, medium, high, xhigh, max)." },
                 "make_active": { "type": "boolean", "description": "Activate immediately if worktree is idle (default: true when idle, false when occupied)." }
             }),
             vec!["worker_id"],
@@ -84,6 +85,7 @@ pub fn bind_worktree(db: &Database, args: Value) -> Result<Value> {
         project: get_string(&args, "project"),
         pool: get_string(&args, "pool"),
         model_kind: get_string(&args, "model_kind"),
+        effort: get_string(&args, "effort"),
         make_active: get_bool(&args, "make_active"),
     };
     let wt = db.bind_worktree(&input)?;

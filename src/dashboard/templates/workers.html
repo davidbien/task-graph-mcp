@@ -457,7 +457,7 @@
             </div>
             <div id="workers-list"
                  hx-get="/api/workers/list"
-                 hx-trigger="load, every 5s"
+                 hx-trigger="load, every 5s, refresh"
                  hx-swap="innerHTML">
                 <div class="empty-state">Loading workers...</div>
             </div>
@@ -470,24 +470,45 @@
     </div>
 
     <script>
+        // Worker rows the user has opened. The list is redrawn every 5 s, which rebuilds every
+        // row closed, so the open ones are reopened (and their details reloaded) after each redraw.
+        const openWorkerDetails = new Set();
+
+        function showWorkerDetail(workerId) {
+            const detailRow = document.getElementById('worker-detail-' + workerId);
+            if (!detailRow) return false;
+            detailRow.classList.add('show');
+            const expandIcon = document.getElementById('expand-icon-' + workerId);
+            if (expandIcon) expandIcon.classList.add('expanded');
+            // The hx-get listens on the inner .detail-content; events bubble up, not down,
+            // so the trigger must be sent to that element, not to the row.
+            const content = detailRow.querySelector('.detail-content');
+            if (content) htmx.trigger(content, 'load-details');
+            return true;
+        }
+
         // Toggle expandable worker details
         function toggleWorkerDetail(workerId) {
             const detailRow = document.getElementById('worker-detail-' + workerId);
-            const expandIcon = document.getElementById('expand-icon-' + workerId);
-
-            if (detailRow) {
-                detailRow.classList.toggle('show');
-                if (expandIcon) {
-                    expandIcon.classList.toggle('expanded');
-                }
-
-                // Load details via htmx if not already loaded
-                if (detailRow.classList.contains('show') && !detailRow.dataset.loaded) {
-                    htmx.trigger(detailRow, 'load-details');
-                    detailRow.dataset.loaded = 'true';
-                }
+            if (!detailRow) return;
+            if (detailRow.classList.contains('show')) {
+                detailRow.classList.remove('show');
+                const expandIcon = document.getElementById('expand-icon-' + workerId);
+                if (expandIcon) expandIcon.classList.remove('expanded');
+                openWorkerDetails.delete(workerId);
+            } else {
+                openWorkerDetails.add(workerId);
+                showWorkerDetail(workerId);
             }
         }
+
+        document.body.addEventListener('htmx:afterSwap', function(evt) {
+            if (evt.detail.target && evt.detail.target.id === 'workers-list') {
+                for (const workerId of Array.from(openWorkerDetails)) {
+                    if (!showWorkerDetail(workerId)) openWorkerDetails.delete(workerId);
+                }
+            }
+        });
 
         // Show toast notification
         function showToast(message, type) {

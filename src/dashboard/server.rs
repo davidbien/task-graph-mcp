@@ -213,6 +213,9 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             <tr>
                 <th></th>
                 <th>Worker ID</th>
+                <th>Model</th>
+                <th>Effort</th>
+                <th>Workspace</th>
                 <th>Tags</th>
                 <th>Registered</th>
                 <th>Last Heartbeat</th>
@@ -247,6 +250,27 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             .map(|t| format!(r#"<span class="tag">{}</span>"#, html_escape(t)))
             .collect();
 
+        // Model, effort and workspace, apart from tags
+        let dash = || r#"<span class="time-ago">-</span>"#.to_string();
+        let model_html = worker
+            .model_kind
+            .as_deref()
+            .map(html_escape)
+            .unwrap_or_else(dash);
+        let effort_html = worker
+            .effort
+            .as_deref()
+            .map(html_escape)
+            .unwrap_or_else(dash);
+        let workspace_html = match worker.worktree_id.as_deref() {
+            Some(wt) => format!(
+                r#"{} <span class="tag">{}</span>"#,
+                html_escape(wt),
+                html_escape(worker.lease_role.as_deref().unwrap_or("standby"))
+            ),
+            None => dash(),
+        };
+
         // Escape worker ID for use in HTML attribute
         let worker_id_escaped = html_escape(&worker.id);
         let worker_id_attr = worker.id.replace('"', "&quot;").replace('\'', "&#39;");
@@ -255,13 +279,16 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             r#"<tr class="expandable-row" onclick="toggleWorkerDetail('{worker_id_attr}')">
                 <td><span id="expand-icon-{worker_id_attr}" class="expand-icon">&#9654;</span></td>
                 <td><div class="worker-status"><span class="status-dot {status_class}"></span>{worker_id_escaped}</div></td>
+                <td>{model_html}</td>
+                <td>{effort_html}</td>
+                <td>{workspace_html}</td>
                 <td>{tags_html}</td>
                 <td><span class="time-ago">{registered_text}</span></td>
                 <td><span class="time-ago {heartbeat_class}">{heartbeat_text}</span></td>
                 <td>{claim_count}</td>
             </tr>
             <tr id="worker-detail-{worker_id_attr}" class="detail-row">
-                <td colspan="6">
+                <td colspan="9">
                     <div class="detail-content"
                          hx-get="/api/workers/{worker_id_attr}/details"
                          hx-trigger="load-details"
@@ -272,6 +299,9 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             </tr>"#,
             worker_id_attr = worker_id_attr,
             worker_id_escaped = worker_id_escaped,
+            model_html = model_html,
+            effort_html = effort_html,
+            workspace_html = workspace_html,
             status_class = status_class,
             tags_html = if tags_html.is_empty() { "<span class=\"tag\">none</span>".to_string() } else { tags_html },
             registered_text = registered_text,

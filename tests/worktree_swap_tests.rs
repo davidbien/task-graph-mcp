@@ -533,3 +533,66 @@ async fn security_and_audit_regressions_covered() {
     let task = db.get_task(&tid).unwrap().unwrap();
     assert_eq!(task.worker_id.as_deref(), Some("neon-seat"));
 }
+
+/// Dashboard workers page: model, effort and workspace come back apart from tags, with each seat's lease role.
+#[tokio::test]
+async fn worker_info_reports_model_effort_and_workspace() {
+    let (db, _notify, handler, ctx) = make_env();
+
+    handler
+        .call_tool(
+            "bind_worktree",
+            json!({ "worker_id": "neon9-linux-task", "worktree": "vengeance:/data/dv/t9", "pool": "antigravity_gemini", "model_kind": "neon", "effort": "high" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "bind_worktree",
+            json!({ "worker_id": "linux9-task", "worktree": "vengeance:/data/dv/t9", "pool": "claude" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "orc9-linux-task", "model": "opus", "effort": "medium" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    // Reconnecting with force keeps the binding; a later effort replaces the old one.
+    handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "linux9-task", "force": true, "model": "opus", "effort": "xhigh" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let states = StatesConfig::default();
+    let infos = db.list_workers_info(&states).unwrap();
+    let get = |id: &str| infos.iter().find(|w| w.id == id).unwrap().clone();
+
+    let neon = get("neon9-linux-task");
+    assert_eq!(neon.model_kind.as_deref(), Some("neon"));
+    assert_eq!(neon.effort.as_deref(), Some("high"));
+    assert_eq!(neon.worktree_id.as_deref(), Some("vengeance:/data/dv/t9"));
+    assert_eq!(neon.lease_role.as_deref(), Some("active"));
+
+    let claude = get("linux9-task");
+    assert_eq!(claude.model_kind.as_deref(), Some("opus"));
+    assert_eq!(claude.effort.as_deref(), Some("xhigh"));
+    assert_eq!(claude.worktree_id.as_deref(), Some("vengeance:/data/dv/t9"));
+    assert_eq!(claude.lease_role.as_deref(), Some("standby"));
+
+    let orc = get("orc9-linux-task");
+    assert_eq!(orc.model_kind.as_deref(), Some("opus"));
+    assert_eq!(orc.effort.as_deref(), Some("medium"));
+    assert_eq!(orc.worktree_id, None);
+    assert_eq!(orc.lease_role, None);
+    assert!(orc.tags.is_empty(), "model and effort must not leak into tags");
+}

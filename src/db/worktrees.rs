@@ -118,6 +118,9 @@ pub struct BindWorktreeInput {
     pub pool: Option<String>,
     #[serde(default)]
     pub model_kind: Option<String>,
+    /// Effort level the seat runs at (e.g. low, medium, high, xhigh, max).
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub make_active: Option<bool>,
 }
@@ -540,6 +543,11 @@ impl Database {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let effort = input
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let project = input
             .project
             .as_deref()
@@ -559,13 +567,14 @@ impl Database {
                 .unwrap_or(1);
 
             tx.execute(
-                "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence, pool, model_kind)
-                 VALUES (?1, '[]', 1, ?2, ?2, ?3, ?4, ?5)
+                "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence, pool, model_kind, effort)
+                 VALUES (?1, '[]', 1, ?2, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                      last_heartbeat = excluded.last_heartbeat,
                      pool = COALESCE(excluded.pool, workers.pool),
-                     model_kind = COALESCE(excluded.model_kind, workers.model_kind)",
-                params![wid, now, initial_seq, pool, model_kind],
+                     model_kind = COALESCE(excluded.model_kind, workers.model_kind),
+                     effort = COALESCE(excluded.effort, workers.effort)",
+                params![wid, now, initial_seq, pool, model_kind, effort],
             )?;
 
             // Resolve canonical worktree ID if (machine, path) already exists under an explicit slug

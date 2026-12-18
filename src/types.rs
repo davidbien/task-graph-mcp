@@ -175,6 +175,21 @@ pub struct WorkerInfo {
     /// Overlay names applied on top of the workflow (e.g., ["git", "user-request"])
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<String>,
+    /// Quota pool of this seat (e.g. claude, antigravity_gemini)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Model the seat runs (e.g. opus, neon, carbon)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_kind: Option<String>,
+    /// Effort level the seat runs at (e.g. low, medium, high, xhigh, max)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Worktree (workspace) the seat is bound to, as `machine:/abs/path`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    /// The seat's place on its worktree: active, pending (incoming swap) or standby
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_role: Option<String>,
 }
 
 /// Task priority as an integer (higher = more important).

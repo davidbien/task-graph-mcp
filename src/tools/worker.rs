@@ -44,7 +44,9 @@ pub fn get_tools() -> Vec<Tool> {
                 "task_id": { "type": "string", "description": "Optional task ID to fetch/claim." },
                 "claim_ready": { "type": "boolean", "description": "Claim next ready task if none assigned." },
                 "worktree": { "type": "string", "description": "Optional 'machine:/abs/path' worktree to bind." },
-                "pool": { "type": "string", "description": "Optional quota pool (e.g. claude, antigravity_gemini)." }
+                "pool": { "type": "string", "description": "Optional quota pool (e.g. claude, antigravity_gemini)." },
+                "model": { "type": "string", "description": "Optional model you run (e.g. opus, neon, carbon); shown on the dashboard." },
+                "effort": { "type": "string", "description": "Optional effort level you run at (e.g. low, medium, high, xhigh, max); shown on the dashboard." }
             }),
             vec!["worker_id"],
         ),
@@ -246,6 +248,8 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
     let claim_ready = get_bool(&args, "claim_ready").unwrap_or(false);
     let worktree_arg = get_string(&args, "worktree");
     let pool_arg = get_string(&args, "pool");
+    let model_arg = get_string(&args, "model");
+    let effort_arg = get_string(&args, "effort");
 
     if let Some(wt_spec) = worktree_arg {
         handler.db.bind_worktree(&BindWorktreeInput {
@@ -256,11 +260,15 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
             project: None,
             pool: pool_arg,
             model_kind: None,
+            effort: None,
             make_active: None,
         })?;
     } else {
         ensure_worker(handler, &worker_id, pool_arg.as_deref())?;
     }
+    handler
+        .db
+        .set_worker_profile(&worker_id, model_arg.as_deref(), effort_arg.as_deref())?;
 
     // Check if this seat is currently parked on standby for a shared worktree
     if let WorkerLeasePosition::Standby {

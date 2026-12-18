@@ -532,8 +532,14 @@ impl Database {
                 "SELECT w.id, w.tags, w.max_claims, w.registered_at, w.last_heartbeat,
                         (SELECT COUNT(*) FROM tasks WHERE worker_id = w.id AND {}) as claim_count,
                         (SELECT current_thought FROM tasks WHERE worker_id = w.id AND {} AND current_thought IS NOT NULL LIMIT 1) as current_thought,
-                        w.last_status, w.last_phase, w.last_task_id, w.workflow, w.overlays
-                 FROM workers w ORDER BY w.registered_at DESC",
+                        w.last_status, w.last_phase, w.last_task_id, w.workflow, w.overlays,
+                        w.pool, w.model_kind, w.effort, w.worktree_id,
+                        CASE WHEN w.worktree_id IS NULL THEN NULL
+                             WHEN wt.active_worker_id = w.id THEN 'active'
+                             WHEN wt.pending_worker_id = w.id THEN 'pending'
+                             ELSE 'standby' END as lease_role
+                 FROM workers w LEFT JOIN worktrees wt ON wt.id = w.worktree_id
+                 ORDER BY w.registered_at DESC",
                 status_in, status_in_thought
             );
 
@@ -552,11 +558,18 @@ impl Database {
                 let last_task_id: Option<String> = row.get(9)?;
                 let workflow: Option<String> = row.get(10)?;
                 let overlays_json: Option<String> = row.get(11)?;
+                let profile = WorkerProfileCols {
+                    pool: row.get(12)?,
+                    model_kind: row.get(13)?,
+                    effort: row.get(14)?,
+                    worktree_id: row.get(15)?,
+                    lease_role: row.get(16)?,
+                };
 
-                Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json))
+                Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile))
             })?
             .filter_map(|r| r.ok())
-            .map(|(id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json)| {
+            .map(|(id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile)| {
                 let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                 let overlays = parse_overlays(&overlays_json);
                 crate::types::WorkerInfo {
@@ -572,6 +585,11 @@ impl Database {
                     last_task_id,
                     workflow,
                     overlays,
+                    pool: profile.pool,
+                    model_kind: profile.model_kind,
+                    effort: profile.effort,
+                    worktree_id: profile.worktree_id,
+                    lease_role: profile.lease_role,
                 }
             })
             .collect();
@@ -608,8 +626,13 @@ impl Database {
                 "SELECT DISTINCT w.id, w.tags, w.max_claims, w.registered_at, w.last_heartbeat,
                         (SELECT COUNT(*) FROM tasks WHERE worker_id = w.id AND {}) as claim_count,
                         (SELECT current_thought FROM tasks WHERE worker_id = w.id AND {} AND current_thought IS NOT NULL LIMIT 1) as current_thought,
-                        w.last_status, w.last_phase, w.last_task_id, w.workflow, w.overlays
-                 FROM workers w WHERE 1=1",
+                        w.last_status, w.last_phase, w.last_task_id, w.workflow, w.overlays,
+                        w.pool, w.model_kind, w.effort, w.worktree_id,
+                        CASE WHEN w.worktree_id IS NULL THEN NULL
+                             WHEN wt.active_worker_id = w.id THEN 'active'
+                             WHEN wt.pending_worker_id = w.id THEN 'pending'
+                             ELSE 'standby' END as lease_role
+                 FROM workers w LEFT JOIN worktrees wt ON wt.id = w.worktree_id WHERE 1=1",
                 status_clause, status_clause
             );
             let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -659,11 +682,18 @@ impl Database {
                     let last_task_id: Option<String> = row.get(9)?;
                     let workflow: Option<String> = row.get(10)?;
                     let overlays_json: Option<String> = row.get(11)?;
+                let profile = WorkerProfileCols {
+                    pool: row.get(12)?,
+                    model_kind: row.get(13)?,
+                    effort: row.get(14)?,
+                    worktree_id: row.get(15)?,
+                    lease_role: row.get(16)?,
+                };
 
-                    Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json))
+                    Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile))
                 })?
                 .filter_map(|r| r.ok())
-                .map(|(id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json)| {
+                .map(|(id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile)| {
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                     let overlays = parse_overlays(&overlays_json);
                     crate::types::WorkerInfo {
@@ -679,6 +709,11 @@ impl Database {
                         last_task_id,
                         workflow,
                         overlays,
+                        pool: profile.pool,
+                        model_kind: profile.model_kind,
+                        effort: profile.effort,
+                        worktree_id: profile.worktree_id,
+                        lease_role: profile.lease_role,
                     }
                 })
                 .collect();
@@ -1074,4 +1109,40 @@ pub(crate) fn get_claim_count_internal(
     let param_refs: Vec<&dyn rusqlite::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
     let count: i32 = stmt.query_row(param_refs.as_slice(), |row| row.get(0))?;
     Ok(count)
+}
+
+/// Profile columns read alongside a worker row (pool, model, effort, worktree, lease role).
+struct WorkerProfileCols {
+    pool: Option<String>,
+    model_kind: Option<String>,
+    effort: Option<String>,
+    worktree_id: Option<String>,
+    lease_role: Option<String>,
+}
+
+impl Database {
+    /// Record the model and effort level a seat runs at. `None` leaves a value unchanged;
+    /// an empty string clears it.
+    pub fn set_worker_profile(
+        &self,
+        worker_id: &str,
+        model_kind: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        if model_kind.is_none() && effort.is_none() {
+            return Ok(());
+        }
+        let norm = |v: Option<&str>| v.map(|s| s.trim().to_string());
+        let (model_kind, effort) = (norm(model_kind), norm(effort));
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workers SET
+                     model_kind = CASE WHEN ?2 IS NULL THEN model_kind ELSE NULLIF(?2, '') END,
+                     effort = CASE WHEN ?3 IS NULL THEN effort ELSE NULLIF(?3, '') END
+                 WHERE id = ?1",
+                params![worker_id, model_kind, effort],
+            )?;
+            Ok(())
+        })
+    }
 }
