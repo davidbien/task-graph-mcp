@@ -1813,3 +1813,130 @@ async fn notice_to_unregistered_seat_is_held_until_it_registers() {
     assert_eq!(sent.len(), 1);
     assert!(held.is_empty());
 }
+
+/// task-SEAT-QUESTION-1: a question on a seat's screen goes to its project's coordinators by notice and to David's
+/// phone, with its link, once a question; again only when it shows another, or asks again after an answer.
+#[tokio::test]
+async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once() {
+    let (db, _notify, handler, ctx) = make_env();
+    for (seat, tags) in [
+        ("orc8-qa", json!(["coordinator"])),
+        ("orc8-other", json!(["coordinator"])),
+        ("neon8-qa", json!([])),
+    ] {
+        handler
+            .call_tool("connect", json!({ "worker_id": seat, "tags": tags }), &ctx)
+            .await
+            .unwrap();
+    }
+    let sent = std::sync::Mutex::new(Vec::<(String, String, Option<String>)>::new());
+    let ntfy = |t: &str, b: &str, c: Option<&str>| {
+        sent.lock()
+            .unwrap()
+            .push((t.to_string(), b.to_string(), c.map(String::from)));
+    };
+    let link = "https://antigravity.google.com/r/abc-v2";
+    let links = std::collections::HashMap::from([("neon8-qa".to_string(), link.to_string())]);
+    let mut seen = std::collections::HashMap::new();
+    let ask = |q: &str| std::collections::HashMap::from([("neon8-qa".to_string(), q.to_string())]);
+    use task_graph_mcp::remote_links::alert_new_questions;
+
+    let a = alert_new_questions(
+        &db,
+        &mut seen,
+        &ask("Run this command? ls -la"),
+        &links,
+        &ntfy,
+    );
+    assert_eq!(a.alerted.len(), 1);
+    assert_eq!(a.alerted[0].2, vec!["orc8-qa".to_string()]);
+    {
+        let s = sent.lock().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, "neon8-qa asks: Run this command? ls -la");
+        assert!(s[0].1.contains(link), "{}", s[0].1);
+        assert_eq!(s[0].2.as_deref(), Some(link));
+    }
+    let to_orc = notices_for(&db, "orc8-qa");
+    assert_eq!(to_orc.len(), 1);
+    assert!(to_orc[0].contains("Run this command? ls -la") && to_orc[0].contains(link));
+    assert!(notices_for(&db, "orc8-other").is_empty());
+
+    // The same question still shown: nothing more.
+    let a = alert_new_questions(
+        &db,
+        &mut seen,
+        &ask("Run this command? ls -la"),
+        &links,
+        &ntfy,
+    );
+    assert!(a.alerted.is_empty());
+    // Another question: told again.
+    alert_new_questions(
+        &db,
+        &mut seen,
+        &ask("Should the color be red or blue?"),
+        &links,
+        &ntfy,
+    );
+    // Answered ( the screen asks nothing ), then the first question again: told again.
+    let none = std::collections::HashMap::new();
+    assert!(
+        alert_new_questions(&db, &mut seen, &none, &links, &ntfy)
+            .alerted
+            .is_empty()
+    );
+    alert_new_questions(
+        &db,
+        &mut seen,
+        &ask("Run this command? ls -la"),
+        &links,
+        &ntfy,
+    );
+    assert_eq!(sent.lock().unwrap().len(), 3);
+    assert_eq!(notices_for(&db, "orc8-qa").len(), 3);
+}
+
+/// task-SEAT-QUESTION-1: a seat on the full profile asks through task-graph too: `ask` attaches the question and
+/// records the event a coordinator's wait wakes on.
+#[tokio::test]
+async fn ask_is_offered_on_the_full_profile() {
+    let (db, _notify, handler, ctx) = make_env();
+    assert!(handler.get_tools().iter().any(|t| t.name == "ask"));
+    handler
+        .call_tool("connect", json!({ "worker_id": "opus8-qa" }), &ctx)
+        .await
+        .unwrap();
+    let t = jv(handler
+        .call_tool(
+            "create",
+            json!({ "worker_id": "opus8-qa", "id": "qa-ask-1", "title": "x" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    let id = t["id"].as_str().unwrap_or("qa-ask-1").to_string();
+    handler
+        .call_tool(
+            "claim",
+            json!({ "worker_id": "opus8-qa", "task": id }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let r = jv(handler
+        .call_tool(
+            "ask",
+            json!({ "worker_id": "opus8-qa", "task_id": id, "question": "Which table: workers or seats?" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(r["ok"], true, "{}", r);
+    let evs = db.get_sequence_events_since(0, 1000).unwrap_or_default();
+    assert!(
+        evs.iter()
+            .any(|e| e.reason.as_deref() == Some("question: Which table: workers or seats?")),
+        "no question event"
+    );
+}

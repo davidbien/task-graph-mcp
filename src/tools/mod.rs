@@ -214,6 +214,9 @@ impl ToolHandler {
         // Advisory tools
         tools.extend(advisories::get_tools());
 
+        // `ask`: a seat's question to its coordinator ( task-SEAT-QUESTION-1 ), as on the slim profile
+        tools.extend(worker::get_tools().into_iter().filter(|t| t.name == "ask"));
+
         // Findings: grades and the chart ( G1-G3 )
         tools.extend(grades::get_tools());
 
@@ -329,6 +332,9 @@ impl ToolHandler {
             }
             "handoff_self" => json(agents::handoff_self(&self.db, arguments)),
             "set_remote_url" => json(agents::set_remote_url(&self.db, arguments)),
+            // A seat's question goes to its coordinator through task-graph, never its client's screen
+            //  ( task-SEAT-QUESTION-1 ): the slim profile's `ask`, offered to every seat.
+            "ask" => json(worker::ask(self, arguments)),
             "disconnect" => json(agents::disconnect(&self.db, &self.config.states, arguments)),
             "list_agents" => agents::list_agents(
                 &self.db,

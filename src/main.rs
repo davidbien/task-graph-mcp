@@ -1580,6 +1580,69 @@ fn spawn_notice_scheduler(server: TaskGraphServer) {
     });
 }
 
+/// How often the seats' screens are read for a question nobody has answered ( task-SEAT-QUESTION-1 ).
+const QUESTION_WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Watch the seats' tmux screens on this machine for a client's question ( a permission prompt, a multiple-choice
+/// question ): tell the seat's coordinators by notice and David by ntfy ( `TASK_GRAPH_NTFY_URL` ), with its Remote
+/// Control link, once a question ( task-SEAT-QUESTION-1 ).
+fn spawn_question_watch(server: TaskGraphServer) {
+    let shutdown = server.shutdown_token.clone();
+    let ntfy_url = std::env::var("TASK_GRAPH_NTFY_URL")
+        .ok()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    if ntfy_url.is_none() {
+        info!("Question watch: TASK_GRAPH_NTFY_URL not set, coordinators only");
+    }
+    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(QUESTION_WATCH_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let seen = Arc::clone(&seen);
+            let ntfy_url = ntfy_url.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let prompts = task_graph_mcp::remote_links::local_prompts();
+                let mut links = task_graph_mcp::remote_links::local_remote_links();
+                links.extend(db.worker_remote_urls().unwrap_or_default());
+                let Ok(mut seen) = seen.lock() else {
+                    return Default::default();
+                };
+                task_graph_mcp::remote_links::alert_new_questions(
+                    &db,
+                    &mut seen,
+                    &prompts,
+                    &links,
+                    &|title, body, click| {
+                        if let Some(u) = ntfy_url.as_deref() {
+                            task_graph_mcp::remote_links::send_ntfy(u, title, body, click);
+                        }
+                    },
+                )
+            })
+            .await;
+            if let Ok(a) = res
+                && !a.alerted.is_empty()
+            {
+                for (seat, q, coords) in &a.alerted {
+                    info!(
+                        "Question on {}'s screen: {} ( told [{}] )",
+                        seat,
+                        q,
+                        coords.join(", ")
+                    );
+                }
+                server.broadcast_mutations(&[MutationKind::AgentChanged], "seat_question");
+            }
+        }
+    });
+}
+
 /// `POST /api/notices`: one notice event per target seat, waking its wait (e.g. ai_memory changed).
 async fn api_post_notice(
     State(server): State<TaskGraphServer>,
@@ -2152,6 +2215,7 @@ async fn run_http_server(
     let shutdown_token = server.shutdown_token.clone();
     let shutdown_notify = Arc::clone(&server.event_notify);
     spawn_notice_scheduler(server.clone());
+    spawn_question_watch(server.clone());
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;

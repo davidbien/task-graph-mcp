@@ -25,6 +25,108 @@ const PREFIXES: &[&str] = &[
 const TTL: Duration = Duration::from_secs(30);
 
 static CACHE: Mutex<Option<(Instant, HashMap<String, String>)>> = Mutex::new(None);
+static PROMPTS: Mutex<Option<(Instant, HashMap<String, String>)>> = Mutex::new(None);
+
+/// How long a reading of the seats' screens for a question is kept.
+const PROMPT_TTL: Duration = Duration::from_secs(15);
+
+/// Footer words only a client's question or menu shows ( task-SEAT-QUESTION-1, read from live screens on
+/// 2026-12-18 ): Claude Code `↑/↓ to navigate · enter to select · esc to cancel`, `enter to confirm · esc to ...`;
+/// agy `↑/↓ Navigate · enter Select · esc Skip`.
+const PROMPT_FOOTERS: &[&str] = &["enter to select", "enter to confirm", "enter select"];
+
+fn is_option_line(l: &str) -> bool {
+    let t = l.trim_start();
+    let rest = t
+        .strip_prefix('\u{276f}')
+        .or_else(|| t.strip_prefix('>'))
+        .map(str::trim_start);
+    rest.is_some_and(|r| r.starts_with("1.") || r.starts_with("1)"))
+}
+
+fn clean(l: &str) -> String {
+    let t: String = l
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{2502}')
+        .chars()
+        .take(200)
+        .collect();
+    t.trim().to_string()
+}
+
+/// The question a client's screen is blocked on, if it shows one ( task-SEAT-QUESTION-1 ): Claude Code's
+/// multiple-choice question or permission prompt, agy's question or approval ( its status line says
+/// `⚑ 1 needs you` ). Gives the line above the choices ( `Should the color be red or blue?`, `Run this command?` ), with
+/// the command when agy asks to run one.
+pub fn find_prompt(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(40)..];
+    let lower: Vec<String> = tail.iter().map(|l| l.to_lowercase()).collect();
+    let agy_needs = lower
+        .iter()
+        .any(|l| l.contains('\u{2691}') && l.contains("needs you"));
+    let option_at = tail.iter().position(|l| is_option_line(l));
+    let footer = lower.iter().enumerate().any(|(i, l)| {
+        PROMPT_FOOTERS.iter().any(|f| l.contains(f))
+            || (option_at.is_some_and(|o| i > o) && l.contains("esc to cancel"))
+    });
+    if !agy_needs && !footer {
+        return None;
+    }
+    // The question: the line above the first choice ( the menu's first line when no choice is numbered ).
+    let first_choice = option_at.or_else(|| {
+        tail.iter()
+            .rposition(|l| PROMPT_FOOTERS.iter().any(|f| l.to_lowercase().contains(f)))
+            .and_then(|f| {
+                tail[..f]
+                    .iter()
+                    .rposition(|l| l.trim_start().starts_with('\u{276f}'))
+            })
+    });
+    let mut question = first_choice
+        .and_then(|c| {
+            tail[..c]
+                .iter()
+                .rev()
+                .map(|l| clean(l))
+                .find(|l| !l.is_empty())
+        })
+        .unwrap_or_else(|| "waits for an answer".to_string());
+    if let Some(r) = lower
+        .iter()
+        .rposition(|l| l.trim().starts_with("requesting permission for"))
+        && let Some(cmd) = tail.get(r + 1).map(|l| clean(l))
+        && !cmd.is_empty()
+    {
+        question = format!("{} {}", question, cmd);
+    }
+    Some(question)
+}
+
+/// Seats ( tmux sessions on this machine ) whose screen shows a question: session name -> the question. Reads the
+/// visible screen only, cached 15 s.
+pub fn local_prompts() -> HashMap<String, String> {
+    let Ok(mut cache) = PROMPTS.lock() else {
+        return HashMap::new();
+    };
+    if let Some((at, p)) = cache.as_ref()
+        && at.elapsed() < PROMPT_TTL
+    {
+        return p.clone();
+    }
+    let mut prompts = HashMap::new();
+    if let Some(sessions) = tmux(&["list-sessions", "-F", "#{session_name}"]) {
+        for s in sessions.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let target = format!("={}:", s);
+            if let Some(text) = tmux(&["capture-pane", "-p", "-J", "-t", &target])
+                && let Some(q) = find_prompt(&text)
+            {
+                prompts.insert(s.to_string(), q);
+            }
+        }
+    }
+    *cache = Some((Instant::now(), prompts.clone()));
+    prompts
+}
 
 /// The newest Remote Control link in `text`, if any.
 pub fn find_link(text: &str) -> Option<String> {
@@ -128,9 +230,123 @@ pub fn local_remote_links() -> HashMap<String, String> {
     links
 }
 
+/// A seat's project: its name's last part ( `neon2-linux-invalid` -> `invalid` ).
+pub fn seat_project(seat: &str) -> &str {
+    seat.rsplit_once('-').map(|(_, p)| p).unwrap_or(seat)
+}
+
+/// What one look at the seats' screens did ( task-SEAT-QUESTION-1 ).
+#[derive(Debug, Default, PartialEq)]
+pub struct QuestionAlerts {
+    /// ( seat, question, its coordinators told ).
+    pub alerted: Vec<(String, String, Vec<String>)>,
+}
+
+/// Tell David and the coordinators of each seat whose client shows a question nobody has answered: once a question,
+/// again only when the seat shows another. `seen` keeps seat -> question between looks; a seat whose screen no
+/// longer asks is taken out of it. `prompts` and `links` are the screens' questions and the seats' Remote Control
+/// links; `ntfy` sends the phone notice ( title, body, link ).
+pub fn alert_new_questions(
+    db: &crate::db::Database,
+    seen: &mut HashMap<String, String>,
+    prompts: &HashMap<String, String>,
+    links: &HashMap<String, String>,
+    ntfy: &dyn Fn(&str, &str, Option<&str>),
+) -> QuestionAlerts {
+    seen.retain(|seat, q| prompts.get(seat) == Some(q));
+    let mut out = QuestionAlerts::default();
+    let mut fresh: Vec<(&String, &String)> = prompts
+        .iter()
+        .filter(|(seat, q)| seen.get(*seat) != Some(*q))
+        .collect();
+    fresh.sort();
+    if fresh.is_empty() {
+        return out;
+    }
+    let workers = db.get_active_workers().unwrap_or_default();
+    for (seat, q) in fresh {
+        let link = links.get(seat).map(String::as_str);
+        let body = match link {
+            Some(l) => format!("{}\nAnswer it at {}", q, l),
+            None => format!("{}\n( no Remote Control link: tmux attach -t {} )", q, seat),
+        };
+        ntfy(&format!("{} asks: {}", seat, q), &body, link);
+        let coords: Vec<String> = workers
+            .iter()
+            .filter(|w| {
+                w.is_coordinator && w.id != *seat && seat_project(&w.id) == seat_project(seat)
+            })
+            .map(|w| w.id.clone())
+            .collect();
+        if !coords.is_empty() {
+            let text = format!(
+                "{} waits on a question in its client, not through task-graph: {} | {}",
+                seat,
+                q,
+                link.map(|l| format!("answer it at {}", l))
+                    .unwrap_or_else(|| format!("tmux attach -t {}", seat))
+            );
+            let _ = db.post_notice(&coords, &[], seat, &text);
+        }
+        seen.insert(seat.clone(), q.clone());
+        out.alerted.push((seat.clone(), q.clone(), coords));
+    }
+    out
+}
+
+/// Send a notice to David's phone by ntfy ( `url` the topic's, `TASK_GRAPH_NTFY_URL` ), as the Claude hooks do.
+pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) {
+    let title = title.replace(['\n', '\r'], " ");
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-s",
+        "-m",
+        "10",
+        "-H",
+        &format!("Title: {}", title),
+        "-H",
+        "Tags: question",
+    ]);
+    if let Some(c) = click {
+        cmd.args(["-H", &format!("Click: {}", c)]);
+    }
+    cmd.args(["--data-binary", body, url]);
+    let _ = cmd.output();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Screens read from live probe seats on 2026-12-18.
+    const CLAUDE_ASK: &str = "\u{276f} Use the AskUserQuestion tool to ask me.\n\u{2500}\u{2500}\u{2500}\n  Ask \u{b7} Color\n  Should the color be red or blue?\n  \u{276f} 1. Red\n       Use red as the color.\n    2. Blue\n    3. Type something else\n  \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\n";
+    const CLAUDE_MENU: &str = "  Claude in Chrome extension detected\n  Claude will use your Chrome browser by default.\n  \u{276f} No, keep browser tools off\n    Yes, use my browser\n  enter to confirm \u{b7} esc to keep browser tools off\n";
+    const AGY_PERMISSION: &str = "> Run the shell command: ls -la\nCommand\n\u{2500}\u{2500}\nRequesting permission for:\n   ls -la\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation\n  4. No, cancel\n  \u{2191}/\u{2193} Navigate \u{b7} tab Amend \u{b7} ctrl+g edit/expand command\nesc to cancel        accept-edits \u{b7} Gemini Neon \u{b7} medium \u{b7} \u{2691} 1 needs you \u{b7} alt+[ agents\n";
+    const AGY_QUESTION: &str = "? Should the color be red or blue?\nQuestion\nQuestion 1/1: Should the color be red or blue?\n> 1. Red\n  2. Blue\n  3. Write-in...\n  \u{2191}/\u{2193} Navigate \u{b7} enter Select \u{b7} esc Skip\nesc to cancel   auto \u{b7} Gemini Neon \u{b7} medium \u{b7} \u{2691} 1 needs you\n";
+    const CLAUDE_IDLE: &str = "\u{2733} Worked for 19s\n\u{2500}\u{2500}\n\u{276f}             \n\u{2500}\u{2500}\n  Opus 5.5 | ctx 22%\n  \u{23f5}\u{23f5} bypass permissions on \u{b7} 1 shell \u{b7} \u{2193} to manage\n";
+    const AGY_WORKING: &str = "\u{25cb} Running (cmake --build ...) (ctrl+o to expand)\n  Still compiling.\n\u{2500}\u{2500}\n>\n\u{2500}\u{2500}\n? for shortcuts      auto \u{b7} Gemini Neon \u{b7} medium \u{b7} 3 task(s) \u{b7} /tasks\n";
+
+    #[test]
+    fn finds_a_question_on_either_client_screen() {
+        assert_eq!(
+            find_prompt(CLAUDE_ASK).as_deref(),
+            Some("Should the color be red or blue?")
+        );
+        assert_eq!(
+            find_prompt(CLAUDE_MENU).as_deref(),
+            Some("Claude will use your Chrome browser by default.")
+        );
+        assert_eq!(
+            find_prompt(AGY_PERMISSION).as_deref(),
+            Some("Run this command? ls -la")
+        );
+        assert_eq!(
+            find_prompt(AGY_QUESTION).as_deref(),
+            Some("Question 1/1: Should the color be red or blue?")
+        );
+        assert_eq!(find_prompt(CLAUDE_IDLE), None);
+        assert_eq!(find_prompt(AGY_WORKING), None);
+    }
 
     #[test]
     fn finds_the_newest_link_of_either_kind() {

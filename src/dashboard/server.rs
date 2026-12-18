@@ -190,6 +190,19 @@ fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
     }
 }
 
+/// The mark of a seat whose client shows a question nobody has answered ( task-SEAT-QUESTION-1 ): its name links to
+/// its Remote Control page, where David answers it.
+fn waiting_badge_html(question: Option<&str>) -> String {
+    match question {
+        Some(q) => format!(
+            r#" <span class="asks-badge" title="{}">&#9873; asks: {}</span>"#,
+            html_escape(q),
+            html_escape(&q.chars().take(80).collect::<String>())
+        ),
+        None => String::new(),
+    }
+}
+
 fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker]) -> String {
     if workers.is_empty() {
         return r#"<div class="empty-state">No active workers</div>"#.to_string();
@@ -219,7 +232,16 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
     );
 
     let append_worker_row = |out: &mut String, w: &crate::db::dashboard::DashboardWorker| {
-        let name_html = seat_name_html(&w.id, w.remote_url.as_deref());
+        let name_html = format!(
+            "{}{}",
+            seat_name_html(&w.id, w.remote_url.as_deref()),
+            waiting_badge_html(w.waiting_on.as_deref())
+        );
+        let row_class_extra = if w.waiting_on.is_some() {
+            " is-asking"
+        } else {
+            ""
+        };
         let (dot_class, row_class, state_text) = match (
             w.active_task_status.as_deref(),
             w.active_task_id.as_deref(),
@@ -259,7 +281,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
             dash()
         };
         out.push_str(&format!(
-            r#"<tr class="worker-row {row_class}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{name_html}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
+            r#"<tr class="worker-row {row_class}{row_class_extra}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{name_html}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
         ));
     };
 
@@ -271,7 +293,13 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
         let names_html = coords
             .iter()
-            .map(|c| seat_name_html(&c.id, c.remote_url.as_deref()))
+            .map(|c| {
+                format!(
+                    "{}{}",
+                    seat_name_html(&c.id, c.remote_url.as_deref()),
+                    waiting_badge_html(c.waiting_on.as_deref())
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let models: Vec<String> = coords
@@ -325,12 +353,19 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
 async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state.db().get_active_workers().unwrap_or_default();
-    let links = tokio::task::spawn_blocking(crate::remote_links::local_remote_links)
-        .await
-        .unwrap_or_default();
-    Html(render_active_workers_html(&with_tmux_links(
-        workers, &links,
-    )))
+    let (links, prompts) = tokio::task::spawn_blocking(|| {
+        (
+            crate::remote_links::local_remote_links(),
+            crate::remote_links::local_prompts(),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let mut workers = with_tmux_links(workers, &links);
+    for w in workers.iter_mut() {
+        w.waiting_on = prompts.get(&w.id).cloned();
+    }
+    Html(render_active_workers_html(&workers))
 }
 
 /// The seats with their Remote Control links, from the tmux panes where a seat sent none, and every
@@ -368,6 +403,7 @@ fn with_tmux_links(
             active_task_status: None,
             remote_url: links.get(s).cloned(),
             tmux_only: true,
+            waiting_on: None,
         });
     }
     workers
@@ -408,6 +444,9 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         .await
         .unwrap_or_default();
     remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
+    let prompts = tokio::task::spawn_blocking(crate::remote_links::local_prompts)
+        .await
+        .unwrap_or_default();
     let now = now_ms();
     let mut html = String::from(
         r#"<table>
@@ -474,8 +513,11 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         };
 
         // The seat's name, a link to its Remote Control page when it gave one
-        let worker_id_escaped =
-            seat_name_html(&worker.id, remote_urls.get(&worker.id).map(String::as_str));
+        let worker_id_escaped = format!(
+            "{}{}",
+            seat_name_html(&worker.id, remote_urls.get(&worker.id).map(String::as_str)),
+            waiting_badge_html(prompts.get(&worker.id).map(String::as_str))
+        );
         let worker_id_attr = worker.id.replace('"', "&quot;").replace('\'', "&#39;");
 
         html.push_str(&format!(
@@ -3779,6 +3821,7 @@ mod tests {
             active_task_status: None,
             remote_url: url.map(Into::into),
             tmux_only: false,
+            waiting_on: None,
         };
         let links: std::collections::HashMap<String, String> = [
             ("opus1-linux-x", "https://claude.ai/code/session_01new"),

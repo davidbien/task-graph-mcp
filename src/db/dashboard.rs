@@ -138,6 +138,8 @@ pub struct DashboardWorker {
     pub remote_url: Option<String>,
     /// A seat seen only as a tmux session, not registered with the server.
     pub tmux_only: bool,
+    /// The question its client's screen is blocked on ( task-SEAT-QUESTION-1 ), read from its tmux pane.
+    pub waiting_on: Option<String>,
 }
 
 /// Extended task info for worker detail view.
@@ -266,6 +268,7 @@ impl Database {
                         active_task_status: row.get(10)?,
                         remote_url: row.get(11)?,
                         tmux_only: false,
+                        waiting_on: None,
                     })
                 })?
                 .filter_map(|r| r.ok())

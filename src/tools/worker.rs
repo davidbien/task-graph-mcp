@@ -720,7 +720,7 @@ fn worker_files(handler: &ToolHandler, args: Value) -> Result<Value> {
     }
 }
 
-fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
+pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
     let worker_id =
         get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
     let task_id =
