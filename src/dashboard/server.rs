@@ -1727,6 +1727,47 @@ async fn api_root() -> impl IntoResponse {
 }
 
 /// File marks page - serves the file marks coordination page.
+/// Findings page - the project issue database's chart ( G3 ).
+async fn findings_page() -> Html<&'static str> {
+    Html(templates::FINDINGS_TEMPLATE)
+}
+
+/// `GET /api/findings?project=&class=&set=&state=&closed_since=&closed_until=`: the findings as JSON rows.
+async fn api_findings(
+    State(state): State<DashboardServer>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut args = serde_json::Map::new();
+    for k in [
+        "project",
+        "class",
+        "set",
+        "state",
+        "closed_since",
+        "closed_until",
+    ] {
+        if let Some(v) = params.get(k).filter(|v| !v.trim().is_empty()) {
+            args.insert(k.to_string(), serde_json::Value::String(v.clone()));
+        }
+    }
+    args.insert("format".into(), "json".into());
+    match crate::tools::grades::findings(
+        state.db(),
+        &StatesConfig::default(),
+        crate::format::OutputFormat::Json,
+        serde_json::Value::Object(args),
+    ) {
+        Ok(crate::format::ToolResult::Json(v)) => axum::Json(v).into_response(),
+        Ok(crate::format::ToolResult::Raw(s)) => s.into_response(),
+        Err(e) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn file_marks_page() -> Html<&'static str> {
     Html(templates::FILE_MARKS_TEMPLATE)
 }
@@ -2837,6 +2878,8 @@ fn build_router(state: DashboardServer) -> Router {
         )
         .route("/activity", get(activity_page))
         .route("/file-marks", get(file_marks_page))
+        .route("/findings", get(findings_page))
+        .route("/api/findings", get(api_findings))
         .route("/metrics", get(metrics_page))
         .route("/quota", get(quota_page))
         .route("/api/quota/series", get(api_quota_series))

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Findings - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #1a1a2e;
+            --bg-secondary: #16213e;
+            --bg-tertiary: #0f3460;
+            --text-primary: #eaeaea;
+            --text-secondary: #a0a0a0;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #60a5fa;
+            --series-1: #338ced;   /* validated: dark mode on #16213e */
+            --grid: rgba(255, 255, 255, 0.07);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
+        .filters { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1.25rem; }
+        .filters button {
+            background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--bg-tertiary);
+            border-radius: 0.375rem; padding: 0.35rem 0.9rem; cursor: pointer; font: inherit; font-size: 0.875rem;
+        }
+        .filters button.active { color: var(--text-primary); background: var(--bg-tertiary); }
+        .card { background: var(--bg-secondary); border: 1px solid var(--bg-tertiary); border-radius: 0.5rem;
+                padding: 1.25rem; margin-bottom: 1.5rem; }
+        .card h2 { font-size: 1.1rem; margin-bottom: 0.25rem; display: flex; gap: 0.75rem; align-items: center; }
+        .reason { color: var(--text-secondary); font-size: 0.8rem; margin-bottom: 0.75rem; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+        th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--bg-tertiary); }
+        th { color: var(--text-secondary); font-weight: 500; }
+        td.num { font-variant-numeric: tabular-nums; }
+        .state { font-size: 0.75rem; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 1rem; border: 1px solid; }
+        .state.ok { color: var(--success); }
+        .state.warn { color: var(--warning); }
+        .state.bad { color: var(--accent); }
+        .window { margin-top: 0.75rem; }
+        .window h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-bottom: 0.25rem; }
+        .chart { position: relative; }
+        .chart .label { font-size: 0.75rem; color: var(--text-secondary); margin: 0.4rem 0 0.1rem; }
+        svg { display: block; width: 100%; height: auto; }
+        svg text { fill: var(--text-secondary); font-size: 11px; font-family: inherit; }
+        .tip {
+            position: absolute; pointer-events: none; background: var(--bg-primary); color: var(--text-primary);
+            border: 1px solid var(--bg-tertiary); border-radius: 0.375rem; padding: 0.3rem 0.5rem;
+            font-size: 0.75rem; white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
+        }
+        .empty { color: var(--text-secondary); font-size: 0.875rem; padding: 0.5rem 0; }
+        details.card > summary { list-style: none; cursor: pointer; user-select: none; }
+        details.card > summary::-webkit-details-marker { display: none; }
+        details.card > summary h2::before {
+            content: "−"; display: inline-block; width: 1.4rem; height: 1.4rem; line-height: 1.3rem; text-align: center;
+            border: 1px solid var(--text-secondary); border-radius: 0.25rem; color: var(--text-secondary); font-weight: 400;
+        }
+        details.card:not([open]) > summary h2::before { content: "+"; }
+        details.card:not([open]) > summary h2 { margin-bottom: 0; }
+        details.card > summary .reason { margin: 0.25rem 0 0.5rem 2.15rem; }
+        details.card:not([open]) > summary .reason { margin-bottom: 0; }
+    
+        table.f { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.9rem; }
+        table.f th, table.f td { text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
+        table.f th { color: var(--text-secondary); font-weight: 600; }
+        .c-release { color: var(--accent); font-weight: 700; }
+        .c-soon { color: var(--warning); font-weight: 600; }
+        .c-nit { color: var(--info); }
+        .c-later { color: var(--text-secondary); }
+        .closed td { opacity: 0.55; }
+        .ff { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 1rem; }
+        .ff select, .ff input { background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--bg-tertiary); padding: 0.35rem 0.5rem; border-radius: 4px; }
+        #counts { margin-top: 1rem; color: var(--text-secondary); }
+        #err { color: var(--accent); margin-top: 1rem; }
+    </style>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/findings" class="active">Findings</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota">Quota</a>
+            <a href="/settings">Settings</a>
+        </div>
+    </nav>
+    <main>
+        <h1>Findings</h1>
+        <div class="sub">Every project's findings, graded: release, soon, nit, later. Nothing is ever deleted.</div>
+        <div class="ff">
+            <label>Project <input id="project" placeholder="all ( task, invalid, pente )" size="22"></label>
+            <label>Class <select id="class"><option value="">all</option><option>release</option><option>soon</option><option>nit</option><option>later</option></select></label>
+            <label>State <select id="state"><option value="open">open</option><option value="closed">closed</option><option value="all">all</option></select></label>
+            <label>Closed since <input id="closed_since" placeholder="today, YYYY-MM-DD" size="14"></label>
+        </div>
+        <div id="err"></div>
+        <div id="counts"></div>
+        <table class="f"><thead><tr><th>Id</th><th>What</th><th>Project</th><th>Class</th><th>Deal to</th><th>Effort</th><th>Estimate</th><th>Sanitizer</th><th>Status</th><th>Waits on</th></tr></thead><tbody id="rows"></tbody></table>
+    </main>
+<script>
+const SETS = {"opus/neon": "Opus / Neon", "fable/carbon": "Fable / Carbon"};
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const est = ms => ms == null ? "-" : (m => m >= 60 ? `${Math.floor(m/60)}h${String(m%60).padStart(2,"0")}` : `${m}m`)(Math.round(ms/60000));
+const ids = ["project","class","state","closed_since"];
+async function load() {
+  const q = new URLSearchParams();
+  for (const id of ids) { const v = document.getElementById(id).value.trim(); if (v) q.set(id, v); }
+  history.replaceState(null, "", "?" + q);
+  const r = await fetch("/api/findings?" + q);
+  const j = await r.json();
+  document.getElementById("err").textContent = j.error || "";
+  const rows = j.findings || [];
+  const closed = s => s === "completed" || s === "cancelled";
+  document.getElementById("rows").innerHTML = rows.map(f => `<tr class="${closed(f.status) ? "closed" : ""}">
+    <td><a href="/tasks/${encodeURIComponent(f.task_id)}">${esc(f.task_id)}</a></td><td>${esc(f.title)}</td>
+    <td>${esc(f.project || "-")}</td><td class="c-${esc(f.class)}">${esc(f.class || "-")}</td>
+    <td>${esc(SETS[f.set] || f.set || "-")}</td><td>${esc(f.effort || "-")}</td><td>${est(f.estimate_ms)}</td>
+    <td>${esc(f.sanitizer || "-")}</td><td>${esc(f.status)}${f.seat && !closed(f.status) ? " @" + esc(f.seat) : ""}</td>
+    <td>${esc(f.waits_on || "-")}</td></tr>`).join("");
+  const by = {};
+  for (const f of rows) by[f.class || "-"] = (by[f.class || "-"] || 0) + 1;
+  document.getElementById("counts").textContent = `${rows.length} findings` +
+    (rows.length ? ": " + ["release","soon","nit","later"].filter(c => by[c]).map(c => `${by[c]} ${c}`).join(", ") : "");
+}
+const p = new URLSearchParams(location.search);
+for (const id of ids) { if (p.get(id)) document.getElementById(id).value = p.get(id); document.getElementById(id).addEventListener("change", load); }
+load();
+</script>
+</body>
+</html>
