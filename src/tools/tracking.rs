@@ -233,8 +233,8 @@ pub fn task_history(
             if filtered_history.is_empty() {
                 md.push_str("No status transitions found.\n");
             } else {
-                md.push_str("| # | Status | Agent | Timestamp | Duration |\n");
-                md.push_str("|---|-------|-------|-----------|----------|\n");
+                md.push_str("| # | Status | Agent | Timestamp | Duration | Note |\n");
+                md.push_str("|---|-------|-------|-----------|----------|------|\n");
                 for (i, event) in filtered_history.iter().enumerate() {
                     let duration = if let Some(end_ts) = event.end_timestamp {
                         format_duration_ms(end_ts - event.timestamp)
@@ -245,13 +245,25 @@ pub fn task_history(
                     };
                     let agent = event.worker_id.as_deref().unwrap_or("-");
                     let status = event.status.as_deref().unwrap_or("-");
+                    let note = event
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            s.replace('\r', "")
+                                .replace('|', "\\|")
+                                .replace('\n', "<br>")
+                        })
+                        .unwrap_or_else(|| "-".to_string());
                     md.push_str(&format!(
-                        "| {} | {} | {} | {} | {} |\n",
+                        "| {} | {} | {} | {} | {} | {} |\n",
                         i + 1,
                         status,
                         agent,
                         format_timestamp(event.timestamp),
-                        duration
+                        duration,
+                        note
                     ));
                 }
             }

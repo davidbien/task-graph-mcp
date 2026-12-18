@@ -390,7 +390,13 @@ async fn seat_wait_wakes_on_a_task_dealt_to_it_and_all_wait_does_not() {
     call_json(&handler, &ctx, "connect", json!({ "worker_id": "orc" })).await;
     call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat1" })).await;
     call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat2" })).await;
-    call_json(&handler, &ctx, "create", json!({ "id": "t1", "title": "One" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t1", "title": "One" }),
+    )
+    .await;
     let start = db.get_max_sequence_id().unwrap();
     call_json(
         &handler,
@@ -413,7 +419,252 @@ async fn seat_wait_wakes_on_a_task_dealt_to_it_and_all_wait_does_not() {
     assert!(ev[0].as_str().unwrap().contains("t1 assigned"), "{:?}", ev);
 
     let other = wait(Some(vec!["seat2"])).await;
-    assert_eq!(other["timed_out"], true, "another seat is not woken: {:?}", other);
+    assert_eq!(
+        other["timed_out"], true,
+        "another seat is not woken: {:?}",
+        other
+    );
     let all = wait(None).await;
-    assert_eq!(all["timed_out"], true, "the coordinator's own deal does not wake it: {:?}", all);
+    assert_eq!(
+        all["timed_out"], true,
+        "the coordinator's own deal does not wake it: {:?}",
+        all
+    );
+}
+
+#[tokio::test]
+async fn completion_wake_line_keeps_multiline_note_and_marks_truncation() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t-multi", "title": "Multi" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "claim",
+        json!({ "worker_id": "w1", "task": "t-multi" }),
+    )
+    .await;
+
+    let start = db.get_max_sequence_id().unwrap();
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({
+            "worker_id": "w1",
+            "task": "t-multi",
+            "status": "completed",
+            "reason": "date: today\nuname -n: host1"
+        }),
+    )
+    .await;
+
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start, "timeout_s": 0 }),
+    )
+    .await;
+    let line = res["events"][0].as_str().unwrap();
+    assert!(
+        line.contains("date: today"),
+        "missing first line: {:?}",
+        line
+    );
+    assert!(
+        line.contains("uname -n: host1"),
+        "missing second line: {:?}",
+        line
+    );
+
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t-long", "title": "Long" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "claim",
+        json!({ "worker_id": "w1", "task": "t-long" }),
+    )
+    .await;
+    let start2 = db.get_max_sequence_id().unwrap();
+    let long_note = "x".repeat(3000);
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({
+            "worker_id": "w1",
+            "task": "t-long",
+            "status": "completed",
+            "reason": long_note
+        }),
+    )
+    .await;
+    let res2 = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start2, "timeout_s": 0 }),
+    )
+    .await;
+    let line2 = res2["events"][0].as_str().unwrap();
+    assert!(
+        line2.len() < 3000,
+        "expected truncation, len={}",
+        line2.len()
+    );
+    assert!(
+        line2.contains("truncated"),
+        "expected explicit truncation marker: {:?}",
+        &line2[line2.len().saturating_sub(80)..]
+    );
+}
+
+#[tokio::test]
+async fn get_and_task_history_show_completion_note() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t-note", "title": "Note" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "claim",
+        json!({ "worker_id": "w1", "task": "t-note" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({
+            "worker_id": "w1",
+            "task": "t-note",
+            "status": "completed",
+            "reason": "date: today\nuname -n: host1"
+        }),
+    )
+    .await;
+
+    let got_json = call_json(
+        &handler,
+        &ctx,
+        "get",
+        json!({ "task": "t-note", "format": "json" }),
+    )
+    .await;
+    assert_eq!(
+        got_json["completion_note"].as_str(),
+        Some("date: today\nuname -n: host1"),
+        "get json missing completion_note: {}",
+        got_json
+    );
+
+    let got_md = handler
+        .call_tool(
+            "get",
+            json!({ "task": "t-note", "format": "markdown" }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .into_string();
+    assert!(got_md.contains("date: today"), "get md: {}", got_md);
+    assert!(got_md.contains("uname -n: host1"), "get md: {}", got_md);
+
+    let hist_md = handler
+        .call_tool(
+            "task_history",
+            json!({ "task": "t-note", "format": "markdown" }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .into_string();
+    assert!(
+        hist_md.contains("date: today"),
+        "task_history md: {}",
+        hist_md
+    );
+    assert!(
+        hist_md.contains("uname -n: host1"),
+        "task_history md: {}",
+        hist_md
+    );
+}
+
+#[tokio::test]
+async fn completed_row_in_history_and_dashboard_names_worker() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t-agent", "title": "Agent" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "claim",
+        json!({ "worker_id": "w1", "task": "t-agent" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({
+            "worker_id": "w1",
+            "task": "t-agent",
+            "status": "completed",
+            "reason": "done"
+        }),
+    )
+    .await;
+
+    let hist = db.get_task_state_history("t-agent").unwrap();
+    let completed = hist
+        .iter()
+        .rev()
+        .find(|e| e.status.as_deref() == Some("completed"))
+        .expect("completed row must exist");
+    assert_eq!(completed.worker_id.as_deref(), Some("w1"));
+
+    let hist_md = handler
+        .call_tool(
+            "task_history",
+            json!({ "task": "t-agent", "format": "markdown" }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .into_string();
+    let completed_line = hist_md
+        .lines()
+        .find(|l| l.contains("| completed |"))
+        .expect("completed row in markdown");
+    assert!(
+        completed_line.contains("| w1 |"),
+        "completed row missing agent: {}",
+        completed_line
+    );
 }

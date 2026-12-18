@@ -599,6 +599,12 @@ pub fn get(db: &Database, default_format: OutputFormat, args: Value) -> Result<T
 
     let blocked_by = db.get_blockers(&task_id)?;
 
+    let completion_note = if task.status == "completed" {
+        db.get_latest_status_reason(&task_id, &task.status)?
+    } else {
+        None
+    };
+
     // Get attachment metadata
     let attachments = db.get_attachments(&task_id)?;
 
@@ -612,6 +618,14 @@ pub fn get(db: &Database, default_format: OutputFormat, args: Value) -> Result<T
     match format {
         OutputFormat::Markdown => {
             let mut md = format_task_markdown(&task, &blocked_by);
+
+            if let Some(ref note) = completion_note {
+                md.push_str("\n### Completion Note\n");
+                md.push_str(note);
+                if !note.ends_with('\n') {
+                    md.push('\n');
+                }
+            }
 
             // Add attachment section if there are attachments
             if !attachments.is_empty() {
@@ -642,6 +656,9 @@ pub fn get(db: &Database, default_format: OutputFormat, args: Value) -> Result<T
             if let Some(obj) = task_json.as_object_mut() {
                 if !blocked_by.is_empty() {
                     obj.insert("blocked_by".to_string(), json!(blocked_by));
+                }
+                if let Some(ref note) = completion_note {
+                    obj.insert("completion_note".to_string(), json!(note));
                 }
                 if !attachments.is_empty() {
                     obj.insert(

@@ -186,6 +186,24 @@ impl Database {
         })
     }
 
+    /// Return the most recent non-empty transition reason recorded for `(task_id, status)`.
+    pub fn get_latest_status_reason(&self, task_id: &str, status: &str) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            let res: rusqlite::Result<String> = conn.query_row(
+                "SELECT reason FROM task_sequence
+                 WHERE task_id = ?1 AND status = ?2 AND reason IS NOT NULL AND TRIM(reason) != ''
+                 ORDER BY id DESC LIMIT 1",
+                params![task_id, status],
+                |row| row.get(0),
+            );
+            match res {
+                Ok(r) => Ok(Some(r)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     /// Get the current duration in the current state (for active time tracking).
     /// Only returns a duration if the current state is a timed state.
     pub fn get_current_state_duration(

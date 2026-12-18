@@ -1099,14 +1099,25 @@ skipping directly to a terminal state is not permitted.",
                 task.completed_at
             };
 
-            // Record state transition if status changed (with reason for audit)
+            // Record state transition if status changed (with reason for audit).
+            // For terminal states (`new_owner` cleared to `None`), retain the worker that
+            // performed the transition so history and dashboard rows name the completing agent.
             let status_changed = task.status != new_status;
             if status_changed {
+                let transition_worker = new_owner.as_deref().or_else(|| {
+                    if new_is_terminal || new_status == "completed" {
+                        Some(agent_id)
+                            .filter(|s| !s.is_empty())
+                            .or(task.worker_id.as_deref())
+                    } else {
+                        None
+                    }
+                });
                 record_state_transition(
                     &tx,
                     task_id,
                     &new_status,
-                    new_owner.as_deref(),
+                    transition_worker,
                     reason.as_deref(),
                     states_config,
                 )?;

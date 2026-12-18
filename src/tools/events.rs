@@ -35,6 +35,7 @@ const MIN_STALE_TIMEOUT_S: i64 = 30;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REASON_MAX_CHARS: usize = 120;
+const STATUS_REASON_MAX_CHARS: usize = 2000;
 /// A notice's line in a wait result: room for a subject and its files.
 const NOTICE_MAX_CHARS: usize = 400;
 const COMMIT_MAX_CHARS: usize = 12;
@@ -711,10 +712,10 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
             }
         }
         if let Some(ref reason) = ev.reason {
-            let short = first_line_truncated(reason, REASON_MAX_CHARS);
-            if !short.is_empty() {
+            let formatted = format_reason_full_or_truncated(reason, STATUS_REASON_MAX_CHARS);
+            if !formatted.is_empty() {
                 line.push_str(" — ");
-                line.push_str(&short);
+                line.push_str(&formatted);
             }
         }
         return line;
@@ -732,6 +733,18 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
     }
 
     format!("[#{}] {} updated by {}", ev.id, ev.task_id, worker)
+}
+
+fn format_reason_full_or_truncated(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push_str(&format!("… (truncated, {} more chars)", total - max_chars));
+        out
+    }
 }
 
 fn first_line_truncated(s: &str, max_chars: usize) -> String {
