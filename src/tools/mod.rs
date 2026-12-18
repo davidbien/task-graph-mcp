@@ -11,6 +11,7 @@ pub mod events;
 pub mod feedback;
 pub mod files;
 pub mod gates;
+pub mod grades;
 pub mod prompts_tool;
 pub mod query;
 pub mod schema;
@@ -212,6 +213,9 @@ impl ToolHandler {
         // Advisory tools
         tools.extend(advisories::get_tools());
 
+        // Findings: grades and the chart ( G1-G3 )
+        tools.extend(grades::get_tools());
+
         // Prompt query tools
         tools.extend(prompts_tool::get_tools());
 
@@ -337,6 +341,13 @@ impl ToolHandler {
 
             // Task tools
             "create" => json(tasks::create(&self.db, &self.config, arguments)),
+            "grade" => json(grades::grade(&self.db, arguments)),
+            "findings" => grades::findings(
+                &self.db,
+                &self.config.states,
+                self.default_format,
+                arguments,
+            ),
             "create_tree" => json(tasks::create_tree(&self.db, &self.config, arguments)),
             "get" => tasks::get(&self.db, self.default_format, arguments),
             "list_tasks" => tasks::list_tasks(

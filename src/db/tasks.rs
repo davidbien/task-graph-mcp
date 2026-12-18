@@ -529,6 +529,10 @@ impl Database {
                     "UPDATE attachments SET task_id = ?1 WHERE task_id = ?2",
                     params![new_id, old_id],
                 )?;
+                tx.execute(
+                    "UPDATE task_grades SET task_id = ?1 WHERE task_id = ?2",
+                    params![new_id, old_id],
+                )?;
 
                 // Dependencies (both columns)
                 tx.execute(

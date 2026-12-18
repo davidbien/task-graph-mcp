@@ -1331,7 +1331,7 @@ impl Database {
         from: &str,
         text: &str,
         hold: bool,
-    ) -> Result<(Vec<(i64, String)>, Vec<String>)> {
+    ) -> Result<NoticeOutcome> {
         let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1452,6 +1452,9 @@ impl Database {
         })
     }
 }
+
+/// What posting a notice did: (event id, seat) for each sent now, and the seats it is held for ( H1 ).
+pub type NoticeOutcome = (Vec<(i64, String)>, Vec<String>);
 
 /// Whether a seat holds a task: one it works, or one dealt to it and not yet started ( H1 ).
 fn seat_holds_task(conn: &Connection, worker_id: &str) -> Result<bool> {

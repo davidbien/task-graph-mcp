@@ -44,7 +44,16 @@ pub fn get_tools(prompts: &Prompts, states_config: &StatesConfig) -> Vec<Tool> {
                     "type": "string",
                     "description": "Custom task ID (optional, petname ID generated if not provided)"
                 },
-                "title": {
+            "grade": {
+                    "type": "object",
+                    "description": "File the task as a finding, graded: project, class ( release/soon/nit/later ), set ( opus/neon or fable/carbon ), effort, estimate_ms, sanitizer, waits_on, reason. See the grade tool.",
+                    "properties": crate::tools::grades::grade_properties()
+                },
+                "worker_id": {
+                    "type": "string",
+                    "description": "The seat creating it ( recorded as the grader when `grade` is given )."
+                },
+                                "title": {
                     "type": "string",
                     "description": "Short task title (derived from description if omitted)"
                 },
@@ -441,6 +450,12 @@ pub fn create(db: &Database, config: &AppConfig, args: Value) -> Result<Value> {
     let phases_config = &config.phases;
     let tags_config = &config.tags;
     let ids_config = &config.ids;
+    let grade_input = match args.get("grade") {
+        Some(g) if g.is_object() => Some(crate::db::grades::normalise(
+            &crate::tools::grades::grade_input(g),
+        )?),
+        _ => None,
+    };
     let id = get_string(&args, "id");
     let title = get_string(&args, "title");
     let description = get_string(&args, "description");
@@ -500,6 +515,15 @@ pub fn create(db: &Database, config: &AppConfig, args: Value) -> Result<Value> {
         ids_config,
     )?;
 
+    // File it as a finding when graded ( G1 ); the grade was checked before the task was made.
+    let graded = match grade_input {
+        Some(ref g) => {
+            let by = get_string(&args, "worker_id").unwrap_or_else(|| "unknown".to_string());
+            Some(db.grade_task(&task.id, &by, g)?)
+        }
+        None => None,
+    };
+
     let mut response = json!({
         "id": &task.id,
         "title": task.title,
@@ -509,6 +533,10 @@ pub fn create(db: &Database, config: &AppConfig, args: Value) -> Result<Value> {
         "priority": task.priority,
         "created_at": task.created_at
     });
+
+    if let Some(g) = graded {
+        response["graded"] = json!(g);
+    }
 
     if let Some(warning) = phase_warning {
         response["phase_warning"] = json!(warning);
@@ -1638,6 +1666,17 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
             map.insert("tag_warnings".to_string(), json!(tag_warnings));
         }
         // Include gate warnings if any
+        // A graded task dealt to a seat of another set, or below its effort: warn, do not refuse ( G2 ).
+        if let Some(ref seat) = assignee
+            && let Some(g) = db.current_grade(&task.id)?
+            && let Some((model, effort)) = db.seat_profile(seat)?
+        {
+            let warnings =
+                crate::db::grades::deal_warnings(&g, seat, model.as_deref(), effort.as_deref());
+            if !warnings.is_empty() {
+                map.insert("grade_warnings".to_string(), json!(warnings));
+            }
+        }
         if !gate_warnings.is_empty() {
             map.insert("gate_warnings".to_string(), json!(gate_warnings));
         }
@@ -1785,6 +1824,15 @@ pub fn delete(db: &Database, args: Value) -> Result<Value> {
     let obliterate = get_bool(&args, "obliterate").unwrap_or(false);
     let force = get_bool(&args, "force").unwrap_or(false);
 
+    // A finding is never deleted, soft or hard, whatever force says ( G1, David 2026-12-18 ): closed findings stay
+    // to gauge and reopen regressions. Cancel it instead.
+    if let Some(graded) = db.any_graded(&task_id, cascade)? {
+        return Err(anyhow::anyhow!(
+            "'{}' is a finding ( it has a grade ) and findings are never deleted; cancel it with \
+             update(status=\"cancelled\") instead",
+            graded
+        ));
+    }
     db.delete_task(&task_id, &worker_id, cascade, reason, obliterate, force)?;
 
     Ok(json!({

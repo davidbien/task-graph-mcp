@@ -973,3 +973,262 @@ async fn list_tasks_with_several_statuses_lists_all() {
     assert!(text.contains("s-pending"), "{}", text);
     assert!(text.contains("s-assigned"), "{}", text);
 }
+
+fn text_of(r: task_graph_mcp::format::ToolResult) -> String {
+    match r {
+        task_graph_mcp::format::ToolResult::Json(v) => v.to_string(),
+        task_graph_mcp::format::ToolResult::Raw(s) => s,
+    }
+}
+
+/// G1: a reader files a graded finding; a regrade changes only what it gives and keeps the history; the chart
+/// lists it by project and class.
+#[tokio::test]
+async fn finding_filed_regraded_and_charted() {
+    let (db, _notify, handler, ctx) = make_env();
+    let r = jv(handler
+        .call_tool(
+            "create",
+            json!({ "id": "F1", "title": "Writer drops priceDiscount", "worker_id": "carbon1-linux-invalid",
+                    "grade": { "project": "invalid", "class": "soon", "set": "carbon", "effort": "medium",
+                               "estimate_ms": 1_800_000, "sanitizer": "asan" } }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(r["graded"]["set"], "fable/carbon", "{}", r);
+    handler
+        .call_tool(
+            "create",
+            json!({ "id": "F2", "title": "Pente UI nit", "grade": { "project": "pente-ui", "class": "nit" } }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // The coordinator regrades F1: class and set change, the rest carries over.
+    handler
+        .call_tool(
+            "grade",
+            json!({ "worker_id": "orc8", "task": "F1", "class": "release", "set": "opus/neon",
+                    "reason": "David: it ships wrong invoices", "waits_on": "David" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let g = db.current_grade("F1").unwrap().unwrap();
+    assert_eq!(g.class.as_deref(), Some("release"));
+    assert_eq!(g.grade_set.as_deref(), Some("opus/neon"));
+    assert_eq!(g.effort.as_deref(), Some("medium"), "carried over");
+    assert_eq!(g.sanitizer.as_deref(), Some("asan"), "carried over");
+    assert_eq!(g.graded_by, "orc8");
+    let h = db.grade_history("F1").unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!(h[0].class.as_deref(), Some("soon"));
+    assert_eq!(h[0].graded_by, "carbon1-linux-invalid");
+
+    let chart = text_of(
+        handler
+            .call_tool("findings", json!({ "project": "invalid" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(chart.contains("| F1 | Writer drops priceDiscount | release | Opus / Neon | medium | 30m | asan | pending | David |"), "{}", chart);
+    assert!(!chart.contains("F2"), "{}", chart);
+    assert!(chart.contains("Opus / Neon: 1 medium"), "{}", chart);
+
+    // A project lists its sub-projects; a class filter narrows.
+    let pente = text_of(
+        handler
+            .call_tool("findings", json!({ "project": "pente" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(pente.contains("F2"), "{}", pente);
+    let nits = text_of(
+        handler
+            .call_tool("findings", json!({ "class": "nit" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(nits.contains("F2") && !nits.contains("| F1 |"), "{}", nits);
+
+    // A bad class is refused, and create makes no task with a bad grade.
+    assert!(
+        handler
+            .call_tool(
+                "grade",
+                json!({ "worker_id": "orc8", "task": "F1", "class": "urgent" }),
+                &ctx
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        handler
+            .call_tool(
+                "create",
+                json!({ "id": "F3", "title": "x", "grade": { "effort": "huge" } }),
+                &ctx
+            )
+            .await
+            .is_err()
+    );
+    assert!(db.get_task("F3").unwrap().is_none());
+}
+
+/// G2: dealing a graded task to a seat of another set, or below its effort, warns but deals.
+#[tokio::test]
+async fn dealing_off_grade_warns() {
+    let (_db, _notify, handler, ctx) = make_env();
+    for (id, model, effort) in [
+        ("orc8", "opus", "medium"),
+        ("carbon1-x", "carbon", "low"),
+        ("linux8-task", "opus", "high"),
+    ] {
+        handler
+            .call_tool(
+                "connect",
+                json!({ "worker_id": id, "model": model, "effort": effort }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    for id in ["G-a", "G-b"] {
+        handler
+            .call_tool(
+                "create",
+                json!({ "id": id, "title": id, "grade": { "class": "soon", "set": "opus/neon", "effort": "high" } }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    let r = jv(handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "G-a", "assignee": "carbon1-x" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(r["status"], "assigned", "dealt anyway: {}", r);
+    let w = r["grade_warnings"].to_string();
+    assert!(
+        w.contains("graded Opus / Neon but carbon1-x runs Fable / Carbon"),
+        "{}",
+        w
+    );
+    assert!(
+        w.contains("graded high effort but carbon1-x runs at low"),
+        "{}",
+        w
+    );
+
+    let r = jv(handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "G-b", "assignee": "linux8-task" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(r.get("grade_warnings").is_none(), "{}", r);
+}
+
+/// G1: a finding is never deleted, nor a parent holding one; closed findings stay, by date, and reopen.
+#[tokio::test]
+async fn findings_never_deleted_closed_by_date_and_reopened() {
+    let (db, _notify, handler, ctx) = make_env();
+    handler
+        .call_tool("connect", json!({ "worker_id": "linux8-task" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool("create", json!({ "id": "P", "title": "Parent" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "create",
+            json!({ "id": "D1", "title": "A regression", "parent": "P",
+                    "grade": { "project": "task", "class": "release" } }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    for (task, cascade) in [("D1", false), ("P", true)] {
+        let err = handler
+            .call_tool(
+                "delete",
+                json!({ "worker_id": "linux8-task", "task": task, "cascade": cascade, "force": true, "obliterate": true }),
+                &ctx,
+            )
+            .await
+            .expect_err("findings are never deleted");
+        assert!(err.to_string().contains("never deleted"), "{}", err);
+    }
+    assert!(db.get_task("D1").unwrap().is_some());
+
+    for status in ["working", "completed"] {
+        handler
+            .call_tool(
+                "update",
+                json!({ "worker_id": "linux8-task", "task": "D1", "status": status }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    let open = text_of(
+        handler
+            .call_tool("findings", json!({ "project": "task" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(!open.contains("| D1 |"), "{}", open);
+    let today = text_of(
+        handler
+            .call_tool(
+                "findings",
+                json!({ "project": "task", "closed_since": "today" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        today.contains("| D1 |") && today.contains("completed"),
+        "{}",
+        today
+    );
+    let yesterday = text_of(
+        handler
+            .call_tool(
+                "findings",
+                json!({ "project": "task", "closed_until": "yesterday" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(!yesterday.contains("| D1 |"), "{}", yesterday);
+
+    // Reopened as a regression: open again, its grade kept.
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "linux8-task", "task": "D1", "status": "pending", "reason": "regressed" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let open = text_of(
+        handler
+            .call_tool("findings", json!({ "project": "task" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(open.contains("| D1 | A regression | release |"), "{}", open);
+}
