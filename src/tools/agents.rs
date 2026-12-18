@@ -514,6 +514,7 @@ pub fn list_agents(
                     "registered_at": crate::types::ms_to_iso(w.registered_at),
                     "last_heartbeat": crate::types::ms_to_iso(w.last_heartbeat),
                     "heartbeat_age_ms": now - w.last_heartbeat,
+                    "down": now - w.last_heartbeat > crate::types::SEAT_DOWN_AFTER_MS,
                     "workflow": w.workflow
                 })).collect::<Vec<_>>()
             });

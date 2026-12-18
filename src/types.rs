@@ -145,6 +145,10 @@ pub struct Worker {
     pub overlays: Vec<String>,
 }
 
+/// A seat with no heartbeat for this long is down: shown so by list_agents, and not dealt to ( 5 minutes, the
+/// stale-eviction default ).
+pub const SEAT_DOWN_AFTER_MS: i64 = 300_000;
+
 /// Worker info with additional runtime details for list_workers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInfo {

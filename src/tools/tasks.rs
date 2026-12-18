@@ -16,7 +16,7 @@ use crate::format::{
 };
 use crate::gates::evaluate_gates;
 use crate::prompts::{AttributedPrompt, PromptContext};
-use crate::types::{ScanResult, TaskTreeInput, parse_priority};
+use crate::types::{SEAT_DOWN_AFTER_MS, ScanResult, TaskTreeInput, parse_priority};
 use anyhow::Result;
 use rmcp::model::Tool;
 use serde_json::{Value, json};
@@ -920,6 +920,32 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
     let force = get_bool(&args, "force").unwrap_or(false);
     let cascade = get_bool(&args, "cascade").unwrap_or(false);
     let prompts_mode = get_string(&args, "prompts").unwrap_or_else(|| "all".to_string());
+
+    // A task is never dealt to a seat that is down ( David, 2026-12-18: after a reboot two dead seats were dealt
+    // work nobody would start ). A seat kept registered as a tree's standby is not evicted, so its row stays;
+    // its heartbeat says whether anything is listening. force=true parks the task on it anyway.
+    if let Some(ref a) = assignee
+        && a != &worker_id
+    {
+        match db.get_worker(a)? {
+            None => return Err(ToolError::agent_not_found(a).into()),
+            Some(w) => {
+                let age_ms = crate::db::now_ms() - w.last_heartbeat;
+                if age_ms > SEAT_DOWN_AFTER_MS && !force {
+                    return Err(ToolError::invalid_value(
+                        "assignee",
+                        &format!(
+                            "seat '{}' is down: no heartbeat for {} min, so nothing would start the task. \
+                             Bring the seat up first, or pass force=true to park the task on it.",
+                            a,
+                            age_ms / 60_000
+                        ),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
 
     // Process attachments first (before the update)
     let mut attachment_results: Vec<Value> = Vec::new();

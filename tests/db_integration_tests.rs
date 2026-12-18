@@ -9506,6 +9506,159 @@ mod update_prompts_param_tests {
         assert_eq!(result["status"], "assigned");
     }
 
+    fn age_heartbeat(db: &Database, worker_id: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id = ?1",
+                [worker_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A task is never dealt to a seat that is down ( no heartbeat for 5 minutes ): the update is refused
+    /// and the task stays as it was ( David, 2026-12-18 ).
+    #[test]
+    fn update_refuses_assignee_that_is_down() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        let ids_config = default_ids_config();
+        let assignee = db
+            .register_worker(None, vec![], false, &ids_config, None, vec![], None)
+            .expect("register assignee");
+        age_heartbeat(&db, &assignee.id);
+
+        let err = tasks::update(
+            tasks::UpdateOptions {
+                db: &db,
+                config: &config,
+                workflows: &workflows,
+            },
+            json!({ "worker_id": worker_id, "task": task_id, "assignee": assignee.id }),
+        )
+        .expect_err("dealing to a down seat must be refused");
+        assert!(err.to_string().contains("is down"), "got: {err}");
+        let task = db.get_task(&task_id).unwrap().unwrap();
+        assert_eq!(task.status, "pending");
+        assert!(task.worker_id.is_none());
+    }
+
+    #[test]
+    fn update_refuses_unknown_assignee() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        tasks::update(
+            tasks::UpdateOptions {
+                db: &db,
+                config: &config,
+                workflows: &workflows,
+            },
+            json!({ "worker_id": worker_id, "task": task_id, "assignee": "no-such-seat" }),
+        )
+        .expect_err("dealing to an unknown seat must be refused");
+    }
+
+    #[test]
+    fn update_force_parks_task_on_down_seat() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        let ids_config = default_ids_config();
+        let assignee = db
+            .register_worker(None, vec![], false, &ids_config, None, vec![], None)
+            .expect("register assignee");
+        age_heartbeat(&db, &assignee.id);
+
+        let result = tasks::update(
+            tasks::UpdateOptions {
+                db: &db,
+                config: &config,
+                workflows: &workflows,
+            },
+            json!({ "worker_id": worker_id, "task": task_id, "assignee": assignee.id, "force": true }),
+        )
+        .expect("force=true parks the task on the down seat");
+        assert_eq!(result["status"], "assigned");
+    }
+
+    /// list_agents marks a seat with no heartbeat for 5 minutes DOWN ( markdown ) and down=true ( json ).
+    #[test]
+    fn list_agents_marks_down_seat() {
+        use task_graph_mcp::format::{OutputFormat, ToolResult};
+        use task_graph_mcp::tools::agents::list_agents;
+        let db = setup_db();
+        let ids_config = default_ids_config();
+        let states_config = default_states_config();
+        let live = db
+            .register_worker(
+                Some("live-seat".into()),
+                vec![],
+                false,
+                &ids_config,
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        let dead = db
+            .register_worker(
+                Some("dead-seat".into()),
+                vec![],
+                false,
+                &ids_config,
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        age_heartbeat(&db, &dead.id);
+
+        // stale_timeout 0: no eviction, as for a standby seat kept bound to its tree
+        let md = match list_agents(
+            &db,
+            &states_config,
+            OutputFormat::Markdown,
+            json!({ "stale_timeout": 0 }),
+        )
+        .unwrap()
+        {
+            ToolResult::Raw(s) => s,
+            ToolResult::Json(v) => v.to_string(),
+        };
+        let dead_part = md
+            .split("## dead-seat")
+            .nth(1)
+            .unwrap()
+            .split("## ")
+            .next()
+            .unwrap();
+        let live_part = md
+            .split("## live-seat")
+            .nth(1)
+            .unwrap()
+            .split("## ")
+            .next()
+            .unwrap();
+        assert!(dead_part.contains("DOWN"), "dead seat not marked: {md}");
+        assert!(!live_part.contains("DOWN"), "live seat marked: {md}");
+
+        let js = list_agents(
+            &db,
+            &states_config,
+            OutputFormat::Json,
+            json!({ "stale_timeout": 0 }),
+        )
+        .unwrap()
+        .into_json();
+        for w in js["workers"].as_array().unwrap() {
+            assert_eq!(w["down"], json!(w["id"] == json!(dead.id)), "{w}");
+        }
+        let _ = live;
+    }
+
     #[test]
     fn update_prompts_none_does_not_affect_other_response_fields() {
         let (db, worker_id, task_id) = setup_worker_and_task();

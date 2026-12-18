@@ -1597,9 +1597,15 @@ async fn api_self_handoff(
         } else {
             None
         };
+        // How long since the seat's last heartbeat: the hook wakes a reopened ( resumed ) seat that has not
+        // reconnected. null when the seat has no row ( evicted, or never connected ).
+        let heartbeat_age_ms = db
+            .get_worker(&seat)?
+            .map(|w| task_graph_mcp::db::now_ms() - w.last_heartbeat);
         Ok(json!({
             "worker_id": seat,
             "known_seat": known,
+            "heartbeat_age_ms": heartbeat_age_ms,
             "pending": pending.map(|h| json!({
                 "note": h.note,
                 "written_at": task_graph_mcp::types::ms_to_iso(h.created_at),

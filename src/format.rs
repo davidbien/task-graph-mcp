@@ -231,6 +231,14 @@ pub fn format_workers_markdown(workers: &[WorkerInfo]) -> String {
             worker.claim_count, worker.max_claims
         ));
 
+        let age_ms = crate::db::now_ms() - worker.last_heartbeat;
+        if age_ms > crate::types::SEAT_DOWN_AFTER_MS {
+            md.push_str(&format!(
+                "- **state**: DOWN (no heartbeat for {} min; kept as a tree's seat, nothing is listening)\n",
+                age_ms / 60_000
+            ));
+        }
+
         if let Some(ref thought) = worker.current_thought {
             md.push_str(&format!("- **doing**: {}\n", thought));
         }
