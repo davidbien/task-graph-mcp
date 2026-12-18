@@ -9584,6 +9584,69 @@ mod update_prompts_param_tests {
         assert_eq!(result["status"], "assigned");
     }
 
+    /// task-graph-mcp's per-project overlay ( task-graph/overlay-task-graph-mcp.yaml ): a task leaves working
+    /// only with a commit and a report attached, unless force=true.
+    #[test]
+    fn project_overlay_gates_completion_on_commit_and_report() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let mut workflows = WorkflowsConfig::default();
+        let overlay: WorkflowsConfig =
+            serde_yaml::from_str(include_str!("../task-graph/overlay-task-graph-mcp.yaml"))
+                .expect("overlay parses");
+        workflows.apply_overlay(&overlay);
+        let up = |args: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                args,
+            )
+        };
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+
+        let err = up(json!({ "worker_id": worker_id, "task": task_id, "status": "completed" }))
+            .expect_err("no commit, no report: refused");
+        assert!(err.to_string().contains("commit"), "got: {err}");
+
+        up(json!({ "worker_id": worker_id, "task": task_id,
+                   "attachments": [{ "type": "commit", "name": "task-graph-mcp deploy", "content": "abc1234" }] }))
+        .unwrap();
+        let err = up(json!({ "worker_id": worker_id, "task": task_id, "status": "completed" }))
+            .expect_err("commit but no report: refused");
+        assert!(err.to_string().contains("report"), "got: {err}");
+
+        up(json!({ "worker_id": worker_id, "task": task_id,
+                   "attachments": [{ "type": "report", "content": "ran cargo test" }] }))
+        .unwrap();
+        let done = up(json!({ "worker_id": worker_id, "task": task_id, "status": "completed" }))
+            .expect("commit and report attached: completes");
+        assert_eq!(done["status"], "completed");
+    }
+
+    /// Without the overlay ( another project's seats ), the same completion is not gated.
+    #[test]
+    fn without_project_overlay_completion_is_not_gated() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        let up = |args: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                args,
+            )
+        };
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "completed" }))
+            .expect("no overlay: no gate");
+    }
+
     /// list_agents marks a seat with no heartbeat for 5 minutes DOWN ( markdown ) and down=true ( json ).
     #[test]
     fn list_agents_marks_down_seat() {

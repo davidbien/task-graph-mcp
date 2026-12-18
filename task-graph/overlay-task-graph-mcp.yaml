@@ -1,0 +1,17 @@
+name: task-graph-mcp
+description: "task-graph-mcp project's gates: a task leaves working only with its commit and its report attached"
+
+# Per project ( David, 2026-12-18 ): a seat connects with overlays=["task-graph-mcp"] and these gates apply to the
+# tasks it updates; another project's seats ( e.g. invalid's ) do not carry it and are not gated by it.
+# An exit gate on `working` is checked on every move out of working ( completed, failed, released to pending ):
+# `warn` refuses the move unless force=true, so a seat that fails or hands back a task with nothing committed
+# passes force=true and says why in `reason`.
+
+gates:
+  status:working:
+    - type: commit
+      enforcement: warn
+      description: "Attach the commit hash: attach(task, type=\"commit\", name=\"<repo> <branch>\", content=\"<hash>\"), one per repo pushed."
+    - type: report
+      enforcement: warn
+      description: "Attach the report: attach(task, type=\"report\", content=\"what changed, the tests that failed before and pass now, what you ran\")."
