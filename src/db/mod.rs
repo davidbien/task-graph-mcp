@@ -24,6 +24,7 @@ pub mod import;
 pub mod locks;
 pub mod schema;
 pub mod search;
+pub mod self_handoffs;
 pub mod state_transitions;
 pub mod stats;
 pub mod tasks;

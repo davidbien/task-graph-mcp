@@ -80,6 +80,30 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
             prompts,
         ),
         make_tool_with_prompts(
+            "handoff_self",
+            "Hand off to yourself: store a note for this seat's next context, before a /clear (Claude Code) or a new chat (Gemini). The note says what is true, what is next, and what waits on the user. It stays pending until the seat's next connect returns it; a newer note replaces a pending one.",
+            json!({
+                "worker_id": {
+                    "type": "string",
+                    "description": "Your seat name (worker ID)."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "The hand-off: what is true, what is next, what waits on the user. Verified facts only."
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional: the outgoing session's ID (Claude Code: $CLAUDE_CODE_SESSION_ID)."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional: the session's working directory."
+                }
+            }),
+            vec!["worker_id", "note"],
+            prompts,
+        ),
+        make_tool_with_prompts(
             "disconnect",
             "Disconnect a worker, releasing all claims and locks.",
             json!({
@@ -360,7 +384,34 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         response["overlays"] = json!(worker.overlays);
     }
 
+    // A note this seat's previous context left for this one ( handoff_self ): returned once, then marked taken.
+    if let Some(h) = db.take_self_handoff(&worker.id)? {
+        response["self_handoff"] = json!({
+            "note": h.note,
+            "written_at": crate::types::ms_to_iso(h.created_at),
+            "instructions": "Your previous context left this hand-off. Take it in and carry on from it; it is now marked taken."
+        });
+    }
+
     Ok(response)
+}
+
+/// Store a note for this seat's next context ( before a /clear or a new chat ). Replaces a pending one.
+pub fn handoff_self(db: &Database, args: Value) -> Result<Value> {
+    let worker_id =
+        get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
+    let note = get_string(&args, "note").ok_or_else(|| ToolError::missing_field("note"))?;
+    let session_id = get_string(&args, "session_id");
+    let cwd = get_string(&args, "cwd");
+    let replaced = db.pending_self_handoff(&worker_id)?.is_some();
+    let h = db.set_self_handoff(&worker_id, &note, session_id.as_deref(), cwd.as_deref())?;
+    Ok(json!({
+        "ok": true,
+        "id": h.id,
+        "worker_id": h.worker_id,
+        "replaced_pending": replaced,
+        "next": "The hand-off is stored. Tell David it is ready for /clear ( Claude Code ) or a new chat ( Gemini ). The next context gets it from the SessionStart hook, or from connect(worker_id, force=true)."
+    }))
 }
 
 pub fn disconnect(db: &Database, states_config: &StatesConfig, args: Value) -> Result<Value> {

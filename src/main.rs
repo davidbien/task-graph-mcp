@@ -527,7 +527,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         // File coordination
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle & worktree hot-swap
-        "connect" | "disconnect" | "cleanup_stale" | "set_directive" | "add_overlay"
+        "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive" | "add_overlay"
         | "remove_overlay" | "bind_worktree" => {
             vec![MutationKind::AgentChanged]
         }
@@ -1567,6 +1567,50 @@ async fn api_swap_worktree(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct SelfHandoffQuery {
+    worker_id: String,
+}
+
+/// `GET /api/self-handoff?worker_id=<seat>`: is this a task-graph seat, and its pending self-handoff note
+/// ( not marked taken: the seat's next connect takes it ). Read by the Claude Code SessionStart hook.
+async fn api_self_handoff(
+    State(server): State<TaskGraphServer>,
+    Query(q): Query<SelfHandoffQuery>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let seat = q.worker_id.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let known = db.is_known_seat(&seat)?;
+        let pending = if known {
+            db.pending_self_handoff(&seat)?
+        } else {
+            None
+        };
+        Ok(json!({
+            "worker_id": seat,
+            "known_seat": known,
+            "pending": pending.map(|h| json!({
+                "note": h.note,
+                "written_at": task_graph_mcp::types::ms_to_iso(h.created_at),
+                "session_id": h.session_id,
+                "cwd": h.cwd,
+            })),
+        }))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_handoff_ready(
     State(server): State<TaskGraphServer>,
     Json(input): Json<HandoffReadyInput>,
@@ -1686,6 +1730,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
         .route("/api/worktrees/assume", post(api_assume_handoff))
         .route("/api/workers/profiles", post(api_sync_worker_profiles))
         .route("/api/notices", post(api_post_notice))
+        .route("/api/self-handoff", get(api_self_handoff))
         .with_state(server)
         .merge(mcp_routes);
 

@@ -319,6 +319,7 @@ impl ToolHandler {
                     arguments,
                 ))
             }
+            "handoff_self" => json(agents::handoff_self(&self.db, arguments)),
             "disconnect" => json(agents::disconnect(&self.db, &self.config.states, arguments)),
             "list_agents" => agents::list_agents(
                 &self.db,

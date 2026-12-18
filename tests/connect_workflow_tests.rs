@@ -897,3 +897,75 @@ fn connect_overlays_preserve_order() {
     assert_eq!(worker.overlays[1], "second");
     assert_eq!(worker.overlays[2], "third");
 }
+
+// ── handoff_self: a seat's note to its own next context ( V012 ) ──
+
+fn connect_seat(db: &Database, seat: &str) -> serde_json::Value {
+    let server_paths = test_server_paths();
+    let app_config = default_app_config();
+    agents::connect(
+        ConnectOptions {
+            db,
+            server_paths: &server_paths,
+            config: &app_config,
+            workflows: &WorkflowsConfig::default(),
+        },
+        json!({ "worker_id": seat, "force": true }),
+    )
+    .expect("connect should succeed")
+}
+
+#[test]
+fn handoff_self_note_is_returned_once_by_the_next_connect() {
+    let db = setup_db();
+    connect_seat(&db, "orc-linux-task");
+    let r = agents::handoff_self(
+        &db,
+        json!({ "worker_id": "orc-linux-task", "note": "true: X. next: Y. David: Z.", "session_id": "s1" }),
+    )
+    .unwrap();
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["replaced_pending"], false);
+
+    let pending = db.pending_self_handoff("orc-linux-task").unwrap().unwrap();
+    assert_eq!(pending.note, "true: X. next: Y. David: Z.");
+    assert_eq!(pending.session_id.as_deref(), Some("s1"));
+
+    let c = connect_seat(&db, "orc-linux-task");
+    assert_eq!(c["self_handoff"]["note"], "true: X. next: Y. David: Z.");
+    assert!(db.pending_self_handoff("orc-linux-task").unwrap().is_none());
+
+    // Taken: a second connect gets nothing.
+    let c2 = connect_seat(&db, "orc-linux-task");
+    assert!(c2.get("self_handoff").is_none());
+}
+
+#[test]
+fn handoff_self_newer_note_replaces_pending() {
+    let db = setup_db();
+    agents::handoff_self(&db, json!({ "worker_id": "w1", "note": "old" })).unwrap();
+    let r = agents::handoff_self(&db, json!({ "worker_id": "w1", "note": "new" })).unwrap();
+    assert_eq!(r["replaced_pending"], true);
+    let c = connect_seat(&db, "w1");
+    assert_eq!(c["self_handoff"]["note"], "new");
+}
+
+#[test]
+fn handoff_self_rejects_empty_note_and_other_seats_see_nothing() {
+    let db = setup_db();
+    assert!(agents::handoff_self(&db, json!({ "worker_id": "w1", "note": "  " })).is_err());
+    agents::handoff_self(&db, json!({ "worker_id": "w1", "note": "mine" })).unwrap();
+    let c = connect_seat(&db, "w2");
+    assert!(c.get("self_handoff").is_none());
+    assert_eq!(db.pending_self_handoff("w1").unwrap().unwrap().note, "mine");
+}
+
+#[test]
+fn known_seat_is_connected_or_has_handed_off() {
+    let db = setup_db();
+    assert!(!db.is_known_seat("stranger").unwrap());
+    connect_seat(&db, "live");
+    assert!(db.is_known_seat("live").unwrap());
+    agents::handoff_self(&db, json!({ "worker_id": "gone", "note": "n" })).unwrap();
+    assert!(db.is_known_seat("gone").unwrap());
+}
