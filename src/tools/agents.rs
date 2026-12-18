@@ -74,6 +74,10 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
                 "effort": {
                     "type": "string",
                     "description": "Effort level this seat runs at (e.g. low, medium, high, xhigh, max). Shown on the dashboard."
+                },
+                "remote_url": {
+                    "type": "string",
+                    "description": "This session's Remote Control link, when it runs with remote control on ( agy --remote-control or /remote-control: https://antigravity.google.com/r/...; claude --remote-control ). The dashboard shows your seat's name as this link. Kept across reconnects that leave it out; an empty string clears it."
                 }
             }),
             vec![],
@@ -295,6 +299,22 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
     // (e.g. a fresh Gemini chat replacing a full-context one) keep their worktree binding,
     // pool, active lease, claimed tasks, and file locks.
 
+    // A Remote Control link must be an https:// URL with no space or quote: it becomes a link on the dashboard.
+    let remote_url = get_string(&args, "remote_url").map(|u| u.trim().to_string());
+    if let Some(u) = remote_url.as_deref()
+        && !u.is_empty()
+        && !valid_remote_url(u)
+    {
+        return Err(ToolError::new(
+            crate::error::ErrorCode::InvalidFieldValue,
+            format!(
+                "remote_url must be an https:// link with no spaces or quotes ( at most 2048 characters ), got '{}'",
+                u
+            ),
+        )
+        .into());
+    }
+
     let overlays = get_string_array(&args, "overlays").unwrap_or_default();
     let (worker, created) = db.register_worker_created(
         worker_id, tags, force, ids_config, workflow, overlays, max_claims,
@@ -304,6 +324,7 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         get_string(&args, "model").as_deref(),
         get_string(&args, "effort").as_deref(),
     )?;
+    db.set_worker_remote_url(&worker.id, remote_url.as_deref())?;
     // A new seat, or one back after a stale eviction deleted its row, has joined: --all waits
     // hear it. A force reconnect of a seat still registered ( a /clear ) is not a join.
     if created {
@@ -417,6 +438,9 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         );
     }
 
+    if let Some(u) = db.worker_remote_urls()?.remove(&worker.id) {
+        response["remote_url"] = json!(u);
+    }
     Ok(response)
 }
 
@@ -761,4 +785,16 @@ fn resolve_base_workflow(
             .map(std::sync::Arc::clone)
     })
     .unwrap_or_else(|| std::sync::Arc::clone(&config.workflows))
+}
+
+/// Whether `u` can stand as a seat's Remote Control link: https://, at most 2048 characters, no whitespace,
+/// quotes or angle brackets.
+pub fn valid_remote_url(u: &str) -> bool {
+    u.len() <= 2048
+        && u.len() > "https://".len()
+        && u.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !u.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`')
+        })
 }

@@ -176,6 +176,20 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
     }
 }
 
+/// A seat's name, as a link to its Remote Control page when it gave one at connect ( David, 2026-12-18 ). The link
+/// opens in a new tab and does not toggle a row it sits in.
+fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
+    match remote_url.filter(|u| crate::tools::agents::valid_remote_url(u)) {
+        Some(u) => format!(
+            r#"<a class="remote-link" href="{}" target="_blank" rel="noopener noreferrer" title="Remote Control: {}" onclick="event.stopPropagation()">{}</a>"#,
+            html_escape(u),
+            html_escape(id),
+            html_escape(id)
+        ),
+        None => html_escape(id),
+    }
+}
+
 fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker]) -> String {
     if workers.is_empty() {
         return r#"<div class="empty-state">No active workers</div>"#.to_string();
@@ -205,6 +219,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
     );
 
     let append_worker_row = |out: &mut String, w: &crate::db::dashboard::DashboardWorker| {
+        let name_html = seat_name_html(&w.id, w.remote_url.as_deref());
         let (dot_class, row_class, state_text) = match (
             w.active_task_status.as_deref(),
             w.active_task_id.as_deref(),
@@ -243,8 +258,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
             dash()
         };
         out.push_str(&format!(
-            r#"<tr class="worker-row {row_class}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
-            html_escape(&w.id),
+            r#"<tr class="worker-row {row_class}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{name_html}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
         ));
     };
 
@@ -343,6 +357,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         return Html(r#"<div class="empty-state">No workers registered</div>"#.to_string());
     }
 
+    let remote_urls = state.db().worker_remote_urls().unwrap_or_default();
     let now = now_ms();
     let mut html = String::from(
         r#"<table>
@@ -408,8 +423,9 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             None => dash(),
         };
 
-        // Escape worker ID for use in HTML attribute
-        let worker_id_escaped = html_escape(&worker.id);
+        // The seat's name, a link to its Remote Control page when it gave one
+        let worker_id_escaped =
+            seat_name_html(&worker.id, remote_urls.get(&worker.id).map(String::as_str));
         let worker_id_attr = worker.id.replace('"', "&quot;").replace('\'', "&#39;");
 
         html.push_str(&format!(
@@ -3367,8 +3383,25 @@ mod tests {
         })
         .unwrap();
 
+        // A seat that gave its Remote Control link shows its name as that link ( David, 2026-12-18 ).
+        db.set_worker_remote_url(
+            "w1-linux-beta",
+            Some("https://antigravity.google.com/r/abc-v2?p=c%2Fdef"),
+        )
+        .unwrap();
+
         let server = DashboardServer::new(Arc::clone(&db), 0, states_cfg);
         let html = api_active_workers(State(server)).await.0;
+        assert!(
+            html.contains(r#"<a class="remote-link" href="https://antigravity.google.com/r/abc-v2?p=c%2Fdef" target="_blank""#)
+                && html.contains(">w1-linux-beta</a>"),
+            "html={}",
+            html
+        );
+        assert!(
+            !html.contains(">w1-linux-alpha</a>"),
+            "no link given: plain name"
+        );
         println!("=== ACTIVE WORKERS HTML ===\n{}\n=== END ===", html);
 
         // Two coordinators on `alpha` appear in order, before `beta`, before `No coordinator`.

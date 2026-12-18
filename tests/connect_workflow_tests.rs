@@ -969,3 +969,50 @@ fn known_seat_is_connected_or_has_handed_off() {
     agents::handoff_self(&db, json!({ "worker_id": "gone", "note": "n" })).unwrap();
     assert!(db.is_known_seat("gone").unwrap());
 }
+
+/// A seat's Remote Control link ( David, 2026-12-18 ): given at connect, kept across a reconnect that leaves it
+/// out, cleared by an empty string; anything but an https:// link without spaces or quotes is refused.
+#[test]
+fn connect_remote_url_is_stored_kept_and_cleared() {
+    let db = setup_db();
+    let server_paths = test_server_paths();
+    let app_config = default_app_config();
+    let wf = WorkflowsConfig::default();
+    let connect = |args: serde_json::Value| {
+        agents::connect(
+            ConnectOptions {
+                db: &db,
+                server_paths: &server_paths,
+                config: &app_config,
+                workflows: &wf,
+            },
+            args,
+        )
+    };
+    let url = "https://antigravity.google.com/r/2928a47a-v2?p=c%2F67b59f91";
+    let r = connect(json!({ "worker_id": "neon9-linux-x", "remote_url": url })).unwrap();
+    assert_eq!(r["remote_url"], url);
+    assert_eq!(db.worker_remote_urls().unwrap()["neon9-linux-x"], url);
+
+    let r = connect(json!({ "worker_id": "neon9-linux-x", "force": true })).unwrap();
+    assert_eq!(r["remote_url"], url, "a reconnect without it keeps it");
+
+    for bad in [
+        "http://example.com/r/x",
+        "javascript:alert(1)",
+        "https://a.b/x\" onmouseover=\"x",
+        "https://a.b/x y",
+    ] {
+        assert!(
+            connect(json!({ "worker_id": "neon9-linux-x", "force": true, "remote_url": bad }))
+                .is_err(),
+            "{bad} must be refused"
+        );
+    }
+    assert_eq!(db.worker_remote_urls().unwrap()["neon9-linux-x"], url);
+
+    let r =
+        connect(json!({ "worker_id": "neon9-linux-x", "force": true, "remote_url": "" })).unwrap();
+    assert!(r.get("remote_url").is_none(), "an empty string clears it");
+    assert!(db.worker_remote_urls().unwrap().is_empty());
+}

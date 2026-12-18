@@ -134,6 +134,8 @@ pub struct DashboardWorker {
     pub active_task_id: Option<String>,
     pub active_task_title: Option<String>,
     pub active_task_status: Option<String>,
+    /// The seat's Remote Control link, as it gave it at connect.
+    pub remote_url: Option<String>,
 }
 
 /// Extended task info for worker detail view.
@@ -238,7 +240,8 @@ impl Database {
                         (SELECT title FROM tasks WHERE worker_id = w.id AND status IN ('working', 'assigned') AND deleted_at IS NULL
                          ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1),
                         (SELECT status FROM tasks WHERE worker_id = w.id AND status IN ('working', 'assigned') AND deleted_at IS NULL
-                         ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1)
+                         ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1),
+                        w.remote_url
                  FROM workers w
                  LEFT JOIN worktrees wt ON wt.id = w.worktree_id
                  WHERE w.last_heartbeat > ?1
@@ -259,6 +262,7 @@ impl Database {
                         active_task_id: row.get(8)?,
                         active_task_title: row.get(9)?,
                         active_task_status: row.get(10)?,
+                        remote_url: row.get(11)?,
                     })
                 })?
                 .filter_map(|r| r.ok())

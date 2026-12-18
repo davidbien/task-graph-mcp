@@ -1442,6 +1442,32 @@ impl Database {
         })
     }
 
+    /// Set a seat's Remote Control link ( given at connect ). `None` leaves it; an empty string clears it.
+    pub fn set_worker_remote_url(&self, worker_id: &str, url: Option<&str>) -> Result<()> {
+        let Some(url) = url else { return Ok(()) };
+        let url = url.trim();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workers SET remote_url = NULLIF(?2, '') WHERE id = ?1",
+                params![worker_id, url],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every seat's Remote Control link, by seat.
+    pub fn worker_remote_urls(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, remote_url FROM workers WHERE remote_url IS NOT NULL")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+    }
+
     /// Record the model and effort level a seat runs at. `None` leaves a value unchanged;
     /// an empty string clears it.
     pub fn set_worker_profile(
