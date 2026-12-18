@@ -596,3 +596,27 @@ async fn worker_info_reports_model_effort_and_workspace() {
     assert_eq!(orc.lease_role, None);
     assert!(orc.tags.is_empty(), "model and effort must not leak into tags");
 }
+
+/// Notices to "coordinators" reach the seats tagged coordinator, and no others.
+#[tokio::test]
+async fn notice_to_coordinators_reaches_coordinator_tagged_seats_only() {
+    let (db, _notify, handler, ctx) = make_env();
+    for (id, tags) in [
+        ("orc8-linux-task", json!(["coordinator"])),
+        ("linux8-task", json!(["claude"])),
+    ] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id, "tags": tags }), &ctx)
+            .await
+            .unwrap();
+    }
+    let sent = db
+        .post_notice(
+            &["coordinators".to_string(), "nobody".to_string()],
+            "ai-memory",
+            "ai_memory changed: abc1234",
+        )
+        .unwrap();
+    let to: Vec<&str> = sent.iter().map(|(_, w)| w.as_str()).collect();
+    assert_eq!(to, vec!["orc8-linux-task"]);
+}

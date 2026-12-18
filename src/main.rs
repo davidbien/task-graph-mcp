@@ -1443,6 +1443,47 @@ async fn api_sync_worker_profiles(
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct NoticePayload {
+    /// Worker IDs, or "coordinators" for every seat tagged coordinator.
+    to: Vec<String>,
+    from: String,
+    text: String,
+}
+
+/// `POST /api/notices`: one notice event per target seat, waking its wait (e.g. ai_memory changed).
+async fn api_post_notice(
+    State(server): State<TaskGraphServer>,
+    Json(p): Json<NoticePayload>,
+) -> Response {
+    if p.text.trim().is_empty() || p.from.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "from and text are required" })),
+        )
+            .into_response();
+    }
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.post_notice(&p.to, p.from.trim(), &p.text))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(sent) => {
+            if !sent.is_empty() {
+                server.broadcast_mutations(&[MutationKind::AgentChanged], "http_notice");
+            }
+            let to: Vec<&String> = sent.iter().map(|(_, w)| w).collect();
+            Json(json!({ "ok": true, "sent_to": to })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct WorktreesQuery {
     machine: Option<String>,
     project: Option<String>,
@@ -1644,6 +1685,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
         .route("/api/worktrees/handoff", post(api_handoff_ready))
         .route("/api/worktrees/assume", post(api_assume_handoff))
         .route("/api/workers/profiles", post(api_sync_worker_profiles))
+        .route("/api/notices", post(api_post_notice))
         .with_state(server)
         .merge(mcp_routes);
 
@@ -2410,6 +2452,37 @@ mod http_tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["updated"], json!([]));
         assert_eq!(parsed["unchanged"], json!(["gem-1", "opus-1"]));
+
+        // Notices: a known seat gets one, an unknown name none; its wait sees it, another seat's does not.
+        let (st, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
+        assert_eq!(st, 200);
+        let wc = serde_json::from_str::<Value>(&body).unwrap()["worker_event_cursor"].as_i64().unwrap();
+        let notice = r#"{"to":["gem-1","ghost-9"],"from":"ai-memory","text":"ai_memory changed: abc1234 test\nsecond line"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, notice).await;
+        assert_eq!(st, 200, "notice body={}", body);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sent_to"], json!(["gem-1"]));
+        let (st, _, body) = raw_http(
+            addr,
+            "GET",
+            &format!("/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=gem-1&include_handoffs=false&include_stale=false", wc),
+            auth,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let events = serde_json::from_str::<Value>(&body).unwrap()["events"].clone();
+        assert_eq!(events.as_array().unwrap().len(), 1, "events={}", events);
+        assert!(events[0].as_str().unwrap().contains("notice to=gem-1 from=ai-memory — ai_memory changed: abc1234 test"));
+        let (st, _, body) = raw_http(
+            addr,
+            "GET",
+            &format!("/api/wait?timeout_s=0&since_worker_event_id={}&worker_ids=opus-1", wc),
+            auth,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("notice"), "a worker's own wait must not see another seat's notice: {}", body);
 
         let (st, _, body) = raw_http(
             addr,

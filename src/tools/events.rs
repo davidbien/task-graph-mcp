@@ -32,6 +32,8 @@ const MIN_STALE_TIMEOUT_S: i64 = 30;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REASON_MAX_CHARS: usize = 120;
+/// A notice's line in a wait result: room for a subject and its files.
+const NOTICE_MAX_CHARS: usize = 400;
 const COMMIT_MAX_CHARS: usize = 12;
 
 /// Parsed options for [`wait_for_events_raw`].
@@ -374,7 +376,8 @@ fn collect_events(
             }
         }
 
-        if opts.include_stale || opts.include_handoffs {
+        // Worker events are always read: notices are delivered whatever the stale/handoff filters say.
+        {
             loop {
                 let wevs = query_worker_events_since(conn, worker_event_cursor, fetch_batch)?;
                 if wevs.is_empty() {
@@ -485,6 +488,27 @@ fn query_worker_events_since(
 }
 
 fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
+    if wev.event_type == "notice" {
+        // A notice to one seat (e.g. "ai_memory changed" to a coordinator): its own wait, or a --all wait.
+        let matches_worker = opts
+            .worker_ids
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&wev.worker_id));
+        if !matches_worker {
+            return None;
+        }
+        let from = wev.peer_worker_id.as_deref().unwrap_or("-");
+        let text = wev
+            .details
+            .as_deref()
+            .map(|d| first_line_truncated(d, NOTICE_MAX_CHARS))
+            .unwrap_or_default();
+        return Some(format!(
+            "[N#{}] notice to={} from={} — {}",
+            wev.id, wev.worker_id, from, text
+        ));
+    }
+
     if wev.event_type == "stale_evicted" {
         if !opts.include_stale {
             return None;

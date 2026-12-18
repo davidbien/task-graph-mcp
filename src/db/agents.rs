@@ -1194,6 +1194,52 @@ impl Database {
         })
     }
 
+    /// Post a notice to seats: `to` names worker IDs, or is `["coordinators"]` for every seat tagged
+    /// `coordinator`. Each target gets one `notice` worker event, which wakes its `tg-wait` (and any
+    /// `--all` wait). Returns (event id, worker id) of each notice; an unknown name gets none.
+    pub fn post_notice(&self, to: &[String], from: &str, text: &str) -> Result<Vec<(i64, String)>> {
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut targets: Vec<String> = Vec::new();
+            for t in to {
+                let t = t.trim();
+                if t == "coordinators" {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM workers WHERE EXISTS
+                             (SELECT 1 FROM json_each(workers.tags) WHERE value = 'coordinator')
+                         ORDER BY id",
+                    )?;
+                    let ids = stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    targets.extend(ids);
+                } else if !t.is_empty() {
+                    let known: bool = tx
+                        .query_row("SELECT 1 FROM workers WHERE id = ?1", params![t], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false);
+                    if known {
+                        targets.push(t.to_string());
+                    }
+                }
+            }
+            targets.sort();
+            targets.dedup();
+            let mut out = Vec::new();
+            for wid in targets {
+                tx.execute(
+                    "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+                     VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
+                    params![&wid, from, text, now],
+                )?;
+                out.push((tx.last_insert_rowid(), wid));
+            }
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
     /// Record the model and effort level a seat runs at. `None` leaves a value unchanged;
     /// an empty string clears it.
     pub fn set_worker_profile(
