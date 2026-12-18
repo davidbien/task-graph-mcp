@@ -9726,6 +9726,62 @@ mod update_prompts_param_tests {
         assert_eq!(done["status"], "completed");
     }
 
+    /// task-FORCE-ATTACH-1: a coordinator's forced note on a seat's working task leaves the claim with the seat.
+    #[test]
+    fn forced_attachment_leaves_the_owner() {
+        let (db, worker_id, task_id) = setup_worker_and_task();
+        let config = default_app_config();
+        let workflows = WorkflowsConfig::default();
+        let up = |args: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &db,
+                    config: &config,
+                    workflows: &workflows,
+                },
+                args,
+            )
+        };
+        db.register_worker(
+            Some("coord-fa".into()),
+            vec![],
+            false,
+            &default_ids_config(),
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        up(json!({ "worker_id": worker_id, "task": task_id, "status": "working" })).unwrap();
+
+        up(
+            json!({ "worker_id": "coord-fa", "task": task_id, "force": true,
+                   "attachments": [{ "type": "note", "content": "from the coordinator" }] }),
+        )
+        .expect("a forced note goes on");
+        up(
+            json!({ "worker_id": "coord-fa", "task": task_id, "force": true,
+                   "description": "clarified by the coordinator" }),
+        )
+        .expect("a forced description change goes on");
+        let t = db.get_task(&task_id).unwrap().unwrap();
+        assert_eq!(t.status, "working");
+        assert_eq!(
+            t.worker_id.as_deref(),
+            Some(worker_id.as_str()),
+            "the seat keeps its claim"
+        );
+        assert_eq!(db.get_attachments(&task_id).unwrap().len(), 1);
+
+        // An explicit forced claim still takes it.
+        up(json!({ "worker_id": "coord-fa", "task": task_id, "force": true, "status": "working" }))
+            .unwrap();
+        assert_eq!(
+            db.get_task(&task_id).unwrap().unwrap().worker_id.as_deref(),
+            Some("coord-fa")
+        );
+    }
+
     /// task-GATES-1: `testing` is a base state, so any seat can use it; with no overlay its move to completed
     /// is not gated.
     #[test]

@@ -867,6 +867,9 @@ skipping directly to a terminal state is not permitted.",
 
             let new_title = title.unwrap_or(task.title.clone());
             let new_description = description.unwrap_or(task.description.clone());
+            // An update that asks for no status ( a note, a description ) never claims the task, even with force: a
+            // coordinator's forced attachment on a seat's working task took its claim ( task-FORCE-ATTACH-1 ).
+            let status_requested = status.is_some();
             // If assignee is set but no explicit status, default to 'assigned' state
             let new_status = if assignee.is_some() && status.is_none() {
                 "assigned".to_string()
@@ -963,7 +966,7 @@ skipping directly to a terminal state is not permitted.",
 
             // CLAIM: Transitioning to a timed state and need to take ownership
             // This handles: non-timed -> timed, OR timed (other owner) -> timed (force claim)
-            if new_is_timed && !is_owned_by_agent {
+            if new_is_timed && !is_owned_by_agent && status_requested {
                 // Already claimed by someone else?
                 if is_owned_by_other && !force {
                     return Err(anyhow!(
