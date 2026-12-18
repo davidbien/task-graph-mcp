@@ -220,8 +220,16 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
     let ids_config = &config.ids;
 
     let worker_id = get_string(&args, "worker_id");
-    let tags = get_string_array(&args, "tags").unwrap_or_default();
     let force = get_bool(&args, "force").unwrap_or(false);
+    // A forced reconnect that gives no tags keeps the seat's stored ones ( task-REASSIGN-1 ):
+    // a bare reconnect dropped a seat out of list_agents(tags=[...]). Given tags, [] too, replace them.
+    let tags = match get_string_array(&args, "tags") {
+        Some(t) => t,
+        None => match (force, worker_id.as_deref()) {
+            (true, Some(id)) => db.get_worker(id)?.map(|w| w.tags).unwrap_or_default(),
+            _ => Vec::new(),
+        },
+    };
     let workflow = get_string(&args, "workflow");
     let max_claims = get_i32(&args, "max_claims");
 

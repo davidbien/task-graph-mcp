@@ -883,3 +883,107 @@ async fn bind_after_connect_adds_no_second_join_and_a_bind_only_seat_joins_with_
     assert!(joins[1].contains("worktree=box:/src/a"), "res={}", res);
     assert!(joins[1].contains("project=proj"), "res={}", res);
 }
+
+/// task-REASSIGN-1: moving an `assigned` task to another seat ( assigned -> assigned ) must
+/// write an event in the new seat's name, or its wait never wakes.
+#[tokio::test]
+async fn reassigning_an_assigned_task_wakes_the_new_seat() {
+    let (db, _notify, handler, ctx) = make_handler();
+    for w in ["orc", "seatA", "seatB"] {
+        call_json(&handler, &ctx, "connect", json!({ "worker_id": w })).await;
+    }
+    call_json(
+        &handler,
+        &ctx,
+        "create",
+        json!({ "id": "t1", "title": "One" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "orc", "task": "t1", "assignee": "seatA" }),
+    )
+    .await;
+    let start = db.get_max_sequence_id().unwrap();
+    let moved = call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "orc", "task": "t1", "assignee": "seatB", "force": true }),
+    )
+    .await;
+    assert_eq!(moved["worker_id"], "seatB", "moved={}", moved);
+
+    let b = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start, "timeout_s": 0, "worker_ids": ["seatB"] }),
+    )
+    .await;
+    let ev = b["events"].as_array().unwrap();
+    assert_eq!(ev.len(), 1, "seatB should wake on the reassignment: {}", b);
+    assert!(ev[0].as_str().unwrap().contains("t1 assigned"), "{}", b);
+
+    let a = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start, "timeout_s": 0, "worker_ids": ["seatA"] }),
+    )
+    .await;
+    assert_eq!(a["timed_out"], true, "seatA is not woken: {}", a);
+
+    // Re-dealing to the same seat is not a move: no new event.
+    let again = db.get_max_sequence_id().unwrap();
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "orc", "task": "t1", "assignee": "seatB", "force": true }),
+    )
+    .await;
+    assert_eq!(db.get_max_sequence_id().unwrap(), again);
+}
+
+/// task-REASSIGN-1: a forced reconnect that gives no tags keeps the seat's stored tags
+/// ( a Gemini seat reconnecting bare dropped out of list_agents(tags=[...]) ).
+#[tokio::test]
+async fn force_reconnect_without_tags_keeps_stored_tags() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "tags": ["worker", "invalid"] }),
+    )
+    .await;
+    let re = call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "force": true }),
+    )
+    .await;
+    assert_eq!(re["tags"], json!(["worker", "invalid"]), "re={}", re);
+
+    // Tags given on a reconnect still replace the stored ones, [] included.
+    let re2 = call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "force": true, "tags": ["worker"] }),
+    )
+    .await;
+    assert_eq!(re2["tags"], json!(["worker"]), "re2={}", re2);
+    let re3 = call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "force": true, "tags": [] }),
+    )
+    .await;
+    assert_eq!(re3["tags"], json!([]), "re3={}", re3);
+}

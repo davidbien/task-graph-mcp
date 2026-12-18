@@ -1126,7 +1126,10 @@ skipping directly to a terminal state is not permitted.",
             // For terminal states (`new_owner` cleared to `None`), retain the worker that
             // performed the transition so history and dashboard rows name the completing agent.
             let status_changed = task.status != new_status;
-            if status_changed {
+            // A task moved to another seat in the same status ( assigned -> assigned ) is
+            // recorded too: the row in the new owner's name is what wakes its wait ( task-REASSIGN-1 ).
+            let owner_moved = assignee.is_some() && new_owner != task.worker_id;
+            if status_changed || owner_moved {
                 let transition_worker = new_owner.as_deref().or_else(|| {
                     if new_is_terminal || new_status == "completed" {
                         Some(agent_id)
