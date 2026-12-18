@@ -365,6 +365,30 @@ async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String
     for w in workers.iter_mut() {
         w.waiting_on = prompts.get(&w.id).cloned();
     }
+    // A tmux seat blocked on a question shows even with no link and not connected.
+    let mut asking: Vec<(&String, &String)> = prompts
+        .iter()
+        .filter(|(s, _)| !workers.iter().any(|w| &w.id == *s))
+        .collect();
+    asking.sort();
+    for (s, q) in asking {
+        workers.push(crate::db::dashboard::DashboardWorker {
+            id: s.clone(),
+            current_thought: None,
+            claim_count: 0,
+            is_coordinator: false,
+            model_kind: None,
+            effort: None,
+            worktree_id: None,
+            is_worktree_active: false,
+            active_task_id: None,
+            active_task_title: None,
+            active_task_status: None,
+            remote_url: None,
+            tmux_only: true,
+            waiting_on: Some(q.clone()),
+        });
+    }
     Html(render_active_workers_html(&workers))
 }
 
