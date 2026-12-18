@@ -4,6 +4,11 @@
 //! prints `https://antigravity.google.com/r/...` and Claude Code `https://claude.ai/code/session_...` when remote
 //! control is on. A seat may not see its own link, and the slim worker profile has no `connect`, so the dashboard
 //! reads the panes itself: the newest link in each session's scrollback, cached for half a minute.
+//!
+//! A fallback only ( David, 2026-12-18 ): the link a seat sends wins. Claude Code redraws its screen and keeps no
+//! scrollback, so its link leaves the pane; for it the session file Claude Code keeps,
+//! `~/.claude/sessions/<pid>.json` ( `name`, `bridgeSessionId` ), gives `https://claude.ai/code/<bridgeSessionId>`
+//! while its process lives.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -69,8 +74,46 @@ fn read_panes() -> HashMap<String, String> {
     links
 }
 
-/// Session name -> Remote Control link, from the tmux panes on this machine ( cached for 30 s ).
-pub fn tmux_remote_links() -> HashMap<String, String> {
+/// Claude Code sessions on this machine with Remote Control on: session name -> its link. Only a live process's
+/// file counts ( /proc/<pid> exists ).
+fn read_claude_sessions() -> HashMap<String, String> {
+    let mut links = HashMap::new();
+    let Some(home) = std::env::var_os("HOME") else {
+        return links;
+    };
+    let dir = std::path::Path::new(&home).join(".claude").join("sessions");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return links;
+    };
+    for e in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let (Some(name), Some(bridge), Some(pid)) = (
+            v.get("name").and_then(|x| x.as_str()),
+            v.get("bridgeSessionId").and_then(|x| x.as_str()),
+            v.get("pid").and_then(|x| x.as_u64()),
+        ) else {
+            continue;
+        };
+        let link = format!("https://claude.ai/code/{}", bridge);
+        if !name.is_empty()
+            && bridge.starts_with("session_")
+            && std::path::Path::new(&format!("/proc/{}", pid)).exists()
+            && crate::tools::agents::valid_remote_url(&link)
+        {
+            links.insert(name.to_string(), link);
+        }
+    }
+    links
+}
+
+/// Session name -> Remote Control link on this machine, cached for 30 s: Claude Code's session files, and the tmux
+/// panes where those give none.
+pub fn local_remote_links() -> HashMap<String, String> {
     let Ok(mut cache) = CACHE.lock() else {
         return HashMap::new();
     };
@@ -79,7 +122,8 @@ pub fn tmux_remote_links() -> HashMap<String, String> {
     {
         return links.clone();
     }
-    let links = read_panes();
+    let mut links = read_panes();
+    links.extend(read_claude_sessions());
     *cache = Some((Instant::now(), links.clone()));
     links
 }

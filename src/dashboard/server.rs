@@ -271,7 +271,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
         let names_html = coords
             .iter()
-            .map(|c| html_escape(&c.id))
+            .map(|c| seat_name_html(&c.id, c.remote_url.as_deref()))
             .collect::<Vec<_>>()
             .join(", ");
         let models: Vec<String> = coords
@@ -325,7 +325,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
 async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state.db().get_active_workers().unwrap_or_default();
-    let links = tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
+    let links = tokio::task::spawn_blocking(crate::remote_links::local_remote_links)
         .await
         .unwrap_or_default();
     Html(render_active_workers_html(&with_tmux_links(
@@ -404,7 +404,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
     }
 
     // The link a seat sent wins; its tmux pane's is the fallback.
-    let mut remote_urls = tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
+    let mut remote_urls = tokio::task::spawn_blocking(crate::remote_links::local_remote_links)
         .await
         .unwrap_or_default();
     remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
