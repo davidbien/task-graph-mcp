@@ -1768,6 +1768,62 @@ async fn api_findings(
     }
 }
 
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DashboardGradeRequest {
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    class: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    set: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    sanitizer: Option<Option<String>>,
+    #[serde(default)]
+    unpin: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /api/findings/{task_id}/grade`: David edits class / set / effort / sanitizer ( pinning each edited field
+/// and recording a grade history row graded_by "david" ) and/or releases pins via `unpin: [field...]`.
+async fn api_finding_grade(
+    State(state): State<DashboardServer>,
+    Path(task_id): Path<String>,
+    Json(body): Json<DashboardGradeRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let input = crate::db::grades::GradeInput {
+        class: body.class.map(|o| o.unwrap_or_default()),
+        set: body.set.map(|o| o.unwrap_or_default()),
+        effort: body.effort.map(|o| o.unwrap_or_default()),
+        sanitizer: body.sanitizer.map(|o| o.unwrap_or_default()),
+        reason: body.reason,
+        ..Default::default()
+    };
+    match state
+        .db()
+        .grade_task_from_dashboard(&task_id, "david", &input, &body.unpin)
+    {
+        Ok(finding) => axum::Json(finding).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.ends_with("not found") {
+                axum::http::StatusCode::NOT_FOUND
+            } else {
+                axum::http::StatusCode::BAD_REQUEST
+            };
+            (status, axum::Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
 async fn file_marks_page() -> Html<&'static str> {
     Html(templates::FILE_MARKS_TEMPLATE)
 }
@@ -2880,6 +2936,7 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/file-marks", get(file_marks_page))
         .route("/findings", get(findings_page))
         .route("/api/findings", get(api_findings))
+        .route("/api/findings/{task_id}/grade", post(api_finding_grade))
         .route("/metrics", get(metrics_page))
         .route("/quota", get(quota_page))
         .route("/api/quota/series", get(api_quota_series))
@@ -3285,5 +3342,134 @@ mod tests {
             html
         );
         assert!(html.contains("0 working / 1 idle"), "html={}", html);
+    }
+
+    #[tokio::test]
+    async fn api_finding_grade_edits_pins_unpins_and_validates() {
+        use axum::body::to_bytes;
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let states_cfg = Arc::new(StatesConfig::default());
+        let ids_cfg = crate::config::IdsConfig::default();
+        db.create_task(
+            Some("F-API-1".to_string()),
+            "Dashboard editable finding".to_string(),
+            None,
+            None,
+            None,
+            Some(5),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &states_cfg,
+            &ids_cfg,
+        )
+        .unwrap();
+        db.grade_task(
+            "F-API-1",
+            "orc1",
+            &crate::db::grades::GradeInput {
+                project: Some("task".into()),
+                class: Some("soon".into()),
+                set: Some("opus/neon".into()),
+                effort: Some("medium".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let server = DashboardServer::new(Arc::clone(&db), 0, states_cfg);
+
+        // GET /api/findings returns pinned: [] initially.
+        let resp = api_findings(
+            State(server.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["findings"][0]["pinned"], serde_json::json!([]));
+
+        // POST /api/findings/{task_id}/grade edits fields, pins them, and records graded_by david.
+        let req: DashboardGradeRequest = serde_json::from_value(serde_json::json!({
+            "class": "release",
+            "effort": "high",
+            "sanitizer": "asan+ubsan"
+        }))
+        .unwrap();
+        let resp = api_finding_grade(
+            State(server.clone()),
+            Path("F-API-1".to_string()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let row: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(row["class"], "release");
+        assert_eq!(row["effort"], "high");
+        assert_eq!(row["sanitizer"], "asan+ubsan");
+        assert_eq!(row["graded_by"], "david");
+        assert_eq!(
+            row["pinned"],
+            serde_json::json!(["class", "effort", "sanitizer"])
+        );
+
+        // Clearing sanitizer to "" pins sanitizer as unset.
+        let req: DashboardGradeRequest =
+            serde_json::from_value(serde_json::json!({ "sanitizer": "" })).unwrap();
+        let resp = api_finding_grade(
+            State(server.clone()),
+            Path("F-API-1".to_string()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let row: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(row.get("sanitizer").is_none(), "{}", row);
+        assert_eq!(
+            row["pinned"],
+            serde_json::json!(["class", "effort", "sanitizer"])
+        );
+
+        // Unpinning `class` removes only `class` from pinned.
+        let req: DashboardGradeRequest =
+            serde_json::from_value(serde_json::json!({ "unpin": ["class"] })).unwrap();
+        let resp = api_finding_grade(
+            State(server.clone()),
+            Path("F-API-1".to_string()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let row: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(row["pinned"], serde_json::json!(["effort", "sanitizer"]));
+
+        // Invalid class returns 400.
+        let req: DashboardGradeRequest =
+            serde_json::from_value(serde_json::json!({ "class": "bogus" })).unwrap();
+        let resp = api_finding_grade(
+            State(server.clone()),
+            Path("F-API-1".to_string()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // Unknown task returns 404.
+        let req: DashboardGradeRequest =
+            serde_json::from_value(serde_json::json!({ "class": "nit" })).unwrap();
+        let resp =
+            api_finding_grade(State(server), Path("NO-SUCH-TASK".to_string()), Json(req)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
     }
 }

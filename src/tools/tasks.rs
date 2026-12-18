@@ -534,8 +534,11 @@ pub fn create(db: &Database, config: &AppConfig, args: Value) -> Result<Value> {
         "created_at": task.created_at
     });
 
-    if let Some(g) = graded {
-        response["graded"] = json!(g);
+    if let Some(res) = graded {
+        response["graded"] = json!(res.grade);
+        if !res.pinned_skipped.is_empty() {
+            response["pinned"] = json!(res.pinned_skipped);
+        }
     }
 
     if let Some(warning) = phase_warning {

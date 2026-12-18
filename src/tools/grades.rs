@@ -81,8 +81,12 @@ pub fn grade(db: &Database, args: Value) -> Result<Value> {
     let worker_id =
         get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
     let task_id = get_string(&args, "task").ok_or_else(|| ToolError::missing_field("task"))?;
-    let g = db.grade_task(&task_id, &worker_id, &grade_input(&args))?;
-    Ok(json!({ "graded": g }))
+    let res = db.grade_task(&task_id, &worker_id, &grade_input(&args))?;
+    let mut out = json!({ "graded": res.grade });
+    if !res.pinned_skipped.is_empty() {
+        out["pinned"] = json!(res.pinned_skipped);
+    }
+    Ok(out)
 }
 
 /// A day bound in local time: the start of the day named ( `end` = the start of the next day ).
@@ -246,9 +250,12 @@ pub fn findings(
         } else {
             db.current_grade(&task_id)?.into_iter().collect()
         };
-        return Ok(ToolResult::Json(
-            json!({ "task": task_id, "grades": grades }),
-        ));
+        let pinned = db.grade_pins(&task_id)?;
+        let mut out = json!({ "task": task_id, "grades": grades });
+        if !pinned.is_empty() {
+            out["pinned"] = json!(pinned);
+        }
+        return Ok(ToolResult::Json(out));
     }
 
     let project = get_string(&args, "project");

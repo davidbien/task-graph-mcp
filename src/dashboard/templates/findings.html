@@ -79,9 +79,31 @@
         table.f { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.9rem; }
         table.f th, table.f td { text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
         table.f th { color: var(--text-secondary); font-weight: 600; }
+        table.f th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+        table.f th.sortable:hover, table.f th.sorted { color: var(--text-primary); }
+        table.f th .sort-arrow { display: inline-block; margin-left: 0.3rem; font-size: 0.72rem; color: var(--accent); }
         table.f td a { color: #c4b5fd; text-decoration: none; }
         table.f td a:hover { text-decoration: underline; }
         table.f tr:hover td { background: var(--bg-tertiary); }
+        table.f select.grade-sel {
+            background: var(--bg-primary); color: var(--text-primary);
+            border: 1px solid var(--bg-tertiary); border-radius: 4px;
+            padding: 0.2rem 0.35rem; font: inherit; font-size: 0.85rem; cursor: pointer;
+        }
+        table.f select.grade-sel:focus { outline: 1px solid var(--info); }
+        table.f select.grade-sel:disabled { opacity: 0.55; cursor: wait; }
+        table.f select.grade-sel.c-release { color: var(--accent); font-weight: 700; }
+        table.f select.grade-sel.c-soon { color: var(--warning); font-weight: 600; }
+        table.f select.grade-sel.c-nit { color: var(--info); }
+        table.f select.grade-sel.c-later { color: var(--text-secondary); }
+        .cell-edit { display: inline-flex; align-items: center; gap: 0.25rem; white-space: nowrap; }
+        .pin-btn {
+            background: none; border: none; padding: 0.15rem; cursor: pointer;
+            color: var(--warning); display: inline-flex; align-items: center; justify-content: center;
+            border-radius: 3px; line-height: 1;
+        }
+        .pin-btn:hover { background: var(--bg-primary); color: var(--accent); }
+        .pin-btn svg { width: 13px; height: 13px; display: block; }
         .c-release { color: var(--accent); font-weight: 700; }
         .c-soon { color: var(--warning); font-weight: 600; }
         .c-nit { color: var(--info); }
@@ -112,7 +134,7 @@
     </nav>
     <main>
         <h1>Findings</h1>
-        <div class="sub">Every project's findings, graded: release, soon, nit, later. Nothing is ever deleted.</div>
+        <div class="sub">Every project's findings, graded: release, soon, nit, later. Nothing is ever deleted. Edits here pin the field so sessions leave it alone; click a pin to release it.</div>
         <div class="ff">
             <label>Project <select id="project"><option value="">all</option></select></label>
             <label>Class <select id="class"><option value="">all</option><option>release</option><option>soon</option><option>nit</option><option>later</option></select></label>
@@ -121,33 +143,222 @@
         </div>
         <div id="err"></div>
         <div id="counts"></div>
-        <table class="f"><thead><tr><th>Id</th><th>What</th><th>Project</th><th>Class</th><th>Deal to</th><th>Effort</th><th>Estimate</th><th>Sanitizer</th><th>Status</th><th>Waits on</th></tr></thead><tbody id="rows"></tbody></table>
+        <table class="f"><thead><tr id="head">
+            <th class="sortable" data-sort="task_id">Id</th>
+            <th class="sortable" data-sort="title">What</th>
+            <th class="sortable" data-sort="project">Project</th>
+            <th class="sortable" data-sort="class">Class</th>
+            <th class="sortable" data-sort="set">Deal to</th>
+            <th class="sortable" data-sort="effort">Effort</th>
+            <th class="sortable" data-sort="estimate_ms">Estimate</th>
+            <th class="sortable" data-sort="sanitizer">Sanitizer</th>
+            <th class="sortable" data-sort="status">Status</th>
+            <th class="sortable" data-sort="waits_on">Waits on</th>
+        </tr></thead><tbody id="rows"></tbody></table>
     </main>
 <script type="module">
 const SETS = {"opus/neon": "Opus / Neon", "fable/carbon": "Fable / Carbon"};
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const CLASS_OPTS = [["", "-"], ["release", "release"], ["soon", "soon"], ["nit", "nit"], ["later", "later"]];
+const SET_OPTS = [["", "-"], ["opus/neon", "Opus / Neon"], ["fable/carbon", "Fable / Carbon"]];
+const EFFORT_OPTS = [["", "-"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]];
+const SANITIZER_OPTS = [["", "-"], ["none", "none"], ["asan", "asan"], ["ubsan", "ubsan"], ["asan+ubsan", "asan+ubsan"]];
+const FIELD_LABELS = { class: "Class", set: "Deal to", effort: "Effort", sanitizer: "Sanitizer" };
+const CLASS_RANK = { release: 0, soon: 1, nit: 2, later: 3 };
+const EFFORT_RANK = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+const SORT_COLS = new Set(["task_id", "title", "project", "class", "set", "effort", "estimate_ms", "sanitizer", "status", "waits_on"]);
+const PIN_SVG = `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1 0 .707c-.48.48-1.072.588-1.503.588-.177 0-.335-.018-.46-.039l-3.134 3.134a6 6 0 0 1 .16 1.013c.046.702-.032 1.687-.72 2.375a.5.5 0 0 1-.707 0l-2.829-2.828-3.182 3.182c-.195.195-1.219.902-1.414.707s.512-1.22.707-1.414l3.182-3.182-2.828-2.829a.5.5 0 0 1 0-.707c.688-.688 1.673-.767 2.375-.72a6 6 0 0 1 1.013.16l3.134-3.133a3 3 0 0 1-.04-.461c0-.43.108-1.022.589-1.503a.5.5 0 0 1 .353-.146"/></svg>`;
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const est = ms => ms == null ? "-" : (m => m >= 60 ? `${Math.floor(m/60)}h${String(m%60).padStart(2,"0")}` : `${m}m`)(Math.round(ms/60000));
+const isClosed = s => s === "completed" || s === "cancelled";
 const ids = ["project","class","state","closed_since"];
-async function load() {
+
+let currentRows = [];
+let sortCol = "";
+let sortDir = "asc";
+
+function buildQuery() {
   const q = new URLSearchParams();
   for (const id of ids) { const v = document.getElementById(id).value.trim(); if (v) q.set(id, v); }
-  history.replaceState(null, "", "?" + q);
-  const r = await fetch("/api/findings?" + q);
-  const j = await r.json();
-  document.getElementById("err").textContent = j.error || "";
-  const rows = j.findings || [];
-  const closed = s => s === "completed" || s === "cancelled";
-  document.getElementById("rows").innerHTML = rows.map(f => `<tr class="${closed(f.status) ? "closed" : ""}">
-    <td><a href="/tasks/${encodeURIComponent(f.task_id)}">${esc(f.task_id)}</a></td><td>${esc(f.title)}</td>
-    <td>${esc(f.project || "-")}</td><td class="c-${esc(f.class)}">${esc(f.class || "-")}</td>
-    <td>${esc(SETS[f.set] || f.set || "-")}</td><td>${esc(f.effort || "-")}</td><td>${est(f.estimate_ms)}</td>
-    <td>${esc(f.sanitizer || "-")}</td><td>${esc(f.status)}${f.seat && !closed(f.status) ? " @" + esc(f.seat) : ""}</td>
-    <td>${esc(f.waits_on || "-")}</td></tr>`).join("");
+  if (sortCol) { q.set("sort", sortCol); q.set("dir", sortDir); }
+  return q;
+}
+
+function syncUrl() {
+  const q = buildQuery().toString();
+  history.replaceState(null, "", q ? "?" + q : location.pathname);
+}
+
+function sortKey(f, col) {
+  switch (col) {
+    case "task_id": return f.task_id || "";
+    case "title": return f.title || "";
+    case "project": return f.project || null;
+    case "class": return f.class && f.class in CLASS_RANK ? CLASS_RANK[f.class] : null;
+    case "set": return f.set ? (SETS[f.set] || f.set) : null;
+    case "effort": return f.effort && f.effort in EFFORT_RANK ? EFFORT_RANK[f.effort] : null;
+    case "estimate_ms": return f.estimate_ms ?? null;
+    case "sanitizer": return f.sanitizer || null;
+    case "status": return f.status ? (f.status + (f.seat && !isClosed(f.status) ? " @" + f.seat : "")) : "";
+    case "waits_on": return f.waits_on || null;
+    default: return null;
+  }
+}
+
+function cmpFindings(a, b) {
+  const va = sortKey(a, sortCol), vb = sortKey(b, sortCol);
+  const aNull = va === null || va === undefined || va === "";
+  const bNull = vb === null || vb === undefined || vb === "";
+  if (aNull && bNull) return (a.task_id || "").localeCompare(b.task_id || "", undefined, { numeric: true, sensitivity: "base" });
+  if (aNull) return 1;
+  if (bNull) return -1;
+  const d = typeof va === "number" && typeof vb === "number"
+    ? va - vb
+    : String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: "base" });
+  if (d === 0) return (a.task_id || "").localeCompare(b.task_id || "", undefined, { numeric: true, sensitivity: "base" });
+  return sortDir === "desc" ? -d : d;
+}
+
+function renderHeaders() {
+  for (const th of document.querySelectorAll("#head th.sortable")) {
+    const col = th.dataset.sort;
+    const old = th.querySelector(".sort-arrow");
+    if (old) old.remove();
+    if (col === sortCol) {
+      th.classList.add("sorted");
+      th.setAttribute("aria-sort", sortDir === "desc" ? "descending" : "ascending");
+      const arrow = document.createElement("span");
+      arrow.className = "sort-arrow";
+      arrow.textContent = sortDir === "desc" ? "▼" : "▲";
+      th.appendChild(arrow);
+    } else {
+      th.classList.remove("sorted");
+      th.setAttribute("aria-sort", "none");
+    }
+  }
+}
+
+function editableCell(f, field, opts, extraCls = "") {
+  const cur = f[field] || "";
+  const list = opts.some(([v]) => v === cur) ? opts : [...opts, [cur, cur]];
+  const pinned = Array.isArray(f.pinned) && f.pinned.includes(field);
+  const optionsHtml = list.map(([v, label]) =>
+    `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(label)}</option>`
+  ).join("");
+  const pinHtml = pinned
+    ? `<button type="button" class="pin-btn" data-task="${esc(f.task_id)}" data-field="${field}" title="Pinned by David — click to unpin" aria-label="Unpin ${FIELD_LABELS[field]}">${PIN_SVG}</button>`
+    : "";
+  return `<div class="cell-edit"><select class="grade-sel ${extraCls}" data-task="${esc(f.task_id)}" data-field="${field}" aria-label="${FIELD_LABELS[field]} for ${esc(f.task_id)}">${optionsHtml}</select>${pinHtml}</div>`;
+}
+
+function render() {
+  renderHeaders();
+  const rows = sortCol ? [...currentRows].sort(cmpFindings) : currentRows;
+  document.getElementById("rows").innerHTML = rows.map(f => {
+    const closed = isClosed(f.status);
+    const classCell = closed
+      ? `<td class="c-${esc(f.class)}">${esc(f.class || "-")}</td>`
+      : `<td>${editableCell(f, "class", CLASS_OPTS, f.class ? "c-" + esc(f.class) : "")}</td>`;
+    const setCell = closed
+      ? `<td>${esc(SETS[f.set] || f.set || "-")}</td>`
+      : `<td>${editableCell(f, "set", SET_OPTS)}</td>`;
+    const effortCell = closed
+      ? `<td>${esc(f.effort || "-")}</td>`
+      : `<td>${editableCell(f, "effort", EFFORT_OPTS)}</td>`;
+    const sanCell = closed
+      ? `<td>${esc(f.sanitizer || "-")}</td>`
+      : `<td>${editableCell(f, "sanitizer", SANITIZER_OPTS)}</td>`;
+    return `<tr class="${closed ? "closed" : ""}">
+      <td><a href="/tasks/${encodeURIComponent(f.task_id)}">${esc(f.task_id)}</a></td>
+      <td>${esc(f.title)}</td>
+      <td>${esc(f.project || "-")}</td>
+      ${classCell}
+      ${setCell}
+      ${effortCell}
+      <td class="num">${est(f.estimate_ms)}</td>
+      ${sanCell}
+      <td>${esc(f.status)}${f.seat && !closed ? " @" + esc(f.seat) : ""}</td>
+      <td>${esc(f.waits_on || "-")}</td>
+    </tr>`;
+  }).join("");
   const by = {};
   for (const f of rows) by[f.class || "-"] = (by[f.class || "-"] || 0) + 1;
   document.getElementById("counts").textContent = `${rows.length} findings` +
     (rows.length ? ": " + ["release","soon","nit","later"].filter(c => by[c]).map(c => `${by[c]} ${c}`).join(", ") : "");
 }
+
+async function load() {
+  syncUrl();
+  const q = new URLSearchParams();
+  for (const id of ids) { const v = document.getElementById(id).value.trim(); if (v) q.set(id, v); }
+  const r = await fetch("/api/findings?" + q);
+  const j = await r.json();
+  document.getElementById("err").textContent = j.error || "";
+  currentRows = j.findings || [];
+  render();
+}
+
+async function postGrade(taskId, payload) {
+  const r = await fetch(`/api/findings/${encodeURIComponent(taskId)}/grade`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    document.getElementById("err").textContent = j.error || `Save failed (${r.status})`;
+    render();
+    return;
+  }
+  document.getElementById("err").textContent = "";
+  const idx = currentRows.findIndex(row => row.task_id === taskId);
+  if (idx >= 0) currentRows[idx] = j;
+  render();
+}
+
+document.getElementById("head").addEventListener("click", e => {
+  const th = e.target.closest("th.sortable");
+  if (!th) return;
+  const col = th.dataset.sort;
+  if (sortCol === col) {
+    sortDir = sortDir === "asc" ? "desc" : "asc";
+  } else {
+    sortCol = col;
+    sortDir = "asc";
+  }
+  syncUrl();
+  render();
+});
+
+document.getElementById("rows").addEventListener("change", async e => {
+  const sel = e.target.closest("select.grade-sel");
+  if (!sel) return;
+  const taskId = sel.dataset.task;
+  const field = sel.dataset.field;
+  sel.disabled = true;
+  try {
+    await postGrade(taskId, { [field]: sel.value });
+  } catch (err) {
+    document.getElementById("err").textContent = String(err);
+    render();
+  }
+});
+
+document.getElementById("rows").addEventListener("click", async e => {
+  const btn = e.target.closest("button.pin-btn");
+  if (!btn) return;
+  const taskId = btn.dataset.task;
+  const field = btn.dataset.field;
+  if (!confirm(`Unpin ${FIELD_LABELS[field] || field} on ${taskId}? Sessions will be able to change it again.`)) return;
+  btn.disabled = true;
+  try {
+    await postGrade(taskId, { unpin: [field] });
+  } catch (err) {
+    document.getElementById("err").textContent = String(err);
+    render();
+  }
+});
+
 async function projects() {
   const j = await (await fetch("/api/findings?state=all")).json();
   const sel = document.getElementById("project");
@@ -155,7 +366,12 @@ async function projects() {
     const o = document.createElement("option"); o.value = o.textContent = name; sel.appendChild(o);
   }
 }
+
 const p = new URLSearchParams(location.search);
+if (SORT_COLS.has(p.get("sort"))) {
+  sortCol = p.get("sort");
+  sortDir = p.get("dir") === "desc" ? "desc" : "asc";
+}
 await projects();
 for (const id of ids) { if (p.get(id)) document.getElementById(id).value = p.get(id); document.getElementById(id).addEventListener("change", load); }
 load();

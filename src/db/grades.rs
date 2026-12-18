@@ -8,11 +8,14 @@ use super::{Database, now_ms};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// The classes a finding can have, most urgent first.
 pub const CLASSES: [&str; 4] = ["release", "soon", "nit", "later"];
 /// Effort levels, lowest first.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Grade fields that David can pin independently from the dashboard.
+pub const PINNABLE_FIELDS: [&str; 4] = ["class", "set", "effort", "sanitizer"];
 /// The medium-end set ( Opus, Neon ) and the high-end set ( Fable, Carbon ).
 pub const SET_MEDIUM: &str = "opus/neon";
 pub const SET_HIGH: &str = "fable/carbon";
@@ -96,7 +99,39 @@ pub fn effort_rank(effort: &str) -> Option<usize> {
         .position(|e| e.eq_ignore_ascii_case(effort.trim()))
 }
 
-/// Check and normalise a grade's fields ( class, set, effort ); an error names the bad one.
+/// Result of grading a task from a session: the resulting grade and any pinned fields left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GradeResult {
+    pub grade: Grade,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_skipped: Vec<String>,
+}
+
+/// Validate and normalise a pinnable field name.
+pub fn normalise_pin_field(field: &str) -> Result<&'static str> {
+    let f = field.trim().to_ascii_lowercase();
+    match f.as_str() {
+        "class" => Ok("class"),
+        "set" => Ok("set"),
+        "effort" => Ok("effort"),
+        "sanitizer" => Ok("sanitizer"),
+        _ => Err(anyhow!(
+            "pin field '{}' is not one of {:?}",
+            f,
+            PINNABLE_FIELDS
+        )),
+    }
+}
+
+fn pin_owner_display(by: &str) -> &str {
+    if by.eq_ignore_ascii_case("david") {
+        "David"
+    } else {
+        by
+    }
+}
+
+/// Check and normalise a grade's fields ( class, set, effort, sanitizer ); an error names the bad one.
 pub fn normalise(input: &GradeInput) -> Result<GradeInput> {
     let mut g = input.clone();
     if let Some(c) = g.class.as_mut() {
@@ -105,18 +140,22 @@ pub fn normalise(input: &GradeInput) -> Result<GradeInput> {
             return Err(anyhow!("class '{}' is not one of {:?}", c, CLASSES));
         }
     }
-    if let Some(s) = g.set.as_mut()
-        && !s.trim().is_empty()
-    {
-        *s = set_of(s)
-            .ok_or_else(|| anyhow!("set '{}' is not opus/neon or fable/carbon", s))?
-            .to_string();
+    if let Some(s) = g.set.as_mut() {
+        *s = s.trim().to_string();
+        if !s.is_empty() {
+            *s = set_of(s)
+                .ok_or_else(|| anyhow!("set '{}' is not opus/neon or fable/carbon", s))?
+                .to_string();
+        }
     }
     if let Some(e) = g.effort.as_mut() {
         *e = e.trim().to_ascii_lowercase();
         if !e.is_empty() && effort_rank(e).is_none() {
             return Err(anyhow!("effort '{}' is not one of {:?}", e, EFFORTS));
         }
+    }
+    if let Some(s) = g.sanitizer.as_mut() {
+        *s = s.trim().to_ascii_lowercase();
     }
     if let Some(p) = g.project.as_mut() {
         *p = p.trim().to_string();
@@ -163,34 +202,157 @@ fn pick(new: &Option<String>, old: Option<String>) -> Option<String> {
     }
 }
 
+fn pick_respecting_pin(
+    field: &str,
+    new: &Option<String>,
+    old: Option<String>,
+    pins: &HashMap<String, String>,
+    skipped: &mut Vec<String>,
+) -> Option<String> {
+    let desired = pick(new, old.clone());
+    if desired != old
+        && let Some(pinned_by) = pins.get(field)
+    {
+        skipped.push(format!(
+            "{} pinned by {} ( {} ), not changed",
+            field,
+            pin_owner_display(pinned_by),
+            old.as_deref().unwrap_or("-")
+        ));
+        return old;
+    }
+    desired
+}
+
+fn pins_in_tx(conn: &Connection, task_id: &str) -> Result<HashMap<String, String>> {
+    let mut stmt =
+        conn.prepare("SELECT field, pinned_by FROM task_grade_pins WHERE task_id = ?1")?;
+    let rows = stmt
+        .query_map(params![task_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<HashMap<_, _>, _>>()?;
+    Ok(rows)
+}
+
+fn ordered_pin_names(pins: &HashMap<String, String>) -> Vec<String> {
+    PINNABLE_FIELDS
+        .iter()
+        .filter(|f| pins.contains_key(**f))
+        .map(|f| (*f).to_string())
+        .collect()
+}
+
+fn finding_in_tx(conn: &Connection, task_id: &str) -> Result<Option<Finding>> {
+    let mut finding = conn
+        .query_row(
+            "SELECT g.*, t.title, t.status, t.worker_id AS seat, t.created_at AS task_created_at,
+                    t.completed_at, t.updated_at AS task_updated_at
+             FROM task_grades g JOIN tasks t ON t.id = g.task_id
+             WHERE g.task_id = ?1
+               AND g.id = (SELECT MAX(id) FROM task_grades WHERE task_id = ?1)
+               AND t.deleted_at IS NULL",
+            params![task_id],
+            |r| {
+                Ok(Finding {
+                    grade: row_to_grade(r)?,
+                    title: r.get("title")?,
+                    status: r.get("status")?,
+                    seat: r.get("seat")?,
+                    created_at: r.get("task_created_at")?,
+                    completed_at: r.get("completed_at")?,
+                    updated_at: r.get("task_updated_at")?,
+                    pinned: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ref mut f) = finding {
+        let pins = pins_in_tx(conn, task_id)?;
+        f.pinned = ordered_pin_names(&pins);
+    }
+    Ok(finding)
+}
+
+fn same_grade_values(a: &Grade, b: &Grade) -> bool {
+    a.project == b.project
+        && a.class == b.class
+        && a.grade_set == b.grade_set
+        && a.effort == b.effort
+        && a.estimate_ms == b.estimate_ms
+        && a.sanitizer == b.sanitizer
+        && a.waits_on == b.waits_on
+}
+
 impl Database {
-    /// Grade or regrade a task: the fields given replace the current grade's, the rest carry over.
-    pub fn grade_task(&self, task_id: &str, by: &str, input: &GradeInput) -> Result<Grade> {
+    /// Grade or regrade a task from a session: unpinned fields replace the current grade's, the rest carry over.
+    /// Pinned fields are left unchanged and named in `pinned_skipped`.
+    pub fn grade_task(&self, task_id: &str, by: &str, input: &GradeInput) -> Result<GradeResult> {
         let g = normalise(input)?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
             let exists: bool = tx
-                .query_row("SELECT 1 FROM tasks WHERE id = ?1", params![task_id], |_| Ok(true))
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE id = ?1",
+                    params![task_id],
+                    |_| Ok(true),
+                )
                 .optional()?
                 .unwrap_or(false);
             if !exists {
                 return Err(anyhow!("Task '{}' not found", task_id));
             }
             let old = current_grade_in_tx(&tx, task_id)?;
+            let pins = pins_in_tx(&tx, task_id)?;
+            let mut pinned_skipped = Vec::new();
             let o = |f: fn(&Grade) -> Option<String>| old.as_ref().and_then(f);
             let row = Grade {
                 task_id: task_id.to_string(),
                 project: pick(&g.project, o(|x| x.project.clone())),
-                class: pick(&g.class, o(|x| x.class.clone())),
-                grade_set: pick(&g.set, o(|x| x.grade_set.clone())),
-                effort: pick(&g.effort, o(|x| x.effort.clone())),
+                class: pick_respecting_pin(
+                    "class",
+                    &g.class,
+                    o(|x| x.class.clone()),
+                    &pins,
+                    &mut pinned_skipped,
+                ),
+                grade_set: pick_respecting_pin(
+                    "set",
+                    &g.set,
+                    o(|x| x.grade_set.clone()),
+                    &pins,
+                    &mut pinned_skipped,
+                ),
+                effort: pick_respecting_pin(
+                    "effort",
+                    &g.effort,
+                    o(|x| x.effort.clone()),
+                    &pins,
+                    &mut pinned_skipped,
+                ),
                 estimate_ms: g.estimate_ms.or(old.as_ref().and_then(|x| x.estimate_ms)),
-                sanitizer: pick(&g.sanitizer, o(|x| x.sanitizer.clone())),
+                sanitizer: pick_respecting_pin(
+                    "sanitizer",
+                    &g.sanitizer,
+                    o(|x| x.sanitizer.clone()),
+                    &pins,
+                    &mut pinned_skipped,
+                ),
                 waits_on: pick(&g.waits_on, o(|x| x.waits_on.clone())),
                 graded_by: by.to_string(),
                 reason: g.reason.clone(),
                 graded_at: now_ms(),
             };
+            // If every attempted change was blocked by a pin, do not append a redundant history row.
+            if !pinned_skipped.is_empty()
+                && let Some(prev) = old
+                && same_grade_values(&row, &prev)
+            {
+                return Ok(GradeResult {
+                    grade: prev,
+                    pinned_skipped,
+                });
+            }
             tx.execute(
                 "INSERT INTO task_grades (task_id, project, class, grade_set, effort, estimate_ms, sanitizer,
                      waits_on, graded_by, reason, graded_at)
@@ -216,8 +378,134 @@ impl Database {
                 )?;
             }
             tx.commit()?;
-            Ok(row)
+            Ok(GradeResult {
+                grade: row,
+                pinned_skipped,
+            })
         })
+    }
+
+    /// Dashboard edit ( F1 ): applies any given grade fields as `by` ( recording a history row and pinning each
+    /// edited field among class/set/effort/sanitizer ) and releases any pins named in `unpin`. Returns the updated
+    /// finding row.
+    pub fn grade_task_from_dashboard(
+        &self,
+        task_id: &str,
+        by: &str,
+        input: &GradeInput,
+        unpin: &[String],
+    ) -> Result<Finding> {
+        let g = normalise(input)?;
+        let unpin_fields: Vec<&'static str> = unpin
+            .iter()
+            .map(|f| normalise_pin_field(f))
+            .collect::<Result<Vec<_>>>()?;
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                    params![task_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(anyhow!("Task '{}' not found", task_id));
+            }
+            let old = current_grade_in_tx(&tx, task_id)?;
+            let now = now_ms();
+
+            for field in &unpin_fields {
+                tx.execute(
+                    "DELETE FROM task_grade_pins WHERE task_id = ?1 AND field = ?2",
+                    params![task_id, field],
+                )?;
+            }
+
+            let has_grade_edit = g.project.is_some()
+                || g.class.is_some()
+                || g.set.is_some()
+                || g.effort.is_some()
+                || g.estimate_ms.is_some()
+                || g.sanitizer.is_some()
+                || g.waits_on.is_some();
+
+            if has_grade_edit {
+                let o = |f: fn(&Grade) -> Option<String>| old.as_ref().and_then(f);
+                let row = Grade {
+                    task_id: task_id.to_string(),
+                    project: pick(&g.project, o(|x| x.project.clone())),
+                    class: pick(&g.class, o(|x| x.class.clone())),
+                    grade_set: pick(&g.set, o(|x| x.grade_set.clone())),
+                    effort: pick(&g.effort, o(|x| x.effort.clone())),
+                    estimate_ms: g.estimate_ms.or(old.as_ref().and_then(|x| x.estimate_ms)),
+                    sanitizer: pick(&g.sanitizer, o(|x| x.sanitizer.clone())),
+                    waits_on: pick(&g.waits_on, o(|x| x.waits_on.clone())),
+                    graded_by: by.to_string(),
+                    reason: g.reason.clone(),
+                    graded_at: now,
+                };
+                tx.execute(
+                    "INSERT INTO task_grades (task_id, project, class, grade_set, effort, estimate_ms, sanitizer,
+                         waits_on, graded_by, reason, graded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        row.task_id,
+                        row.project,
+                        row.class,
+                        row.grade_set,
+                        row.effort,
+                        row.estimate_ms,
+                        row.sanitizer,
+                        row.waits_on,
+                        row.graded_by,
+                        row.reason,
+                        row.graded_at
+                    ],
+                )?;
+                if let Some(ms) = row.estimate_ms {
+                    tx.execute(
+                        "UPDATE tasks SET time_estimate_ms = ?1 WHERE id = ?2",
+                        params![ms, task_id],
+                    )?;
+                }
+                for (field, supplied) in [
+                    ("class", g.class.is_some()),
+                    ("set", g.set.is_some()),
+                    ("effort", g.effort.is_some()),
+                    ("sanitizer", g.sanitizer.is_some()),
+                ] {
+                    if supplied {
+                        tx.execute(
+                            "INSERT INTO task_grade_pins (task_id, field, pinned_by, pinned_at)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(task_id, field) DO UPDATE SET
+                                 pinned_by = excluded.pinned_by,
+                                 pinned_at = excluded.pinned_at",
+                            params![task_id, field, by, now],
+                        )?;
+                    }
+                }
+            } else if old.is_none() {
+                return Err(anyhow!("Task '{}' is not a finding", task_id));
+            }
+
+            let finding = finding_in_tx(&tx, task_id)?
+                .ok_or_else(|| anyhow!("Task '{}' is not a finding", task_id))?;
+            tx.commit()?;
+            Ok(finding)
+        })
+    }
+
+    /// The pinned grade fields for a task, in canonical order.
+    pub fn grade_pins(&self, task_id: &str) -> Result<Vec<String>> {
+        self.with_conn(|conn| Ok(ordered_pin_names(&pins_in_tx(conn, task_id)?)))
+    }
+
+    /// One finding with its current grade, task state, and pinned fields.
+    pub fn get_finding(&self, task_id: &str) -> Result<Option<Finding>> {
+        self.with_conn(|conn| finding_in_tx(conn, task_id))
     }
 
     /// A seat's model and effort as it gave them on connect, or `None` for an unknown seat.
@@ -258,6 +546,18 @@ impl Database {
     /// Every finding with its current grade and its task's state, for the chart.
     pub fn list_findings(&self) -> Result<Vec<Finding>> {
         self.with_conn(|conn| {
+            let mut pin_stmt = conn.prepare("SELECT task_id, field FROM task_grade_pins")?;
+            let mut pins_by_task: HashMap<String, HashMap<String, String>> = HashMap::new();
+            for row in pin_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (tid, field) = row?;
+                pins_by_task
+                    .entry(tid)
+                    .or_default()
+                    .insert(field, String::new());
+            }
+
             let mut stmt = conn.prepare(
                 "SELECT g.*, t.title, t.status, t.worker_id AS seat, t.created_at AS task_created_at,
                         t.completed_at, t.updated_at AS task_updated_at
@@ -268,14 +568,20 @@ impl Database {
             )?;
             let rows = stmt
                 .query_map([], |r| {
+                    let grade = row_to_grade(r)?;
+                    let pinned = pins_by_task
+                        .get(&grade.task_id)
+                        .map(ordered_pin_names)
+                        .unwrap_or_default();
                     Ok(Finding {
-                        grade: row_to_grade(r)?,
+                        grade,
                         title: r.get("title")?,
                         status: r.get("status")?,
                         seat: r.get("seat")?,
                         created_at: r.get("task_created_at")?,
                         completed_at: r.get("completed_at")?,
                         updated_at: r.get("task_updated_at")?,
+                        pinned,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -284,7 +590,7 @@ impl Database {
     }
 }
 
-/// A finding: its current grade with its task's title and state.
+/// A finding: its current grade with its task's title, state, and pinned fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     #[serde(flatten)]
@@ -297,6 +603,7 @@ pub struct Finding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
     pub updated_at: i64,
+    pub pinned: Vec<String>,
 }
 
 /// What is wrong with dealing a graded task to a seat ( G2 ): a seat of another set, or below the grade's effort.

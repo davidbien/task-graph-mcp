@@ -1348,3 +1348,182 @@ async fn scheduled_notice_daily_cancel_and_late() {
         "a past time is refused"
     );
 }
+
+/// F1: David's dashboard edits pin each edited field and record history graded_by "david"; a session's grade leaves
+/// pinned fields unchanged and names them while applying unpinned fields; unpinning lets sessions grade again.
+#[tokio::test]
+async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
+    let (db, _notify, handler, ctx) = make_env();
+    handler
+        .call_tool(
+            "create",
+            json!({
+                "id": "FP1",
+                "title": "Pin test finding",
+                "worker_id": "carbon1-linux-invalid",
+                "grade": {
+                    "project": "invalid",
+                    "class": "soon",
+                    "set": "opus/neon",
+                    "effort": "medium",
+                    "sanitizer": "asan"
+                }
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // Dashboard edit sets class -> release and clears sanitizer -> "" (not set); both pin independently,
+    // and a grading history row graded_by "david" is recorded.
+    let edited = db
+        .grade_task_from_dashboard(
+            "FP1",
+            "david",
+            &task_graph_mcp::db::grades::GradeInput {
+                class: Some("release".into()),
+                sanitizer: Some(String::new()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(edited.grade.class.as_deref(), Some("release"));
+    assert_eq!(edited.grade.sanitizer, None);
+    assert_eq!(edited.grade.grade_set.as_deref(), Some("opus/neon"));
+    assert_eq!(edited.grade.effort.as_deref(), Some("medium"));
+    assert_eq!(edited.grade.graded_by, "david");
+    assert_eq!(edited.pinned, vec!["class", "sanitizer"]);
+
+    let history = db.grade_history("FP1").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].graded_by, "david");
+    assert_eq!(history[1].class.as_deref(), Some("release"));
+    assert_eq!(history[1].sanitizer, None);
+
+    // JSON findings output carries the pinned list.
+    let listed = jv(handler
+        .call_tool(
+            "findings",
+            json!({ "project": "invalid", "format": "json" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        listed["findings"][0]["pinned"],
+        json!(["class", "sanitizer"]),
+        "{}",
+        listed
+    );
+
+    // Session grades all four fields: pinned fields (class, sanitizer) are left alone and named in the reply,
+    // while unpinned fields (set, effort) apply.
+    let res = jv(handler
+        .call_tool(
+            "grade",
+            json!({
+                "worker_id": "orc8",
+                "task": "FP1",
+                "class": "nit",
+                "set": "fable/carbon",
+                "effort": "high",
+                "sanitizer": "ubsan"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(res["graded"]["class"], "release", "{}", res);
+    assert!(res["graded"].get("sanitizer").is_none(), "{}", res);
+    assert_eq!(res["graded"]["set"], "fable/carbon", "{}", res);
+    assert_eq!(res["graded"]["effort"], "high", "{}", res);
+    let pinned_notes = res["pinned"].as_array().expect("pinned notes");
+    assert_eq!(pinned_notes.len(), 2, "{}", res);
+    assert_eq!(
+        pinned_notes[0],
+        "class pinned by David ( release ), not changed"
+    );
+    assert_eq!(
+        pinned_notes[1],
+        "sanitizer pinned by David ( - ), not changed"
+    );
+    let history_after_partial = db.grade_history("FP1").unwrap();
+    assert_eq!(history_after_partial.len(), 3);
+
+    // Session attempting to change ONLY a pinned field leaves the grade and history untouched.
+    let blocked = jv(handler
+        .call_tool(
+            "grade",
+            json!({ "worker_id": "orc8", "task": "FP1", "class": "later" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(blocked["graded"]["class"], "release", "{}", blocked);
+    assert_eq!(
+        blocked["pinned"],
+        json!(["class pinned by David ( release ), not changed"])
+    );
+    assert_eq!(db.grade_history("FP1").unwrap().len(), 3);
+
+    // Passing the same value as the pinned value is not a change, so no pinned notice.
+    let same = jv(handler
+        .call_tool(
+            "grade",
+            json!({ "worker_id": "orc8", "task": "FP1", "class": "release" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(same.get("pinned").is_none(), "{}", same);
+
+    // Unpinning `class` from the dashboard releases only `class`; sessions can change `class` again,
+    // while `sanitizer` stays pinned.
+    let unpinned = db
+        .grade_task_from_dashboard("FP1", "david", &Default::default(), &["class".to_string()])
+        .unwrap();
+    assert_eq!(unpinned.pinned, vec!["sanitizer"]);
+
+    let after_unpin = jv(handler
+        .call_tool(
+            "grade",
+            json!({
+                "worker_id": "orc8",
+                "task": "FP1",
+                "class": "soon",
+                "sanitizer": "asan"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(after_unpin["graded"]["class"], "soon", "{}", after_unpin);
+    assert!(
+        after_unpin["graded"].get("sanitizer").is_none(),
+        "{}",
+        after_unpin
+    );
+    assert_eq!(
+        after_unpin["pinned"],
+        json!(["sanitizer pinned by David ( - ), not changed"])
+    );
+
+    // Invalid grade values and unknown pin fields are rejected.
+    assert!(
+        db.grade_task_from_dashboard(
+            "FP1",
+            "david",
+            &task_graph_mcp::db::grades::GradeInput {
+                class: Some("urgent".into()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        db.grade_task_from_dashboard("FP1", "david", &Default::default(), &["project".into()])
+            .is_err()
+    );
+}
