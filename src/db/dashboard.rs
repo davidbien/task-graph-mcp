@@ -134,8 +134,10 @@ pub struct DashboardWorker {
     pub active_task_id: Option<String>,
     pub active_task_title: Option<String>,
     pub active_task_status: Option<String>,
-    /// The seat's Remote Control link, as it gave it at connect.
+    /// The seat's Remote Control link, as it gave it at connect ( or read from its tmux pane ).
     pub remote_url: Option<String>,
+    /// A seat seen only as a tmux session, not registered with the server.
+    pub tmux_only: bool,
 }
 
 /// Extended task info for worker detail view.
@@ -263,6 +265,7 @@ impl Database {
                         active_task_title: row.get(9)?,
                         active_task_status: row.get(10)?,
                         remote_url: row.get(11)?,
+                        tmux_only: false,
                     })
                 })?
                 .filter_map(|r| r.ok())

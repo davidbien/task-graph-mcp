@@ -240,6 +240,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
                 "is-assigned",
                 format!("assigned {}", html_escape(tid)),
             ),
+            _ if w.tmux_only => ("offline", "is-idle", "in tmux, not connected".to_string()),
             _ => ("offline", "is-idle", "idle".to_string()),
         };
         let model_html = w
@@ -324,7 +325,49 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
 async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state.db().get_active_workers().unwrap_or_default();
-    Html(render_active_workers_html(&workers))
+    let links = tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
+        .await
+        .unwrap_or_default();
+    Html(render_active_workers_html(&with_tmux_links(
+        workers, &links,
+    )))
+}
+
+/// The seats with their Remote Control links from the tmux panes ( newer than one given at connect ), and every
+/// tmux session with a link whose seat is not registered, as a row of its own ( David, 2026-12-18: every working
+/// seat and its link ).
+fn with_tmux_links(
+    mut workers: Vec<crate::db::dashboard::DashboardWorker>,
+    links: &std::collections::HashMap<String, String>,
+) -> Vec<crate::db::dashboard::DashboardWorker> {
+    for w in workers.iter_mut() {
+        if let Some(l) = links.get(&w.id) {
+            w.remote_url = Some(l.clone());
+        }
+    }
+    let mut extra: Vec<&String> = links
+        .keys()
+        .filter(|s| !workers.iter().any(|w| &w.id == *s))
+        .collect();
+    extra.sort();
+    for s in extra {
+        workers.push(crate::db::dashboard::DashboardWorker {
+            id: s.clone(),
+            current_thought: None,
+            claim_count: 0,
+            is_coordinator: false,
+            model_kind: None,
+            effort: None,
+            worktree_id: None,
+            is_worktree_active: false,
+            active_task_id: None,
+            active_task_title: None,
+            active_task_status: None,
+            remote_url: links.get(s).cloned(),
+            tmux_only: true,
+        });
+    }
+    workers
 }
 
 /// Format milliseconds as human-readable time ago string.
@@ -357,7 +400,12 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         return Html(r#"<div class="empty-state">No workers registered</div>"#.to_string());
     }
 
-    let remote_urls = state.db().worker_remote_urls().unwrap_or_default();
+    let mut remote_urls = state.db().worker_remote_urls().unwrap_or_default();
+    remote_urls.extend(
+        tokio::task::spawn_blocking(crate::remote_links::tmux_remote_links)
+            .await
+            .unwrap_or_default(),
+    );
     let now = now_ms();
     let mut html = String::from(
         r#"<table>
@@ -3710,6 +3758,56 @@ mod tests {
         assert_eq!(status, 400);
 
         task.abort();
+    }
+
+    /// Links read from tmux: a registered seat takes its pane's link; a tmux seat not registered gets a row.
+    #[test]
+    fn tmux_links_reach_registered_and_unregistered_seats() {
+        let w = |id: &str, url: Option<&str>| crate::db::dashboard::DashboardWorker {
+            id: id.into(),
+            current_thought: None,
+            claim_count: 0,
+            is_coordinator: false,
+            model_kind: None,
+            effort: None,
+            worktree_id: None,
+            is_worktree_active: false,
+            active_task_id: None,
+            active_task_title: None,
+            active_task_status: None,
+            remote_url: url.map(Into::into),
+            tmux_only: false,
+        };
+        let links: std::collections::HashMap<String, String> = [
+            ("opus1-linux-x", "https://claude.ai/code/session_01new"),
+            (
+                "neon1-linux-x",
+                "https://antigravity.google.com/r/a-v2?p=c%2Fb",
+            ),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let out = with_tmux_links(
+            vec![
+                w(
+                    "opus1-linux-x",
+                    Some("https://claude.ai/code/session_01old"),
+                ),
+                w("orc-linux-x", None),
+            ],
+            &links,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[0].remote_url.as_deref(),
+            Some("https://claude.ai/code/session_01new")
+        );
+        assert!(out[1].remote_url.is_none());
+        assert!(out[2].tmux_only && out[2].id == "neon1-linux-x");
+        let html = render_active_workers_html(&out);
+        assert!(html.contains(">neon1-linux-x</a>") && html.contains("in tmux, not connected"));
+        assert!(html.contains("https://claude.ai/code/session_01new"));
     }
 
     #[tokio::test]

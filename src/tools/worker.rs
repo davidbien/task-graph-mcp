@@ -46,7 +46,8 @@ pub fn get_tools() -> Vec<Tool> {
                 "worktree": { "type": "string", "description": "Optional 'machine:/abs/path' worktree to bind." },
                 "pool": { "type": "string", "description": "Optional quota pool (e.g. claude, antigravity_gemini)." },
                 "model": { "type": "string", "description": "Optional model you run (e.g. opus, neon, carbon); shown on the dashboard." },
-                "effort": { "type": "string", "description": "Optional effort level you run at (e.g. low, medium, high, xhigh, max); shown on the dashboard." }
+                "effort": { "type": "string", "description": "Optional effort level you run at (e.g. low, medium, high, xhigh, max); shown on the dashboard." },
+                "remote_url": { "type": "string", "description": "Optional: your Remote Control link ( https://antigravity.google.com/r/... or https://claude.ai/code/session_... ); the dashboard links your seat's name to it. An empty string clears it." }
             }),
             vec!["worker_id"],
         ),
@@ -277,6 +278,17 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
     handler
         .db
         .set_worker_profile(&worker_id, model_arg.as_deref(), effort_arg.as_deref())?;
+    if let Some(u) = get_string(&args, "remote_url") {
+        let u = u.trim();
+        if !u.is_empty() && !crate::tools::agents::valid_remote_url(u) {
+            return Err(ToolError::invalid_value(
+                "remote_url",
+                "an https:// link with no spaces or quotes, at most 2048 characters",
+            )
+            .into());
+        }
+        handler.db.set_worker_remote_url(&worker_id, Some(u))?;
+    }
 
     // Check if this seat is currently parked on standby for a shared worktree
     if let WorkerLeasePosition::Standby {

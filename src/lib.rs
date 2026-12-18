@@ -13,6 +13,7 @@ pub mod gates;
 pub mod logging;
 pub mod paths;
 pub mod prompts;
+pub mod remote_links;
 pub mod resources;
 pub mod subscriptions;
 pub mod tools;
