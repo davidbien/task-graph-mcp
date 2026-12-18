@@ -891,6 +891,7 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
         None
     };
     let status = get_string(&args, "status");
+    let status_given = status.is_some();
     let phase = get_string(&args, "phase");
     // Support both integer and string priority
     let priority = get_i32(&args, "priority")
@@ -1636,6 +1637,22 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
         // Include gate warnings if any
         if !gate_warnings.is_empty() {
             map.insert("gate_warnings".to_string(), json!(gate_warnings));
+        }
+        // A seat that has just put a task down is told its next dealt task free to start ( Q2 ).
+        if status_given
+            && !states_config.is_timed_state(&task.status)
+            && let Some((id, title)) = db.next_dealt_task(&worker_id, states_config, deps_config)?
+        {
+            map.insert("next".to_string(), json!({"id": id, "title": title}));
+        }
+        // Notices held for this seat while it held a task go out now that it holds none ( H1 ).
+        let held = db.release_held_notices(&worker_id)?;
+        if !held.is_empty() {
+            let notices: Vec<Value> = held
+                .iter()
+                .map(|(from, text)| json!({"from": from, "text": text}))
+                .collect();
+            map.insert("notices".to_string(), json!(notices));
         }
         // Apply prompts filter based on the `prompts` parameter.
         // "none" — suppress all prompts.

@@ -1460,6 +1460,9 @@ struct NoticePayload {
     except: Vec<String>,
     from: String,
     text: String,
+    /// Hold the notice for a seat that holds a task ( working or assigned ) until it is idle ( H1 ).
+    #[serde(default)]
+    hold: bool,
 }
 
 /// `POST /api/notices`: one notice event per target seat, waking its wait (e.g. ai_memory changed).
@@ -1476,18 +1479,18 @@ async fn api_post_notice(
     }
     let db = Arc::clone(&server.tool_handler.load().db);
     let res = tokio::task::spawn_blocking(move || {
-        db.post_notice(&p.to, &p.except, p.from.trim(), &p.text)
+        db.post_notice_held(&p.to, &p.except, p.from.trim(), &p.text, p.hold)
     })
     .await
     .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
     .and_then(|r| r);
     match res {
-        Ok(sent) => {
+        Ok((sent, held)) => {
             if !sent.is_empty() {
                 server.broadcast_mutations(&[MutationKind::AgentChanged], "http_notice");
             }
             let to: Vec<&String> = sent.iter().map(|(_, w)| w).collect();
-            Json(json!({ "ok": true, "sent_to": to })).into_response()
+            Json(json!({ "ok": true, "sent_to": to, "held_for": held })).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

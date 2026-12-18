@@ -398,6 +398,17 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         });
     }
 
+    // Notices held for this seat while it held a task, if it holds none now ( H1 ): returned here and sent to its
+    // wait, once.
+    let held = db.release_held_notices(&worker.id)?;
+    if !held.is_empty() {
+        response["notices"] = json!(
+            held.iter()
+                .map(|(from, text)| json!({"from": from, "text": text}))
+                .collect::<Vec<_>>()
+        );
+    }
+
     Ok(response)
 }
 

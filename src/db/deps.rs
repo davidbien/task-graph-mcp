@@ -1767,3 +1767,69 @@ pub(crate) fn propagate_unblock_effects(
 
     Ok((unblocked, auto_advanced))
 }
+
+/// Dealt tasks a finished task was blocking that are now free to start ( Q2 ): each is `assigned` to a seat and has
+/// no start-blocker left. Returned as (task id, title, seat), for the update to tell each seat.
+pub(crate) fn freed_dealt_tasks_in_tx(
+    conn: &Connection,
+    finished_task_id: &str,
+    states_config: &StatesConfig,
+    deps_config: &DependenciesConfig,
+) -> Result<Vec<(String, String, String)>> {
+    let start_blocking_types = deps_config.start_blocking_types();
+    if start_blocking_types.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.title, t.worker_id, d.dep_type FROM dependencies d JOIN tasks t ON t.id = d.to_task_id
+         WHERE d.from_task_id = ?1 AND t.status = 'assigned' AND t.worker_id IS NOT NULL",
+    )?;
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map(params![finished_task_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (id, title, seat, dep_type) in rows {
+        if !start_blocking_types.contains(&dep_type.as_str()) {
+            continue;
+        }
+        if get_unsatisfied_start_blockers_in_tx(conn, &id, states_config, deps_config)?.is_empty() {
+            out.push((id, title, seat));
+        }
+    }
+    Ok(out)
+}
+
+impl Database {
+    /// A seat's next dealt task free to start ( Q2 ), as (id, title).
+    pub fn next_dealt_task(
+        &self,
+        worker_id: &str,
+        states_config: &StatesConfig,
+        deps_config: &DependenciesConfig,
+    ) -> Result<Option<(String, String)>> {
+        self.with_conn(|conn| next_dealt_task_in_tx(conn, worker_id, states_config, deps_config))
+    }
+}
+
+/// A seat's next dealt task ( Q2 ): the oldest task `assigned` to it with no start-blocker left, as (id, title).
+pub(crate) fn next_dealt_task_in_tx(
+    conn: &Connection,
+    worker_id: &str,
+    states_config: &StatesConfig,
+    deps_config: &DependenciesConfig,
+) -> Result<Option<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title FROM tasks WHERE worker_id = ?1 AND status = 'assigned' ORDER BY created_at, id",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, title) in rows {
+        if get_unsatisfied_start_blockers_in_tx(conn, &id, states_config, deps_config)?.is_empty() {
+            return Ok(Some((id, title)));
+        }
+    }
+    Ok(None)
+}

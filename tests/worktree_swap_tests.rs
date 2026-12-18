@@ -624,3 +624,311 @@ async fn notice_to_coordinators_reaches_coordinator_tagged_seats_only() {
     let to: Vec<&str> = sent.iter().map(|(_, w)| w.as_str()).collect();
     assert_eq!(to, vec!["orc8-linux-task"]);
 }
+
+/// The notices a seat's wait would see: `notice` worker events addressed to it.
+fn jv(r: task_graph_mcp::format::ToolResult) -> serde_json::Value {
+    match r {
+        task_graph_mcp::format::ToolResult::Json(v) => v,
+        task_graph_mcp::format::ToolResult::Raw(s) => serde_json::from_str(&s).unwrap(),
+    }
+}
+
+fn notices_for(db: &Database, seat: &str) -> Vec<String> {
+    db.get_worker_events_since(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == "notice" && e.worker_id == seat)
+        .map(|e| e.details.unwrap_or_default())
+        .collect()
+}
+
+/// H1: a held notice to a working seat waits until the update that ends its task, and goes out exactly once.
+#[tokio::test]
+async fn held_notice_waits_for_working_seat_and_goes_once() {
+    let (db, _notify, handler, ctx) = make_env();
+    handler
+        .call_tool("connect", json!({ "worker_id": "linux8-task" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool("create", json!({ "id": "t-h1", "title": "Work" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "linux8-task", "task": "t-h1", "status": "working" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let (sent, held) = db
+        .post_notice_held(
+            &["linux8-task".to_string()],
+            &[],
+            "orc8",
+            "read note: pass",
+            true,
+        )
+        .unwrap();
+    assert!(
+        sent.is_empty(),
+        "a held notice is not sent to a working seat"
+    );
+    assert_eq!(held, vec!["linux8-task"]);
+    assert!(
+        notices_for(&db, "linux8-task").is_empty(),
+        "its wait sees nothing yet"
+    );
+
+    let r = jv(handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "linux8-task", "task": "t-h1", "status": "completed" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        r["notices"][0]["text"], "read note: pass",
+        "completion carries it: {}",
+        r
+    );
+    assert_eq!(r["notices"][0]["from"], "orc8");
+    assert_eq!(
+        notices_for(&db, "linux8-task"),
+        vec!["read note: pass"],
+        "its wait sees it once"
+    );
+
+    // Delivered once: nothing more on a reconnect or a second release.
+    let c = jv(handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "linux8-task", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(c.get("notices").is_none(), "no second delivery: {}", c);
+    assert!(db.release_held_notices("linux8-task").unwrap().is_empty());
+    assert_eq!(notices_for(&db, "linux8-task").len(), 1);
+}
+
+/// H1: without hold a notice to a working seat goes at once, as before; with hold an idle seat gets it at once.
+#[tokio::test]
+async fn unheld_notice_to_working_seat_goes_at_once() {
+    let (db, _notify, handler, ctx) = make_env();
+    for id in ["linux8-task", "linux9-task"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    handler
+        .call_tool("create", json!({ "id": "t-h1b", "title": "Work" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "linux8-task", "task": "t-h1b", "status": "working" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let sent = db
+        .post_notice(&["linux8-task".to_string()], &[], "orc8", "now")
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(notices_for(&db, "linux8-task"), vec!["now"]);
+
+    let (sent, held) = db
+        .post_notice_held(&["linux9-task".to_string()], &[], "orc8", "idle", true)
+        .unwrap();
+    assert_eq!(sent.len(), 1, "an idle seat gets a held notice at once");
+    assert!(held.is_empty());
+    assert_eq!(notices_for(&db, "linux9-task"), vec!["idle"]);
+}
+
+/// H1: a seat dealt a task holds it; if the task is taken off it, its next connect delivers the held notice.
+#[tokio::test]
+async fn held_notice_delivered_on_connect() {
+    let (db, _notify, handler, ctx) = make_env();
+    for id in ["orc8", "linux8-task"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    handler
+        .call_tool("create", json!({ "id": "t-h1c", "title": "Work" }), &ctx)
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "t-h1c", "assignee": "linux8-task" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let (_, held) = db
+        .post_notice_held(&["linux8-task".to_string()], &[], "orc8", "later", true)
+        .unwrap();
+    assert_eq!(held, vec!["linux8-task"], "an assigned seat holds a task");
+
+    // Still dealt: connect does not deliver.
+    let c = jv(handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "linux8-task", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(c.get("notices").is_none(), "{}", c);
+
+    // The coordinator takes the task back; the seat's next connect delivers.
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "t-h1c", "status": "pending", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let c = jv(handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "linux8-task", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(c["notices"][0]["text"], "later", "{}", c);
+    assert_eq!(notices_for(&db, "linux8-task"), vec!["later"]);
+}
+
+/// Q2: a queue of tasks dealt to one seat starts in order - a dealt task is refused while its blocker is open, and
+/// the update that finishes a task names the seat's next free one.
+#[tokio::test]
+async fn dealt_queue_respects_blocks_and_names_next() {
+    let (db, _notify, handler, ctx) = make_env();
+    for id in ["orc8", "linux8-task"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    for id in ["q-a", "q-b", "q-c"] {
+        handler
+            .call_tool(
+                "create",
+                json!({ "id": id, "title": format!("Item {id}") }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    let deps = DependenciesConfig::default();
+    db.add_dependency("q-a", "q-b", "blocks", &deps).unwrap();
+    db.add_dependency("q-b", "q-c", "blocks", &deps).unwrap();
+
+    // Deal A first, then B and C with force ( their blockers are open, as a queue's are ).
+    for (id, force) in [("q-a", false), ("q-b", true), ("q-c", true)] {
+        handler
+            .call_tool(
+                "update",
+                json!({ "worker_id": "orc8", "task": id, "assignee": "linux8-task", "force": force }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+
+    let start = |id: &'static str| {
+        let handler = Arc::clone(&handler);
+        let ctx = ctx.clone();
+        async move {
+            handler
+                .call_tool(
+                    "update",
+                    json!({ "worker_id": "linux8-task", "task": id, "status": "working" }),
+                    &ctx,
+                )
+                .await
+        }
+    };
+
+    let err = start("q-b").await.expect_err("B is blocked by A");
+    assert!(
+        err.to_string().contains("q-a"),
+        "names the blocker: {}",
+        err
+    );
+
+    start("q-a").await.unwrap();
+    let r = jv(handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "linux8-task", "task": "q-a", "status": "completed" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert_eq!(r["next"]["id"], "q-b", "{}", r);
+    // The seat that finished A is told in the reply, not by a notice.
+    assert!(notices_for(&db, "linux8-task").is_empty());
+
+    start("q-b").await.unwrap();
+    assert!(start("q-c").await.is_err(), "C waits on B");
+}
+
+/// Q2: when another seat's task frees a dealt task, the dealt seat's wait is told.
+#[tokio::test]
+async fn freed_dealt_task_wakes_its_seat() {
+    let (db, _notify, handler, ctx) = make_env();
+    for id in ["orc8", "linux8-task", "linux9-task"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    for id in ["f-x", "f-t"] {
+        handler
+            .call_tool(
+                "create",
+                json!({ "id": id, "title": format!("Item {id}") }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    db.add_dependency("f-x", "f-t", "blocks", &DependenciesConfig::default())
+        .unwrap();
+    handler
+        .call_tool(
+            "update",
+            json!({ "worker_id": "orc8", "task": "f-t", "assignee": "linux8-task", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    for status in ["working", "completed"] {
+        handler
+            .call_tool(
+                "update",
+                json!({ "worker_id": "linux9-task", "task": "f-x", "status": status }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+    let n = notices_for(&db, "linux8-task");
+    assert_eq!(n.len(), 1, "{:?}", n);
+    assert!(n[0].starts_with("next: f-t is free to start"), "{:?}", n);
+    assert!(notices_for(&db, "linux9-task").is_empty());
+}

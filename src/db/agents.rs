@@ -1319,6 +1319,19 @@ impl Database {
         from: &str,
         text: &str,
     ) -> Result<Vec<(i64, String)>> {
+        Ok(self.post_notice_held(to, except, from, text, false)?.0)
+    }
+
+    /// Post a notice; with `hold`, an addressee that holds a task ( working or assigned ) gets it only when it is
+    /// next idle ( H1 ). Returns (sent now as (event id, seat), seats it is held for).
+    pub fn post_notice_held(
+        &self,
+        to: &[String],
+        except: &[String],
+        from: &str,
+        text: &str,
+        hold: bool,
+    ) -> Result<(Vec<(i64, String)>, Vec<String>)> {
         let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1356,13 +1369,58 @@ impl Database {
                 targets.retain(|wid| !excluded.contains(wid.as_str()));
             }
             let mut out = Vec::new();
+            let mut held = Vec::new();
             for wid in targets {
+                if hold && seat_holds_task(&tx, &wid)? {
+                    tx.execute(
+                        "INSERT INTO held_notices (worker_id, from_id, text, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![&wid, from, text, now],
+                    )?;
+                    held.push(wid);
+                    continue;
+                }
                 tx.execute(
                     "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
                      VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
                     params![&wid, from, text, now],
                 )?;
                 out.push((tx.last_insert_rowid(), wid));
+            }
+            tx.commit()?;
+            Ok((out, held))
+        })
+    }
+
+    /// Deliver a seat's held notices if it now holds no task ( H1 ): each becomes a `notice` worker event, which
+    /// wakes its wait, and is marked delivered so it goes out once. Returns them as (from, text), oldest first;
+    /// empty while the seat still holds a task or nothing is held.
+    pub fn release_held_notices(&self, worker_id: &str) -> Result<Vec<(String, String)>> {
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if seat_holds_task(&tx, worker_id)? {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, from_id, text FROM held_notices
+                     WHERE worker_id = ?1 AND delivered_at IS NULL ORDER BY id",
+                )?;
+                stmt.query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut out = Vec::new();
+            for (id, from, text) in rows {
+                tx.execute(
+                    "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+                     VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
+                    params![worker_id, &from, &text, now],
+                )?;
+                tx.execute(
+                    "UPDATE held_notices SET delivered_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                out.push((from, text));
             }
             tx.commit()?;
             Ok(out)
@@ -1393,4 +1451,16 @@ impl Database {
             Ok(())
         })
     }
+}
+
+/// Whether a seat holds a task: one it works, or one dealt to it and not yet started ( H1 ).
+fn seat_holds_task(conn: &Connection, worker_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM tasks WHERE worker_id = ?1 AND status IN ('working', 'assigned') LIMIT 1",
+            params![worker_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
 }

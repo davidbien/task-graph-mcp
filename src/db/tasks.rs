@@ -1048,6 +1048,25 @@ skipping directly to a terminal state is not permitted.",
                 )?;
             }
 
+            // START a dealt task: the seat it was dealt to already owns it, so the claim check above is skipped;
+            // its blockers are checked here the same way ( Q2: a queue of dealt tasks starts in order ).
+            if new_is_timed
+                && is_owned_by_agent
+                && assignee.is_none()
+                && !states_config.is_timed_state(&task.status)
+                && !force
+            {
+                let unsatisfied_blockers = super::deps::get_unsatisfied_start_blockers_in_tx(
+                    &tx,
+                    task_id,
+                    states_config,
+                    deps_config,
+                )?;
+                if !unsatisfied_blockers.is_empty() {
+                    return Err(ToolError::deps_not_satisfied(&unsatisfied_blockers).into());
+                }
+            }
+
             // RELEASE: Transitioning to non-timed state (but not terminal, and not paused-owner states)
             if !new_is_timed
                 && !new_is_terminal
@@ -1193,6 +1212,19 @@ skipping directly to a terminal state is not permitted.",
                 let is_blocking = states_config.is_blocking_state(&new_status);
 
                 if was_blocking && !is_blocking {
+                    // A dealt task this one was blocking is now free: tell its seat, unless that is the seat
+                    // making this update ( it gets `next` in the response ) ( Q2 ).
+                    for (id, title, seat) in
+                        super::deps::freed_dealt_tasks_in_tx(&tx, task_id, states_config, deps_config)?
+                    {
+                        if seat != agent_id {
+                            tx.execute(
+                                "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+                                 VALUES (?1, 'task-graph', NULL, 'notice', ?2, ?3)",
+                                params![&seat, format!("next: {} is free to start ( {} ): {}", id, task_id, title), now],
+                            )?;
+                        }
+                    }
                     super::deps::propagate_unblock_effects(
                         &tx,
                         task_id,
