@@ -1403,6 +1403,46 @@ async fn api_sync_directives(
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum WorkerProfilesPayload {
+    List(Vec<task_graph_mcp::db::agents::WorkerProfileInput>),
+    Envelope {
+        profiles: Vec<task_graph_mcp::db::agents::WorkerProfileInput>,
+    },
+}
+
+/// `POST /api/workers/profiles`: the quota poller's model and effort for each seat it sees.
+/// Updates seats that exist; reports, never creates, the rest.
+async fn api_sync_worker_profiles(
+    State(server): State<TaskGraphServer>,
+    Json(payload): Json<WorkerProfilesPayload>,
+) -> Response {
+    let profiles = match payload {
+        WorkerProfilesPayload::List(v) => v,
+        WorkerProfilesPayload::Envelope { profiles } => profiles,
+    };
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.sync_worker_profiles(&profiles))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(result) => {
+            if !result.updated.is_empty() {
+                server.broadcast_mutations(&[MutationKind::AgentChanged], "http_worker_profiles");
+            }
+            Json(json!({ "ok": true, "updated": result.updated, "unchanged": result.unchanged, "unknown": result.unknown }))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct WorktreesQuery {
     machine: Option<String>,
     project: Option<String>,
@@ -1603,6 +1643,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
         .route("/api/worktrees/swap", post(api_swap_worktree))
         .route("/api/worktrees/handoff", post(api_handoff_ready))
         .route("/api/worktrees/assume", post(api_assume_handoff))
+        .route("/api/workers/profiles", post(api_sync_worker_profiles))
         .with_state(server)
         .merge(mcp_routes);
 
@@ -2354,6 +2395,21 @@ mod http_tests {
         )
         .await;
         assert_eq!(st, 200);
+
+        // Worker profiles: the poller's model and effort update existing seats only, idempotently.
+        let (st_unauth, _, _) = raw_http(addr, "POST", "/api/workers/profiles", &[], "[]").await;
+        assert_eq!(st_unauth, 401);
+        let profiles = r#"{"profiles":[{"name":"gem-1","model":"gemini-4-neon","effort":"high"},{"name":"ghost-9","model":"claude-opus-5-5","effort":"max"},{"worker_id":"opus-1","model":"claude-opus-5-5","effort":"?"}]}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/workers/profiles", auth, profiles).await;
+        assert_eq!(st, 200, "profiles body={}", body);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["updated"], json!(["gem-1", "opus-1"]));
+        assert_eq!(parsed["unknown"], json!(["ghost-9"]));
+        let (st, _, body) = raw_http(addr, "POST", "/api/workers/profiles", auth, profiles).await;
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["updated"], json!([]));
+        assert_eq!(parsed["unchanged"], json!(["gem-1", "opus-1"]));
 
         let (st, _, body) = raw_http(
             addr,

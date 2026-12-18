@@ -5,7 +5,7 @@ use crate::config::IdsConfig;
 use crate::types::{CleanupSummary, DisconnectSummary, Worker};
 use anyhow::{Result, anyhow};
 use petname::{Generator, Petnames};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Immutable lifecycle or handoff event recorded in `worker_events` (V010).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1120,7 +1120,80 @@ struct WorkerProfileCols {
     lease_role: Option<String>,
 }
 
+/// One seat's model and effort, as an outside observer (the quota poller) reads them from the
+/// session's own transcript.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WorkerProfileInput {
+    /// The seat's worker ID (the session's name).
+    #[serde(alias = "name")]
+    pub worker_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// Result of [`Database::sync_worker_profiles`].
+#[derive(Debug, Default, serde::Serialize)]
+pub struct WorkerProfileSyncResult {
+    /// Seats whose model or effort changed.
+    pub updated: Vec<String>,
+    /// Seats already showing what was sent.
+    pub unchanged: Vec<String>,
+    /// Names with no registered seat: never created here.
+    pub unknown: Vec<String>,
+}
+
 impl Database {
+    /// Bulk-record model and effort for seats that already exist. Unknown names are reported,
+    /// never registered; a missing or empty value leaves the stored one alone. Heartbeats are not
+    /// touched: being seen by the poller is not the seat being alive on this server.
+    pub fn sync_worker_profiles(
+        &self,
+        profiles: &[WorkerProfileInput],
+    ) -> Result<WorkerProfileSyncResult> {
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "?")
+                .map(str::to_string)
+        };
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut out = WorkerProfileSyncResult::default();
+            for p in profiles {
+                let id = p.worker_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let changed = tx.execute(
+                    "UPDATE workers SET
+                         model_kind = COALESCE(?2, model_kind),
+                         effort = COALESCE(?3, effort)
+                     WHERE id = ?1
+                       AND (model_kind IS NOT COALESCE(?2, model_kind)
+                            OR effort IS NOT COALESCE(?3, effort))",
+                    params![id, clean(&p.model), clean(&p.effort)],
+                )?;
+                if changed > 0 {
+                    out.updated.push(id.to_string());
+                } else {
+                    let exists: bool = tx
+                        .query_row("SELECT 1 FROM workers WHERE id = ?1", params![id], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false);
+                    if exists {
+                        out.unchanged.push(id.to_string());
+                    } else {
+                        out.unknown.push(id.to_string());
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
     /// Record the model and effort level a seat runs at. `None` leaves a value unchanged;
     /// an empty string clears it.
     pub fn set_worker_profile(
