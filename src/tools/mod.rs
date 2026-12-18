@@ -506,6 +506,17 @@ impl ToolHandler {
                 ))
             }
 
+            "gate_run" => {
+                let worker_id = get_string(&arguments, "worker_id").unwrap_or_default();
+                let workflow = self.get_workflow_for_worker(&worker_id);
+                json(gates::gate_run(
+                    &self.db,
+                    &self.config,
+                    &workflow,
+                    arguments,
+                ))
+            }
+
             // Advisory tools
             "get_advisory" => {
                 // Look up worker's workflow for advisory definitions

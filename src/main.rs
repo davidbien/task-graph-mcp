@@ -527,6 +527,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         }
         // Update can change status, which affects claimed/ready/blocked views
         "update" => vec![MutationKind::TaskChanged],
+        // A recorded run attaches gates and may complete findings
+        "gate_run" => vec![MutationKind::TaskChanged, MutationKind::AttachmentChanged],
         // Claiming changes task status and agent claims
         "claim" => vec![MutationKind::TaskChanged, MutationKind::AgentChanged],
         // Dependency mutations affect ready/blocked status
@@ -920,6 +922,7 @@ fn reload_config(server: &TaskGraphServer, reload_ctx: &ReloadContext) {
     // Wrap in Arc and build consolidated AppConfig
     let prompts = Arc::new(prompts);
     let workflows = Arc::new(workflows);
+    task_graph_mcp::gates::set_live_workflows(Arc::clone(&workflows));
     let states_config = Arc::new(states_config);
     let phases_config = Arc::new(phases_config);
     let deps_config = Arc::new(new_config.dependencies.clone());
@@ -1020,6 +1023,7 @@ async fn run_server(
     // Wrap in Arc
     let prompts = Arc::new(prompts);
     let workflows = Arc::new(workflows);
+    task_graph_mcp::gates::set_live_workflows(Arc::clone(&workflows));
     let states_config = Arc::new(states_config);
     let phases_config = Arc::new(phases_config);
 

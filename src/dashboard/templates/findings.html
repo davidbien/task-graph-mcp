@@ -109,6 +109,11 @@
         .c-nit { color: var(--info); }
         .c-later { color: var(--text-secondary); }
         .closed td { opacity: 0.55; }
+        .gate { white-space: nowrap; margin-right: 0.4rem; font-size: 0.85em; }
+        .gate-passed { color: var(--success, #4ade80); }
+        .gate-na { color: var(--text-secondary); }
+        .gate-failed { color: var(--accent); font-weight: 700; }
+        .gate-open { color: var(--warning); }
         .ff { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 1rem; }
         .ff select, .ff input { background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--bg-tertiary); padding: 0.35rem 0.5rem; border-radius: 4px; }
         #counts { margin-top: 1rem; color: var(--text-secondary); }
@@ -154,6 +159,7 @@
             <th class="sortable" data-sort="estimate_ms">Estimate</th>
             <th class="sortable" data-sort="sanitizer">Sanitizer</th>
             <th class="sortable" data-sort="status">Status</th>
+            <th>Gates</th>
             <th class="sortable" data-sort="waits_on">Waits on</th>
         </tr></thead><tbody id="rows"></tbody></table>
     </main>
@@ -252,6 +258,13 @@ function editableCell(f, field, opts, extraCls = "") {
   return `<div class="cell-edit"><select class="grade-sel ${extraCls}" data-task="${esc(f.task_id)}" data-field="${field}" aria-label="${FIELD_LABELS[field]} for ${esc(f.task_id)}">${optionsHtml}</select>${pinHtml}</div>`;
 }
 
+// A finding in testing: each gate's state ( task-GATES-2 ): passed, n/a, failed, open.
+function gatesCell(gates) {
+  if (!gates) return "";
+  if (!gates.length) return "-";
+  return gates.map(g => `<span class="gate gate-${esc(g.state.replace("/", ""))}" title="${esc(g.gate)}: ${esc(g.state)}">${esc(g.gate.replace(/^gate\//, ""))} ${esc(g.state)}</span>`).join(" ");
+}
+
 function render() {
   renderHeaders();
   const rows = sortCol ? [...currentRows].sort(cmpFindings) : currentRows;
@@ -279,6 +292,7 @@ function render() {
       <td class="num">${est(f.estimate_ms)}</td>
       ${sanCell}
       <td>${esc(f.status)}${f.seat && !closed ? " @" + esc(f.seat) : ""}</td>
+      <td>${gatesCell(f.gates)}</td>
       <td>${esc(f.waits_on || "-")}</td>
     </tr>`;
   }).join("");

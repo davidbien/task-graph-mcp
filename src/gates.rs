@@ -4,11 +4,101 @@
 //! a status or phase. A gate is satisfied when the task has an attachment with
 //! a matching type (e.g., "gate/tests", "gate/commit").
 
+use crate::config::workflows::WorkflowsConfig;
 use crate::config::{GateDefinition, GateEnforcement};
 use crate::db::Database;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+
+/// The server's live workflows, kept for readers with no seat ( the dashboard's Gates column, task-GATES-2 ). Set at
+/// start and on every config reload.
+static LIVE_WORKFLOWS: RwLock<Option<Arc<WorkflowsConfig>>> = RwLock::new(None);
+
+/// Record the server's live workflows ( at start and on reload ).
+pub fn set_live_workflows(workflows: Arc<WorkflowsConfig>) {
+    if let Ok(mut w) = LIVE_WORKFLOWS.write() {
+        *w = Some(workflows);
+    }
+}
+
+/// The server's live workflows, or the defaults before the server has set them ( tests ).
+pub fn live_workflows() -> Arc<WorkflowsConfig> {
+    LIVE_WORKFLOWS
+        .read()
+        .ok()
+        .and_then(|w| w.clone())
+        .unwrap_or_else(|| Arc::new(WorkflowsConfig::default()))
+}
+
+/// `workflow` with the overlay named for `project` applied on top, when there is one and it is not applied already
+/// ( task-GATES-2 ). A project's gates live in the overlay of its name ( invalid: overlay-invalid.yaml ); a
+/// sub-project ( invalid_ios ) takes its root's. So a seat that records a run without the overlay cannot complete
+/// a finding past the project's gates.
+pub fn with_project_overlay(
+    workflow: &WorkflowsConfig,
+    overlays: &WorkflowsConfig,
+    project: Option<&str>,
+) -> WorkflowsConfig {
+    let mut wf = workflow.clone();
+    if let Some(root) = project.and_then(|p| p.split('_').next())
+        && !wf.active_overlays.iter().any(|o| o == root)
+        && let Some(overlay) = overlays.named_overlays.get(root)
+    {
+        wf.apply_overlay(overlay);
+        wf.active_overlays.push(root.to_string());
+    }
+    wf
+}
+
+/// The gates a finding in `testing` must pass to complete: the testing -> completed gates of `workflow`.
+pub fn testing_gates(workflow: &WorkflowsConfig) -> Vec<GateDefinition> {
+    workflow
+        .get_status_exit_gates("testing")
+        .into_iter()
+        .filter(|g| g.applies_to("completed"))
+        .cloned()
+        .collect()
+}
+
+/// Each `gate/*` gate's state on a task ( task-GATES-2 ): `passed`, `n/a`, `failed`, or `open` ( nothing recorded ).
+/// The gates in `required` come first, in order, then any other `gate/*` recorded on the task. The newest
+/// attachment of a type decides, as in `evaluate_gates`.
+pub fn gate_states(
+    db: &Database,
+    task_id: &str,
+    required: &[String],
+) -> Result<Vec<(String, &'static str)>> {
+    let mut newest: Vec<(String, String)> = Vec::new();
+    for a in db.get_attachments_full(task_id, true)? {
+        if a.attachment_type.starts_with("gate/") {
+            match newest.iter_mut().find(|(t, _)| *t == a.attachment_type) {
+                Some(slot) => slot.1 = a.content,
+                None => newest.push((a.attachment_type, a.content)),
+            }
+        }
+    }
+    let state = |t: &str| -> &'static str {
+        match newest.iter().find(|(n, _)| n == t) {
+            None => "open",
+            Some((_, c)) if c.trim_start().to_ascii_lowercase().starts_with("n/a") => "n/a",
+            Some((_, c)) if gate_content_passes(c) => "passed",
+            Some(_) => "failed",
+        }
+    };
+    let mut out: Vec<(String, &'static str)> = required
+        .iter()
+        .filter(|t| t.starts_with("gate/"))
+        .map(|t| (t.clone(), state(t)))
+        .collect();
+    for (t, _) in &newest {
+        if !out.iter().any(|(o, _)| o == t) {
+            out.push((t.clone(), state(t)));
+        }
+    }
+    Ok(out)
+}
 
 /// Result of evaluating a single gate.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -310,8 +310,69 @@ pub fn findings(
         })
         .collect();
 
+    // Each finding in testing: its gates' states ( task-GATES-2 ), from the live workflows with its project's overlay.
+    let live = crate::gates::live_workflows();
+    let mut gates_of: Vec<Option<Vec<(String, &'static str)>>> = Vec::with_capacity(rows.len());
+    for f in &rows {
+        if f.status == "testing" {
+            let wf = crate::gates::with_project_overlay(&live, &live, f.grade.project.as_deref());
+            let required: Vec<String> = crate::gates::testing_gates(&wf)
+                .into_iter()
+                .map(|g| g.gate_type)
+                .collect();
+            gates_of.push(Some(crate::gates::gate_states(
+                db,
+                &f.grade.task_id,
+                &required,
+            )?));
+        } else {
+            gates_of.push(None);
+        }
+    }
+
     match format {
-        OutputFormat::Json => Ok(ToolResult::Json(json!({ "findings": rows }))),
-        _ => Ok(ToolResult::Raw(chart(&rows, states))),
+        OutputFormat::Json => {
+            let mut out = serde_json::to_value(&rows)?;
+            if let Some(arr) = out.as_array_mut() {
+                for (row, gates) in arr.iter_mut().zip(&gates_of) {
+                    if let Some(gates) = gates {
+                        row["gates"] = json!(
+                            gates
+                                .iter()
+                                .map(|(g, st)| json!({ "gate": g, "state": st }))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            Ok(ToolResult::Json(json!({ "findings": out })))
+        }
+        _ => {
+            let mut out = chart(&rows, states);
+            let in_test: Vec<String> = rows
+                .iter()
+                .zip(&gates_of)
+                .filter_map(|(f, g)| g.as_ref().map(|g| (f, g)))
+                .map(|(f, g)| {
+                    let list: Vec<String> = g
+                        .iter()
+                        .map(|(t, st)| format!("{} {}", t.trim_start_matches("gate/"), st))
+                        .collect();
+                    format!(
+                        "{} ( {} )",
+                        f.grade.task_id,
+                        if list.is_empty() {
+                            "no gates".to_string()
+                        } else {
+                            list.join(", ")
+                        }
+                    )
+                })
+                .collect();
+            if !in_test.is_empty() {
+                out.push_str(&format!("In test: {}.\n", in_test.join("; ")));
+            }
+            Ok(ToolResult::Raw(out))
+        }
     }
 }

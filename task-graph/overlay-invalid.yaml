@@ -19,9 +19,10 @@ gates:
 # In test ( task-GATES-1, David 2026-12-18 ): a fix whose full ctest or sanitizer runs come later goes from working to
 # `testing` ( commit and report attached, the seat's claim freed ). It is completed only when each gate below has
 # passed: an attachment of the gate's type whose content begins `pass` or `n/a` ( the newest one counts:
-# `fail ...` keeps the gate open ). The seat attaches the gates it ran ( gate/unit ); the coordinator attaches the
-# scheduled runs on master, once per run, to each finding in testing whose commit the run covers, and `n/a` with why
-# for a gate a finding does not need. A failed run sends it back: update(status="pending"), not held by these gates.
+# `fail ...` keeps the gate open ). The seat attaches the gates it ran ( gate/unit ); the coordinator records each
+# scheduled run on master in one call, gate_run(project="invalid", gate="asan", commit, result, note, repo), which
+# attaches it to every finding in testing whose commit the run covers and completes those whose gates have all
+# passed ( task-GATES-2 ); `n/a` with why for a gate a finding does not need is attached by hand. A failed run sends it back: update(status="pending"), not held by these gates.
   status:testing:
     - type: gate/unit
       to: [completed]

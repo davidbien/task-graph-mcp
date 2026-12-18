@@ -9877,3 +9877,252 @@ mod update_prompts_param_tests {
         assert!(result.get("prompts").is_none());
     }
 }
+
+/// task-GATES-2: one call records a scheduled run on every finding in testing it covers.
+mod gate_run_tests {
+    use super::*;
+    use serde_json::json;
+    use std::process::Command;
+    use task_graph_mcp::tools::{gates, grades, tasks};
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {:?}: {:?}", args, out);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A repo with commits a -> b ( master ) and c on a side branch; returns ( dir, a, b, c ).
+    fn repo() -> (tempfile::TempDir, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "master"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let a = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let b = git(p, &["rev-parse", "HEAD"]);
+        git(p, &["checkout", "-q", "-b", "side", &a]);
+        git(p, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let c = git(p, &["rev-parse", "HEAD"]);
+        (dir, a, b, c)
+    }
+
+    /// The live config: invalid's overlay as a named overlay, as the server loads it.
+    fn config_with_invalid_overlay() -> AppConfig {
+        let overlay: WorkflowsConfig =
+            serde_yaml::from_str(include_str!("../task-graph/overlay-invalid.yaml")).unwrap();
+        let mut workflows = WorkflowsConfig::default();
+        workflows
+            .named_overlays
+            .insert("invalid".into(), Arc::new(overlay));
+        AppConfig::new(
+            Arc::new(StatesConfig::default()),
+            Arc::new(PhasesConfig::default()),
+            Arc::new(DependenciesConfig::default()),
+            Arc::new(AutoAdvanceConfig::default()),
+            Arc::new(AttachmentsConfig::default()),
+            Arc::new(TagsConfig::default()),
+            Arc::new(IdsConfig::default()),
+            Arc::new(workflows),
+            Arc::new(FeedbackConfig::default()),
+        )
+    }
+
+    /// A finding of `project` put in testing by a seat with `commit` attached and gate/unit passed.
+    fn finding_in_testing(
+        db: &Database,
+        config: &AppConfig,
+        seat: &str,
+        project: &str,
+        commit: &str,
+    ) -> String {
+        let task = db
+            .create_task(
+                None,
+                format!("finding at {}", &commit[..7]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &StatesConfig::default(),
+                &IdsConfig::default(),
+            )
+            .unwrap();
+        grades::grade(
+            db,
+            json!({ "worker_id": seat, "task": task.id, "project": project, "class": "soon" }),
+        )
+        .unwrap();
+        let wf = WorkflowsConfig::default();
+        let up = |a: serde_json::Value| {
+            tasks::update(
+                tasks::UpdateOptions {
+                    db,
+                    config,
+                    workflows: &wf,
+                },
+                a,
+            )
+            .unwrap()
+        };
+        up(json!({ "worker_id": seat, "task": task.id, "status": "working" }));
+        up(json!({ "worker_id": seat, "task": task.id, "attachments": [
+            { "type": "commit", "content": format!("{} by {}", &commit[..9], seat) },
+            { "type": "report", "content": "fixed" },
+            { "type": "gate/unit", "content": "pass: the test that failed" } ] }));
+        up(json!({ "worker_id": seat, "task": task.id, "status": "testing" }));
+        task.id
+    }
+
+    #[test]
+    fn gate_run_records_covered_findings_and_completes_when_all_gates_pass() {
+        let db = setup_db();
+        let config = config_with_invalid_overlay();
+        for seat in ["seat1-x-invalid", "coord-invalid"] {
+            db.register_worker(
+                Some(seat.into()),
+                vec![],
+                false,
+                &IdsConfig::default(),
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+        let (dir, a, b, c) = repo();
+        let repo_path = dir.path().to_str().unwrap();
+        let on_a = finding_in_testing(&db, &config, "seat1-x-invalid", "invalid", &a);
+        let on_c = finding_in_testing(&db, &config, "seat1-x-invalid", "invalid_ios", &c);
+        let other = finding_in_testing(&db, &config, "seat1-x-invalid", "pente", &a);
+        // The coordinator carries no overlay: the project's gates still hold.
+        let wf = WorkflowsConfig::default();
+        let run = |gate: &str, result: &str, note: &str| {
+            gates::gate_run(
+                &db,
+                &config,
+                &wf,
+                json!({ "worker_id": "coord-invalid", "project": "invalid", "gate": gate,
+                        "commit": b, "result": result, "note": note, "repo": repo_path }),
+            )
+            .unwrap()
+        };
+        let status = |t: &str| db.get_task(t).unwrap().unwrap().status;
+
+        // ctest passes at b: covers the finding at a, not the side branch's c, nor another project's.
+        let r = run("ctest", "pass", "release ctest, 1650 tests");
+        assert_eq!(r["recorded"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["recorded"][0]["task"], on_a);
+        assert_eq!(r["not_covered"][0]["task"], on_c);
+        assert_eq!(r["completed"], json!([]));
+        assert_eq!(
+            r["still_open"][0]["open"],
+            json!(["gate/asan", "gate/ubsan"])
+        );
+        assert_eq!(status(&on_a), "testing");
+        assert_eq!(status(&other), "testing");
+
+        // asan fails: recorded, nothing moved, listed to send back.
+        let r = run("asan", "fail", "heap-use-after-free in x");
+        assert_eq!(r["send_back"], json!([on_a]));
+        assert_eq!(status(&on_a), "testing");
+
+        // The findings column shows each gate's state.
+        let chart = grades::findings(
+            &db,
+            &StatesConfig::default(),
+            task_graph_mcp::format::OutputFormat::Json,
+            json!({ "project": "invalid", "format": "json" }),
+        )
+        .unwrap();
+        let rows = match chart {
+            task_graph_mcp::format::ToolResult::Json(v) => v,
+            _ => panic!("json"),
+        };
+        let row = rows["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["task_id"] == on_a)
+            .unwrap()
+            .clone();
+        // The live workflows in a test carry no overlay: the recorded gates show, in order.
+        let states: Vec<(String, String)> = row["gates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                (
+                    g["gate"].as_str().unwrap().into(),
+                    g["state"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert!(
+            states.contains(&("gate/ctest".into(), "passed".into()))
+                && states.contains(&("gate/asan".into(), "failed".into()))
+                && states.contains(&("gate/unit".into(), "passed".into())),
+            "{states:?}"
+        );
+
+        // Fixed: asan and ubsan pass at b; the finding at a completes on the last one.
+        let r = run("asan", "pass", "asan ctest");
+        assert_eq!(r["still_open"][0]["open"], json!(["gate/ubsan"]));
+        let r = run("gate/ubsan", "pass", "ubsan ctest");
+        assert_eq!(r["completed"], json!([on_a]), "{r}");
+        assert_eq!(status(&on_a), "completed");
+        assert_eq!(status(&on_c), "testing");
+
+        // Named tasks without a repo: taken as covered; a finding not in testing is skipped.
+        let r = gates::gate_run(
+            &db,
+            &config,
+            &wf,
+            json!({ "worker_id": "coord-invalid", "project": "invalid", "gate": "ctest",
+                    "commit": c, "result": "pass", "tasks": [on_c, on_a] }),
+        )
+        .unwrap();
+        assert_eq!(r["recorded"][0]["task"], on_c);
+        assert_eq!(r["skipped"][0]["task"], on_a);
+        assert_eq!(status(&on_c), "testing", "asan and ubsan still open");
+    }
+
+    #[test]
+    fn gate_run_refuses_a_bad_commit_or_no_scope() {
+        let db = setup_db();
+        let config = config_with_invalid_overlay();
+        let wf = WorkflowsConfig::default();
+        let call = |args: serde_json::Value| gates::gate_run(&db, &config, &wf, args);
+        let base =
+            json!({ "worker_id": "c", "project": "invalid", "gate": "ctest", "result": "pass" });
+        let mut a = base.clone();
+        a["commit"] = json!("HEAD; rm -rf /");
+        a["tasks"] = json!(["x"]);
+        assert!(call(a).is_err(), "a commit must be a hex hash");
+        let mut a = base.clone();
+        a["commit"] = json!("abc1234");
+        assert!(call(a).is_err(), "repo or tasks is needed");
+        let mut a = base;
+        a["commit"] = json!("abc1234");
+        a["result"] = json!("flaky");
+        a["tasks"] = json!(["x"]);
+        assert!(call(a).is_err(), "result is pass or fail");
+    }
+}
