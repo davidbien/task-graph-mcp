@@ -1119,9 +1119,13 @@ async fn task_delete_handler(
             // Redirect to tasks list with success message
             Redirect::to("/tasks?deleted=1")
         }
-        Err(_) => {
+        Err(e) => {
             // Redirect back to task with error message
-            Redirect::to(&format!("/tasks/{}?msg=error:Delete+failed", task_id))
+            Redirect::to(&format!(
+                "/tasks/{}?msg=error:{}",
+                urlencoding::encode(&task_id),
+                urlencoding::encode(&e.to_string())
+            ))
         }
     }
 }
@@ -2768,7 +2772,7 @@ async fn api_sql_execute(
 
     if first_word != "SELECT" && first_word != "WITH" {
         return Html(format!(
-            r#"<div class="error-message">Only SELECT queries are allowed. Got: {}</div>"#,
+            r#"<div class="error-message">Only read-only SELECT queries are allowed ( findings are kept; cancel instead ). Got: {}</div>"#,
             html_escape(first_word)
         ));
     }
@@ -2785,7 +2789,7 @@ async fn api_sql_execute(
             && re.is_match(&normalized)
         {
             return Html(format!(
-                r#"<div class="error-message">{} statements are not allowed.</div>"#,
+                r#"<div class="error-message">{} statements are not allowed on the read-only SQL page ( findings are kept; cancel instead ).</div>"#,
                 keyword
             ));
         }
@@ -2807,7 +2811,9 @@ async fn api_sql_execute(
         .with_readonly_conn(Duration::from_secs(5), |conn| {
             let mut stmt = conn.prepare(sql)?;
             if !stmt.readonly() {
-                anyhow::bail!("Only read-only SQL statements are allowed");
+                anyhow::bail!(
+                    "Only read-only SQL statements are allowed ( findings are kept; cancel instead )"
+                );
             }
             let column_count = stmt.column_count();
             let columns: Vec<String> = (0..column_count)
@@ -3664,5 +3670,131 @@ mod tests {
         assert_eq!(status, 400);
 
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_sql_and_delete_routes_refuse_deleting_findings() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let states_cfg = Arc::new(StatesConfig::default());
+        let ids_cfg = crate::config::IdsConfig::default();
+
+        for (id, title) in [("F-KEEP", "Protected finding"), ("T-PLAIN", "Plain task")] {
+            db.create_task(
+                Some(id.to_string()),
+                title.to_string(),
+                None,
+                None,
+                None,
+                Some(5),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &states_cfg,
+                &ids_cfg,
+            )
+            .unwrap();
+        }
+        db.grade_task(
+            "F-KEEP",
+            "orc1",
+            &crate::db::grades::GradeInput {
+                project: Some("task".into()),
+                class: Some("release".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let server = DashboardServer::new(Arc::clone(&db), 0, states_cfg);
+
+        // DELETE FROM task_grades through POST /api/sql/execute is refused naming the rule, and the row stays.
+        let html = api_sql_execute(
+            State(server.clone()),
+            Form(SqlQueryForm {
+                sql: "DELETE FROM task_grades WHERE task_id = 'F-KEEP'".to_string(),
+                limit: Some(100),
+            }),
+        )
+        .await
+        .0;
+        assert!(html.contains("error-message"), "html={}", html);
+        assert!(
+            html.contains("findings are kept; cancel instead"),
+            "html={}",
+            html
+        );
+        assert!(db.current_grade("F-KEEP").unwrap().is_some());
+
+        // DROP TABLE task_grade_pins is also refused naming the rule.
+        let html = api_sql_execute(
+            State(server.clone()),
+            Form(SqlQueryForm {
+                sql: "DROP TABLE task_grade_pins".to_string(),
+                limit: Some(100),
+            }),
+        )
+        .await
+        .0;
+        assert!(
+            html.contains("findings are kept; cancel instead"),
+            "html={}",
+            html
+        );
+
+        // A SELECT still works and returns the finding row.
+        let html = api_sql_execute(
+            State(server.clone()),
+            Form(SqlQueryForm {
+                sql: "SELECT task_id, class FROM task_grades WHERE task_id = 'F-KEEP'".to_string(),
+                limit: Some(100),
+            }),
+        )
+        .await
+        .0;
+        assert!(!html.contains("error-message"), "html={}", html);
+        assert!(
+            html.contains("F-KEEP") && html.contains("release"),
+            "html={}",
+            html
+        );
+
+        // Dashboard bulk delete refuses the graded finding ( naming the rule ) and leaves it intact,
+        // while allowing deletion of an ungraded task.
+        let bulk = api_tasks_bulk(
+            State(server.clone()),
+            Json(BulkOperationRequest {
+                action: "delete".to_string(),
+                task_ids: vec!["F-KEEP".to_string()],
+                status: None,
+            }),
+        )
+        .await
+        .0;
+        assert!(!bulk.success);
+        assert_eq!(bulk.affected, 0);
+        assert!(
+            bulk.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("findings are kept; cancel instead"),
+            "{:?}",
+            bulk
+        );
+        assert!(db.get_finding("F-KEEP").unwrap().is_some());
+
+        let bulk_plain = api_tasks_bulk(
+            State(server),
+            Json(BulkOperationRequest {
+                action: "delete".to_string(),
+                task_ids: vec!["T-PLAIN".to_string()],
+                status: None,
+            }),
+        )
+        .await
+        .0;
+        assert!(bulk_plain.success);
+        assert_eq!(bulk_plain.affected, 1);
     }
 }

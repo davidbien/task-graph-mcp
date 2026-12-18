@@ -487,10 +487,18 @@ impl Database {
     }
 
     /// Simple task deletion for dashboard (soft delete).
+    /// Findings ( tasks with a grade, or containing one ) are never deleted ( G1 ).
     pub fn dashboard_delete_task(&self, task_id: &str) -> Result<()> {
         let now = super::now_ms();
 
         self.with_conn(|conn| {
+            if let Some(graded_id) = super::grades::any_graded_in_tx(conn, task_id, true)? {
+                return Err(anyhow::anyhow!(
+                    "'{}' is a finding ( it has a grade ) — findings are kept; cancel instead",
+                    graded_id
+                ));
+            }
+
             // Check for children
             let child_count: i32 = conn.query_row(
                 "SELECT COUNT(*) FROM dependencies WHERE from_task_id = ?1 AND dep_type = 'contains'",
