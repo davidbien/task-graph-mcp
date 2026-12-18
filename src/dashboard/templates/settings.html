@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Settings - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #1a1a2e;
+            --bg-secondary: #16213e;
+            --bg-tertiary: #0f3460;
+            --text-primary: #eaeaea;
+            --text-secondary: #a0a0a0;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #60a5fa;
+            --series-1: #338ced;   /* validated: dark mode on #16213e */
+            --grid: rgba(255, 255, 255, 0.07);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
+        .filters { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 1.25rem; }
+        .filters button {
+            background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--bg-tertiary);
+            border-radius: 0.375rem; padding: 0.35rem 0.9rem; cursor: pointer; font: inherit; font-size: 0.875rem;
+        }
+        .filters button.active { color: var(--text-primary); background: var(--bg-tertiary); }
+        .card { background: var(--bg-secondary); border: 1px solid var(--bg-tertiary); border-radius: 0.5rem;
+                padding: 1.25rem; margin-bottom: 1.5rem; }
+        .card h2 { font-size: 1.1rem; margin-bottom: 0.25rem; display: flex; gap: 0.75rem; align-items: center; }
+        .reason { color: var(--text-secondary); font-size: 0.8rem; margin-bottom: 0.75rem; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+        th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--bg-tertiary); }
+        th { color: var(--text-secondary); font-weight: 500; }
+        td.num { font-variant-numeric: tabular-nums; }
+        .state { font-size: 0.75rem; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 1rem; border: 1px solid; }
+        .state.ok { color: var(--success); }
+        .state.warn { color: var(--warning); }
+        .state.bad { color: var(--accent); }
+        .window { margin-top: 0.75rem; }
+        .window h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-bottom: 0.25rem; }
+        .chart { position: relative; }
+        .chart .label { font-size: 0.75rem; color: var(--text-secondary); margin: 0.4rem 0 0.1rem; }
+        svg { display: block; width: 100%; height: auto; }
+        svg text { fill: var(--text-secondary); font-size: 11px; font-family: inherit; }
+        .tip {
+            position: absolute; pointer-events: none; background: var(--bg-primary); color: var(--text-primary);
+            border: 1px solid var(--bg-tertiary); border-radius: 0.375rem; padding: 0.3rem 0.5rem;
+            font-size: 0.75rem; white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
+        }
+        .empty { color: var(--text-secondary); font-size: 0.875rem; padding: 0.5rem 0; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.25rem 1.25rem; }
+        label { display: block; font-size: 0.875rem; margin: 0.6rem 0 0.2rem; }
+        label small { display: block; color: var(--text-secondary); font-size: 0.75rem; margin-top: 0.1rem; }
+        input, select {
+            background: var(--bg-primary); color: var(--text-primary); border: 1px solid var(--bg-tertiary);
+            border-radius: 0.375rem; padding: 0.4rem 0.5rem; font: inherit; font-size: 0.875rem; width: 9em;
+        }
+        input::placeholder { color: #666; }
+        input.wide { width: 100%; }
+        input[type=checkbox] { width: auto; transform: scale(1.2); margin-right: 0.5rem; vertical-align: middle; }
+        label.check { margin-top: 0.9rem; }
+        .row { display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: flex-end; }
+        .row > div { flex: 1 1 220px; }
+        button.save {
+            background: var(--accent); color: #fff; border: 0; border-radius: 0.375rem; padding: 0.6rem 1.6rem;
+            font: inherit; font-size: 1rem; cursor: pointer;
+        }
+        .msg { margin-left: 1rem; font-size: 0.875rem; }
+        .msg.saved { color: var(--success); }
+        .msg.err { color: var(--accent); }
+        h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-top: 1rem; }
+    </style>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota">Quota</a>
+            <a href="/settings" class="active">Settings</a>
+        </div>
+    </nav>
+
+    <main>
+        <h1>Settings</h1>
+        <div class="sub">When each pool's seats wind down, stand down and hand over. Read by the quota poller every 2 minutes
+            ( <code id="path">…</code> ); the same file as the phone monitor's /settings. An empty box means the default, shown faint.
+            Claude runs the coordinators: its workers stop at the reserve, so Claude does not run down.</div>
+        <form id="form"><div id="pools"><div class="card empty">Loading…</div></div>
+            <button type="submit" class="save">Save</button><span class="msg" id="msg"></span>
+        </form>
+    </main>
+
+    <script>
+    const LABELS = { claude: "Claude ( Claude Code )", antigravity_claude_gpt: "Antigravity: Claude and GPT",
+                     antigravity_gemini: "Antigravity: Gemini" };
+    // [ key, label, help, the default's policy key ( none: no default ) ] - qc.POOL_SETTING_KEYS
+    const NUMBERS = [
+        ["worker_reserve_pct", "Workers stand down at % left ( the rest is the coordinators' )",
+         "workers ( every seat but the coordinators ) stand down at or under this % left, so the coordinators keep the rest ( empty: none )", null],
+        ["wind_down_pct", "Everyone winds down at % left", "WIND_DOWN at or under this % left, whatever the rate ( empty: none )", null],
+        ["stand_down_pct", "Everyone stands down at % left", "STAND_DOWN at or under this % left, whatever the rate ( empty: none )", "empty_pct"],
+        ["wind_down_minutes", "Wind down when the burn rate empties it within ( minutes )",
+         "WIND_DOWN when the burn rate empties the pool within this many minutes, before its reset", "wind_down_minutes"],
+        ["stand_down_minutes", "Stand down when it empties within ( minutes )", "STAND_DOWN when it empties within this many minutes", "stand_down_minutes"],
+    ];
+    const STATES = [["", "none: by the numbers"], ["OK", "force OK ( stand up )"], ["WIND_DOWN", "force wind down"],
+                    ["STAND_DOWN", "force stand down"]];
+    const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const pad = n => String(n).padStart(2, "0");
+    // An override's until ( ISO, or epoch seconds ) as a datetime-local value, in local time.
+    function localInput(v) {
+        if (v === undefined || v === null || v === "") return "";
+        const t = typeof v === "number" ? v * 1000 : Date.parse(v);
+        if (!isFinite(t)) return "";
+        const d = new Date(t);
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    // A datetime-local value ( local time ) as qc.iso writes it: "2026-12-18T05:00:00Z".
+    const isoOf = v => new Date(v).toISOString().replace(/\.\d{3}Z$/, "Z");
+    let POOLS = [];
+
+    function render(view) {
+        POOLS = view.pools;
+        document.getElementById("path").textContent = view.path;
+        const st = view.settings || {}, policy = view.policy || {}, cfgSwitch = view.switch_to || {};
+        document.getElementById("pools").innerHTML = POOLS.map(p => {
+            const ps = (st.pools || {})[p] || {}, ov = (st.overrides || {})[p] || {};
+            const alts = ps.switch_to != null ? ps.switch_to : (cfgSwitch[p] || []);
+            const nums = NUMBERS.map(([k, label, help, dk]) => {
+                const dflt = dk && policy[dk] != null ? policy[dk] : "none";
+                return `<div><label>${esc(label)}<small>${esc(help)}</small></label>
+                    <input name="${p}.${k}" inputmode="decimal" value="${esc(ps[k])}" placeholder="${esc(dflt)}"></div>`;
+            }).join("");
+            const opts = STATES.map(([v, t]) => `<option value="${v}"${(ov.state || "") === v ? " selected" : ""}>${esc(t)}</option>`).join("");
+            return `<div class="card"><h2>${esc(LABELS[p] || p)}</h2>
+                <div class="grid">${nums}</div>
+                <label class="check"><input type="checkbox" name="${p}.swap"${ps.swap === false ? "" : " checked"}>Hot switch: hand each tree to its standby seat of another pool when this pool stands down</label>
+                <label>Hand trees to, in order<small>pool names, the first that is OK is used: ${esc(POOLS.filter(x => x !== p).join(", "))}</small></label>
+                <input class="wide" name="${p}.switch_to" value="${esc(alts.join(" "))}">
+                <h3>Manual override</h3>
+                <div class="row">
+                    <div><label>State</label><select name="${p}.override_state" style="width: 14em">${opts}</select></div>
+                    <div><label>Until<small>empty: until you clear it; local time</small></label>
+                        <input type="datetime-local" name="${p}.override_until" value="${esc(localInput(ov.until))}" style="width: 14em"></div>
+                    <div style="flex: 3 1 300px"><label>Reason</label><input class="wide" name="${p}.override_reason" value="${esc(ov.reason)}"></div>
+                </div></div>`;
+        }).join("");
+    }
+
+    // The form as settings, as ai-monitor-web's settings_of_form makes them ( the server checks them as qc does ).
+    function settingsOfForm(form) {
+        const get = k => (form.elements[k] ? String(form.elements[k].value) : "").trim();
+        const raw = { pools: {}, overrides: {} };
+        for (const p of POOLS) {
+            const ps = {};
+            for (const [k] of NUMBERS) ps[k] = get(`${p}.${k}`);
+            ps.swap = form.elements[`${p}.swap`].checked;
+            if (get(`${p}.switch_to`)) ps.switch_to = get(`${p}.switch_to`);  // empty: the config's list
+            raw.pools[p] = ps;
+            const state = get(`${p}.override_state`);
+            if (state) {
+                const ov = { state, reason: get(`${p}.override_reason`) };
+                const until = get(`${p}.override_until`);
+                if (until) ov.until = isoOf(until);
+                raw.overrides[p] = ov;
+            }
+        }
+        return raw;
+    }
+
+    const msg = (text, cls) => { const m = document.getElementById("msg"); m.textContent = text; m.className = "msg " + cls; };
+
+    document.getElementById("form").addEventListener("submit", async e => {
+        e.preventDefault();
+        try {
+            const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                     body: JSON.stringify(settingsOfForm(e.target)) });
+            if (!r.ok) throw new Error(await r.text() || r.statusText);
+            render(await r.json());
+            msg(`Saved ${new Date().toLocaleTimeString()}. The poller uses it at its next poll.`, "saved");
+        } catch (err) {
+            msg(`Not saved: ${err.message}`, "err");
+        }
+    });
+
+    fetch("/api/settings").then(r => r.json()).then(render)
+        .catch(err => { document.getElementById("pools").innerHTML = `<div class="card empty">Could not load: ${esc(err.message)}</div>`; });
+    </script>
+</body>
+</html>

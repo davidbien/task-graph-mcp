@@ -16,6 +16,7 @@ use tokio::sync::{oneshot, watch};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
+use super::quota_settings;
 use super::templates;
 use crate::config::{StatesConfig, UiConfig};
 use crate::db::Database;
@@ -1612,6 +1613,60 @@ fn quota_dir() -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
+/// Settings page - when each pool's seats wind down, stand down and hand over ( the quota poller's settings.json ).
+async fn settings_page() -> Html<&'static str> {
+    Html(templates::SETTINGS_TEMPLATE)
+}
+
+/// What the settings page shows: the file, checked, and the defaults an empty box means. The defaults are the
+/// poller's own config ( its ai_memory clone in the state directory ), else `qc.DEFAULT_POLICY`'s.
+fn settings_view(dir: &std::path::Path, settings: serde_json::Value) -> serde_json::Value {
+    let cfg: serde_json::Value = std::fs::read_to_string(dir.join("ai_memory/quota/config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let mut policy = serde_json::json!({"empty_pct": 1, "wind_down_minutes": 30, "stand_down_minutes": 10});
+    for k in ["empty_pct", "wind_down_minutes", "stand_down_minutes"] {
+        if let Some(v) = cfg.get("policy").and_then(|p| p.get(k)).filter(|v| v.is_number()) {
+            policy[k] = v.clone();
+        }
+    }
+    serde_json::json!({
+        "path": dir.join(quota_settings::SETTINGS_FILE).display().to_string(),
+        "pools": quota_settings::POOLS,
+        "settings": settings,
+        "policy": policy,
+        "switch_to": cfg.get("switch_to").cloned().unwrap_or(serde_json::json!({})),
+    })
+}
+
+/// Settings API: the file as `qc.load_settings` reads it, with the defaults ( see `settings_view` ).
+async fn api_settings() -> Json<serde_json::Value> {
+    let dir = quota_dir();
+    let res = tokio::task::spawn_blocking(move || {
+        let s = quota_settings::load_settings(&dir.join(quota_settings::SETTINGS_FILE));
+        settings_view(&dir, s)
+    })
+    .await
+    .unwrap_or(serde_json::Value::Null);
+    Json(res)
+}
+
+/// Save the settings: checked as `qc.save_settings` checks them, written whole; answers what was written.
+async fn api_settings_save(
+    Json(raw): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let dir = quota_dir();
+    tokio::task::spawn_blocking(move || {
+        let s = quota_settings::save_settings(&dir.join(quota_settings::SETTINGS_FILE), &raw)?;
+        Ok::<_, std::io::Error>(settings_view(&dir, s))
+    })
+    .await
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("Not saved: {e}")))
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct QuotaSeriesQuery {
     hours: Option<u32>,
@@ -2635,6 +2690,8 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/metrics", get(metrics_page))
         .route("/quota", get(quota_page))
         .route("/api/quota/series", get(api_quota_series))
+        .route("/settings", get(settings_page))
+        .route("/api/settings", get(api_settings).post(api_settings_save))
         .route("/graph", get(graph_page))
         .route("/sql", get(sql_query_page))
         // htmx fragment routes (for periodic refresh)

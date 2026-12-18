@@ -3,6 +3,7 @@
 //! This module provides an HTTP server for the web dashboard UI.
 //! It is enabled when the `--ui=web` CLI option is passed.
 
+mod quota_settings;
 mod server;
 pub mod templates;
 
