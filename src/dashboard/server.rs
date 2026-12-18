@@ -1293,8 +1293,9 @@ struct TaskListParams {
     tags: Option<String>,
     parent: Option<String>,
     owner: Option<String>,
-    /// If "true", show only timed states. If "false", show only untimed. If absent/empty, show all.
-    show_untimed: Option<String>,
+    /// "true": only tasks in work ( timed states: working, assigned ). Absent: every task ( David, 2026-12-18: no filter
+    /// shows everything, history included ).
+    active_only: Option<String>,
     sort: Option<String>,
     page: Option<i32>,
     limit: Option<i32>,
@@ -1313,20 +1314,13 @@ async fn api_tasks_list(
         .map(|(field, order)| (field.to_string(), order.to_string()))
         .unwrap_or_else(|| ("priority".to_string(), "desc".to_string()));
 
-    // Determine timed filter based on show_untimed parameter
-    // Default behavior: show only timed states (active work)
-    // When show_untimed=true, show all states (no filter)
-    let show_untimed = params
-        .show_untimed
+    // No filter shows every task; "only in work" narrows to the timed states ( David, 2026-12-18 ).
+    let active_only = params
+        .active_only
         .as_ref()
-        .map(|s| s == "true" || s == "1")
-        .unwrap_or(false);
+        .is_some_and(|s| s == "true" || s == "1");
 
-    let (timed_filter, timed_states) = if show_untimed {
-        // Show all tasks (no filter)
-        (None, Vec::new())
-    } else {
-        // Show only timed states (default - focus on active work)
+    let (timed_filter, timed_states) = if active_only {
         let timed: Vec<String> = state
             .states_config()
             .state_names()
@@ -1335,6 +1329,8 @@ async fn api_tasks_list(
             .map(|s| s.to_string())
             .collect();
         (Some(true), timed)
+    } else {
+        (None, Vec::new())
     };
 
     let query = TaskListQuery {
@@ -1348,7 +1344,7 @@ async fn api_tasks_list(
         sort_by,
         sort_order,
         page: params.page.unwrap_or(1).max(1),
-        limit: params.limit.unwrap_or(25).clamp(10, 100),
+        limit: params.limit.unwrap_or(100).clamp(10, 500),
     };
 
     let result = match state.db().query_tasks(&query) {

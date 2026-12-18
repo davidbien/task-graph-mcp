@@ -195,7 +195,7 @@ impl Database {
     pub fn get_recent_tasks(&self, limit: i32) -> Result<Vec<DashboardTask>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, title, status, priority
+                "SELECT id, title, status, CAST(priority AS INTEGER)
                  FROM tasks
                  WHERE deleted_at IS NULL
                  ORDER BY updated_at DESC
@@ -282,7 +282,7 @@ impl Database {
     pub fn query_tasks(&self, query: &TaskListQuery) -> Result<TaskListResult> {
         self.with_conn(|conn| {
             let mut sql = String::from(
-                "SELECT t.id, t.title, t.status, t.priority, t.worker_id, t.tags, t.created_at, t.updated_at
+                "SELECT t.id, t.title, t.status, CAST(t.priority AS INTEGER), t.worker_id, t.tags, t.created_at, t.updated_at
                  FROM tasks t
                  WHERE t.deleted_at IS NULL"
             );
@@ -344,15 +344,32 @@ impl Database {
                     }
                 }
 
+            // Only tasks in work: the timed states ( working, assigned ). Not set: every task.
+            if query.timed_filter == Some(true) && !query.timed_states.is_empty() {
+                let marks: Vec<String> = query
+                    .timed_states
+                    .iter()
+                    .map(|st| {
+                        let m = format!("?{}", param_idx);
+                        params_vec.push(Box::new(st.clone()));
+                        param_idx += 1;
+                        m
+                    })
+                    .collect();
+                let clause = format!(" AND t.status IN ({})", marks.join(", "));
+                sql.push_str(&clause);
+                count_sql.push_str(&clause);
+            }
+
             // Sorting
             let order_clause = match (query.sort_by.as_str(), query.sort_order.as_str()) {
-                ("priority", "asc") => " ORDER BY t.priority ASC, t.created_at DESC",
-                ("priority", "desc") | ("priority", _) => " ORDER BY t.priority DESC, t.created_at DESC",
+                ("priority", "asc") => " ORDER BY CAST(t.priority AS INTEGER) ASC, t.created_at DESC",
+                ("priority", "desc") | ("priority", _) => " ORDER BY CAST(t.priority AS INTEGER) DESC, t.created_at DESC",
                 ("created", "asc") | ("created_at", "asc") => " ORDER BY t.created_at ASC",
                 ("created", "desc") | ("created_at", "desc") => " ORDER BY t.created_at DESC",
                 ("updated", "asc") | ("updated_at", "asc") => " ORDER BY t.updated_at ASC",
                 ("updated", "desc") | ("updated_at", "desc") => " ORDER BY t.updated_at DESC",
-                _ => " ORDER BY t.priority DESC, t.created_at DESC",
+                _ => " ORDER BY CAST(t.priority AS INTEGER) DESC, t.created_at DESC",
             };
             sql.push_str(order_clause);
 
@@ -1160,7 +1177,7 @@ impl Database {
 
                 // Get the focus task first
                 if let Ok(task) = conn.query_row(
-                    "SELECT id, title, status, priority FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                    "SELECT id, title, status, CAST(priority AS INTEGER) FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
                     params![focus_id],
                     |row| Ok(GraphNode {
                         id: row.get(0)?,
@@ -1181,7 +1198,7 @@ impl Database {
 
                     for tid in &current_level {
                         let sql = format!(
-                            "SELECT d.from_task_id, d.dep_type, t.id, t.title, t.status, t.priority
+                            "SELECT d.from_task_id, d.dep_type, t.id, t.title, t.status, CAST(t.priority AS INTEGER)
                              FROM dependencies d
                              JOIN tasks t ON d.from_task_id = t.id
                              WHERE d.to_task_id = ?1 AND t.deleted_at IS NULL {}",
@@ -1232,7 +1249,7 @@ impl Database {
 
                     for tid in &current_level {
                         let sql = format!(
-                            "SELECT d.to_task_id, d.dep_type, t.id, t.title, t.status, t.priority
+                            "SELECT d.to_task_id, d.dep_type, t.id, t.title, t.status, CAST(t.priority AS INTEGER)
                              FROM dependencies d
                              JOIN tasks t ON d.to_task_id = t.id
                              WHERE d.from_task_id = ?1 AND t.deleted_at IS NULL {}",
@@ -1309,7 +1326,7 @@ impl Database {
                         .join(", ");
 
                     let node_sql = format!(
-                        "SELECT id, title, status, priority FROM tasks
+                        "SELECT id, title, status, CAST(priority AS INTEGER) FROM tasks
                          WHERE id IN ({}) AND deleted_at IS NULL",
                         placeholders
                     );

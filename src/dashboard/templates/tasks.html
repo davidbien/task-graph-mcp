@@ -516,7 +516,8 @@
             <form id="search-form"
                   hx-get="/api/tasks/search"
                   hx-target="#task-list"
-                  hx-trigger="submit"
+                  hx-trigger="submit[document.getElementById('search-query').value.trim() !== '']"
+                  onsubmit="return searchOrList(event)"
                   hx-indicator=".htmx-indicator">
                 <div class="filters">
                     <div class="filter-group" style="flex: 1;">
@@ -612,12 +613,12 @@
 
                 <div class="filter-group" style="align-self: center;">
                     <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
-                        <input type="checkbox" name="show_untimed" id="show_untimed" value="true"
+                        <input type="checkbox" name="active_only" id="active_only" value="true"
                                style="width: 1rem; height: 1rem; accent-color: var(--accent);">
-                        <span>Show untimed tasks</span>
+                        <span>Only tasks in work</span>
                     </label>
                     <small style="color: var(--text-secondary); font-size: 0.7rem;">
-                        (pending, completed, etc.)
+                        (working, assigned; unticked: every task)
                     </small>
                 </div>
 
@@ -626,7 +627,7 @@
 
             <!-- Hidden inputs for pagination -->
             <input type="hidden" name="page" id="page" value="1">
-            <input type="hidden" name="limit" id="limit" value="25">
+            <input type="hidden" name="limit" id="limit" value="100">
         </form>
 
         <!-- Bulk Action Toolbar -->
@@ -667,6 +668,16 @@
     </div>
 
     <script>
+        // An empty search is no filter: the whole list ( David, 2026-12-18 ), with the search's status if one is set.
+        function searchOrList(event) {
+            if (document.getElementById('search-query').value.trim() !== '') return true;
+            event.preventDefault();
+            document.getElementById('status').value = document.getElementById('search-status').value;
+            document.getElementById('page').value = '1';
+            htmx.trigger('#task-filters', 'submit');
+            return false;
+        }
+
         // Clear search form and reload task list
         function clearSearch() {
             document.getElementById('search-query').value = '';
@@ -681,7 +692,7 @@
             document.getElementById('tags').value = '';
             document.getElementById('parent').value = '';
             document.getElementById('owner').value = '';
-            document.getElementById('show_untimed').checked = false;
+            document.getElementById('active_only').checked = false;
             document.getElementById('sort').value = 'priority_desc';
             document.getElementById('page').value = '1';
             htmx.trigger('#task-filters', 'submit');

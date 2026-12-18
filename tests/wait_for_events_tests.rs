@@ -1095,3 +1095,62 @@ async fn long_notices_and_reports_arrive_whole() {
         "report cut"
     );
 }
+
+/// The dashboard's task list with no filter shows every task, of any status ( David, 2026-12-18 ). `priority` is a
+/// TEXT column: read as a number without a cast, every row failed and the list showed nothing.
+#[tokio::test]
+async fn dashboard_task_list_with_no_filter_shows_every_task() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    for (id, prio) in [("t-a", 3), ("t-b", 9), ("t-c", 5)] {
+        call_json(
+            &handler,
+            &ctx,
+            "create",
+            json!({ "worker_id": "w1", "id": id, "title": id, "priority": prio }),
+        )
+        .await;
+    }
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "w1", "task": "t-c", "status": "working" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "w1", "task": "t-c", "status": "completed" }),
+    )
+    .await;
+    let q = task_graph_mcp::db::dashboard::TaskListQuery {
+        sort_by: "priority".into(),
+        sort_order: "desc".into(),
+        page: 1,
+        limit: 100,
+        ..Default::default()
+    };
+    let r = db.query_tasks(&q).unwrap();
+    assert_eq!(r.total, 3);
+    let ids: Vec<&str> = r.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-b", "t-c", "t-a"], "every task, by priority");
+
+    // Only tasks in work: the one working.
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "w1", "task": "t-a", "status": "working" }),
+    )
+    .await;
+    let q = task_graph_mcp::db::dashboard::TaskListQuery {
+        timed_filter: Some(true),
+        timed_states: vec!["working".into(), "assigned".into()],
+        ..q
+    };
+    let r = db.query_tasks(&q).unwrap();
+    assert_eq!(r.total, 1);
+    assert_eq!(r.tasks[0].id, "t-a");
+}
