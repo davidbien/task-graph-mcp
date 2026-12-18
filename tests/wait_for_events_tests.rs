@@ -381,3 +381,39 @@ async fn wakes_on_directive_and_respects_include_directives() {
     .await;
     assert_eq!(res_off["timed_out"], true, "res_off={}", res_off);
 }
+
+/// T3 ( 2026-12-17 ): dealing a task to a seat never woke that seat's own wait. A seat's wait ( `worker_ids`,
+/// default states ) now wakes on a task assigned to it; a wait with no seats ( the coordinator's `--all` ) does not.
+#[tokio::test]
+async fn seat_wait_wakes_on_a_task_dealt_to_it_and_all_wait_does_not() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "orc" })).await;
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat1" })).await;
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat2" })).await;
+    call_json(&handler, &ctx, "create", json!({ "id": "t1", "title": "One" })).await;
+    let start = db.get_max_sequence_id().unwrap();
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "orc", "task": "t1", "assignee": "seat1" }),
+    )
+    .await;
+
+    let wait = |ids: Option<Vec<&str>>| {
+        let mut args = json!({ "since_id": start, "timeout_s": 0 });
+        if let Some(ids) = ids {
+            args["worker_ids"] = json!(ids);
+        }
+        call_json(&handler, &ctx, "wait_for_events", args)
+    };
+    let mine = wait(Some(vec!["seat1"])).await;
+    let ev = mine["events"].as_array().unwrap();
+    assert_eq!(ev.len(), 1, "seat1 should wake on its deal: {:?}", ev);
+    assert!(ev[0].as_str().unwrap().contains("t1 assigned"), "{:?}", ev);
+
+    let other = wait(Some(vec!["seat2"])).await;
+    assert_eq!(other["timed_out"], true, "another seat is not woken: {:?}", other);
+    let all = wait(None).await;
+    assert_eq!(all["timed_out"], true, "the coordinator's own deal does not wake it: {:?}", all);
+}

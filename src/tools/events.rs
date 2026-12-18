@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 /// Default statuses watched when `states` is omitted.
 pub const DEFAULT_WATCH_STATES: &[&str] = &["completed", "failed", "consult"];
 
+/// Also watched by default when the wait names seats ( `worker_ids` ): a task dealt to the seat.
+pub const SEAT_WAKE_STATE: &str = "assigned";
+
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 600;
 const DEFAULT_LIMIT: usize = 50;
@@ -67,7 +70,8 @@ impl WaitOptions {
             .unwrap_or(DEFAULT_TIMEOUT_S);
 
         let raw_states = get_string_array(args, "states");
-        let (match_all_states, states) = match raw_states {
+        let default_states = raw_states.is_none();
+        let (match_all_states, mut states): (bool, Option<HashSet<String>>) = match raw_states {
             Some(list) if list.iter().any(|s| s == "*") => (true, None),
             Some(list) => (false, Some(list.into_iter().collect())),
             None => (
@@ -79,9 +83,17 @@ impl WaitOptions {
         let task_ids = get_string_array(args, "task_ids")
             .filter(|v| !v.is_empty())
             .map(|v| v.into_iter().collect());
-        let worker_ids = get_string_array(args, "worker_ids")
+        let worker_ids: Option<HashSet<String>> = get_string_array(args, "worker_ids")
             .filter(|v| !v.is_empty())
             .map(|v| v.into_iter().collect());
+        // A seat's own wait also wakes when a task is dealt to it ( T3, 2026-12-17: dealing never woke the seat ).
+        // Only by default and only for a seat's wait: a coordinator's --all wait is not woken by its own deals.
+        if default_states
+            && worker_ids.is_some()
+            && let Some(s) = states.as_mut()
+        {
+            s.insert(SEAT_WAKE_STATE.to_string());
+        }
         let heartbeat_worker = get_string(args, "heartbeat_worker")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
