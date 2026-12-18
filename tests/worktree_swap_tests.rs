@@ -1765,3 +1765,51 @@ async fn graceful_swap_reply_says_requested_not_switched() {
         forced
     );
 }
+
+/// task-NOTICE-DROP-1: a notice to a seat with no workers row ( mid-clear, restarting, evicted ) is held, the sender
+/// is told so, and it goes out when the seat registers again: by its wait or my_task, or by connect.
+#[tokio::test]
+async fn notice_to_unregistered_seat_is_held_until_it_registers() {
+    let (db, _notify, handler, ctx) = make_env();
+    let (sent, held) = db
+        .post_notice_held(&["ghost8-task".to_string()], &[], "orc8", "hand-off", false)
+        .unwrap();
+    assert!(sent.is_empty());
+    assert_eq!(held, vec!["ghost8-task ( not connected )"]);
+    assert!(notices_for(&db, "ghost8-task").is_empty());
+
+    // Its wait ( or my_task ) registers it: the notice goes out, once.
+    db.ensure_worker_registered("ghost8-task", None).unwrap();
+    assert_eq!(notices_for(&db, "ghost8-task"), vec!["hand-off"]);
+    db.ensure_worker_registered("ghost8-task", None).unwrap();
+    assert_eq!(notices_for(&db, "ghost8-task").len(), 1);
+
+    // By connect: returned and sent to the wait, even when the seat holds a task.
+    db.post_notice_held(
+        &["ghost9-task".to_string()],
+        &[],
+        "orc8",
+        "stand down",
+        false,
+    )
+    .unwrap();
+    let c = jv(handler
+        .call_tool("connect", json!({ "worker_id": "ghost9-task" }), &ctx)
+        .await
+        .unwrap());
+    assert_eq!(c["notices"][0]["text"], "stand down", "{}", c);
+    assert_eq!(notices_for(&db, "ghost9-task"), vec!["stand down"]);
+
+    // A registered seat still gets it at once; except still applies to an absent one.
+    let (sent, held) = db
+        .post_notice_held(
+            &["ghost9-task".to_string(), "ghost7-task".to_string()],
+            &["ghost7-task".to_string()],
+            "orc8",
+            "x",
+            false,
+        )
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(held.is_empty());
+}

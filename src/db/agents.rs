@@ -496,6 +496,41 @@ impl Database {
             tx.commit()?;
             Ok(joined)
         })
+        .and_then(|joined| {
+            // Notices sent while it was not registered go out now ( task-NOTICE-DROP-1 ).
+            self.release_absent_notices(worker_id)?;
+            Ok(joined)
+        })
+    }
+
+    /// Deliver the notices held for a seat while it was not registered ( task-NOTICE-DROP-1 ), as `notice` worker
+    /// events, once. Cheap when there are none.
+    pub fn release_absent_notices(&self, worker_id: &str) -> Result<usize> {
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rows: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, from_id, text FROM held_notices
+                     WHERE worker_id = ?1 AND delivered_at IS NULL AND absent = 1 ORDER BY id",
+                )?;
+                stmt.query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (id, from, text) in &rows {
+                tx.execute(
+                    "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+                     VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
+                    params![worker_id, from, text, now],
+                )?;
+                tx.execute(
+                    "UPDATE held_notices SET delivered_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(rows.len())
+        })
     }
 
     /// Unregister a worker (releases all claims on non-deleted tasks).
@@ -1336,6 +1371,7 @@ impl Database {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut targets: Vec<String> = Vec::new();
+            let mut absent: Vec<String> = Vec::new();
             for t in to {
                 let t = t.trim();
                 if t == "coordinators" {
@@ -1370,6 +1406,10 @@ impl Database {
                         .unwrap_or(false);
                     if known {
                         targets.push(t.to_string());
+                    } else {
+                        // Not registered now ( mid-clear, restarting, evicted ): held until it registers
+                        // ( task-NOTICE-DROP-1 ), not dropped.
+                        absent.push(t.to_string());
                     }
                 }
             }
@@ -1383,8 +1423,20 @@ impl Database {
                     .collect();
                 targets.retain(|wid| !excluded.contains(wid.as_str()));
             }
+            absent.sort();
+            absent.dedup();
+            if !except.is_empty() {
+                absent.retain(|wid| !except.iter().any(|e| e.trim() == wid));
+            }
             let mut out = Vec::new();
             let mut held = Vec::new();
+            for wid in absent {
+                tx.execute(
+                    "INSERT INTO held_notices (worker_id, from_id, text, created_at, absent) VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![&wid, from, text, now],
+                )?;
+                held.push(format!("{} ( not connected )", wid));
+            }
             for wid in targets {
                 if hold && seat_holds_task(&tx, &wid)? {
                     tx.execute(
@@ -1413,17 +1465,22 @@ impl Database {
         let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if seat_holds_task(&tx, worker_id)? {
-                return Ok(Vec::new());
-            }
+            // Held while it was not connected ( task-NOTICE-DROP-1 ): goes out now, whatever it holds. Held while
+            // it held a task ( H1 ): only once it is idle.
+            let busy = seat_holds_task(&tx, worker_id)?;
             let rows: Vec<(i64, String, String)> = {
                 let mut stmt = tx.prepare(
                     "SELECT id, from_id, text FROM held_notices
-                     WHERE worker_id = ?1 AND delivered_at IS NULL ORDER BY id",
+                     WHERE worker_id = ?1 AND delivered_at IS NULL AND (absent = 1 OR ?2 = 0) ORDER BY id",
                 )?;
-                stmt.query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                stmt.query_map(params![worker_id, busy as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
             };
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut out = Vec::new();
             for (id, from, text) in rows {
                 tx.execute(
