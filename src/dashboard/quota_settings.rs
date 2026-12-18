@@ -82,8 +82,15 @@ pub fn clean_settings(raw: &Value) -> Value {
             }
             if let Some(alts) = ps.get("switch_to").filter(|v| !v.is_null()) {
                 let names: Vec<String> = match alts {
-                    Value::String(s) => s.replace(',', " ").split_whitespace().map(String::from).collect(),
-                    Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    Value::String(s) => s
+                        .replace(',', " ")
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect(),
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect(),
                     Value::Object(o) => o.keys().cloned().collect(),
                     _ => Vec::new(),
                 };
@@ -106,7 +113,11 @@ pub fn clean_settings(raw: &Value) -> Value {
                 continue;
             }
             let Some(ov) = ov.as_object() else { continue };
-            if !ov.get("state").and_then(Value::as_str).is_some_and(|s| SEVERITY.contains(&s)) {
+            if !ov
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SEVERITY.contains(&s))
+            {
                 continue;
             }
             let kept: Map<String, Value> = ["state", "until", "reason"]
@@ -153,9 +164,13 @@ fn sorted(v: &Value) -> Value {
 pub fn settings_text(clean: &Value) -> String {
     use serde::Serialize;
     let mut buf = Vec::new();
-    let mut ser =
-        serde_json::Serializer::with_formatter(&mut buf, serde_json::ser::PrettyFormatter::with_indent(b" "));
-    sorted(clean).serialize(&mut ser).expect("a JSON value serializes");
+    let mut ser = serde_json::Serializer::with_formatter(
+        &mut buf,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
+    sorted(clean)
+        .serialize(&mut ser)
+        .expect("a JSON value serializes");
     let mut s = String::from_utf8(buf).expect("serde_json writes UTF-8");
     s.push('\n');
     s
@@ -164,9 +179,15 @@ pub fn settings_text(clean: &Value) -> String {
 /// `qc.save_settings`: checks raw as `load_settings` does and writes it whole ( atomically ); returns what was written.
 pub fn save_settings(path: &Path, raw: &Value) -> std::io::Result<Value> {
     let clean = clean_settings(raw);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(SETTINGS_FILE);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SETTINGS_FILE);
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
     std::fs::write(&tmp, settings_text(&clean))?;
     std::fs::rename(&tmp, path)?;
@@ -199,7 +220,10 @@ mod tests {
         assert_eq!(s["pools"]["claude"]["worker_reserve_pct"], json!(25));
         let path = d.path().join("s").join("settings.json");
         save_settings(&path, &json!({"pools": {"claude": {"stand_down_pct": 5}}})).unwrap();
-        assert_eq!(load_settings(&path)["pools"], json!({"claude": {"stand_down_pct": 5}}));
+        assert_eq!(
+            load_settings(&path)["pools"],
+            json!({"claude": {"stand_down_pct": 5}})
+        );
         // Not JSON, or not an object: the default, as load_json's default is.
         std::fs::write(&path, "[1, 2]").unwrap();
         assert_eq!(load_settings(&path), clean_settings(&default_settings()));
@@ -214,7 +238,10 @@ mod tests {
             clean_settings(&json!({"pools": {"antigravity_gemini": {"swap": false}}}))["pools"],
             json!({"antigravity_gemini": {"swap": false}})
         );
-        assert_eq!(clean_settings(&json!({})), json!({"schema": 1, "pools": {}, "overrides": {}}));
+        assert_eq!(
+            clean_settings(&json!({})),
+            json!({"schema": 1, "pools": {}, "overrides": {}})
+        );
         assert_eq!(
             clean_settings(&json!({"pools": {"claude": {"wind_down_pct": 20}}}))["pools"]["claude"],
             json!({"wind_down_pct": 20})
@@ -223,7 +250,10 @@ mod tests {
 
     #[test]
     fn swap_parsing_matches_python_truth() {
-        let swap = |v: Value| clean_settings(&json!({"pools": {"claude": {"swap": v}}}))["pools"]["claude"]["swap"].clone();
+        let swap = |v: Value| {
+            clean_settings(&json!({"pools": {"claude": {"swap": v}}}))["pools"]["claude"]["swap"]
+                .clone()
+        };
         for (v, want) in [
             (json!(true), true),
             (json!(false), false),

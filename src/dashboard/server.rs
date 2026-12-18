@@ -1625,9 +1625,14 @@ fn settings_view(dir: &std::path::Path, settings: serde_json::Value) -> serde_js
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
-    let mut policy = serde_json::json!({"empty_pct": 1, "wind_down_minutes": 30, "stand_down_minutes": 10});
+    let mut policy =
+        serde_json::json!({"empty_pct": 1, "wind_down_minutes": 30, "stand_down_minutes": 10});
     for k in ["empty_pct", "wind_down_minutes", "stand_down_minutes"] {
-        if let Some(v) = cfg.get("policy").and_then(|p| p.get(k)).filter(|v| v.is_number()) {
+        if let Some(v) = cfg
+            .get("policy")
+            .and_then(|p| p.get(k))
+            .filter(|v| v.is_number())
+        {
             policy[k] = v.clone();
         }
     }
@@ -1664,7 +1669,12 @@ async fn api_settings_save(
     .await
     .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map(Json)
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("Not saved: {e}")))
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Not saved: {e}"),
+        )
+    })
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1700,7 +1710,11 @@ fn quota_series_from(history: &str, since: i64) -> serde_json::Map<String, serde
             continue;
         }
         let key = format!("{}/{}", r.pool, r.window);
-        let bucket = by.entry(key).or_default().entry(t / QUOTA_BUCKET_S).or_insert((t, pct, r.resets_at));
+        let bucket = by
+            .entry(key)
+            .or_default()
+            .entry(t / QUOTA_BUCKET_S)
+            .or_insert((t, pct, r.resets_at));
         if t >= bucket.0 {
             *bucket = (t, pct, r.resets_at);
         }

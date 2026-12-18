@@ -64,7 +64,9 @@ impl Database {
             return Err(anyhow!("worker_id is required"));
         }
         if note.trim().is_empty() {
-            return Err(anyhow!("note is required: what is true, what is next, what waits on David"));
+            return Err(anyhow!(
+                "note is required: what is true, what is next, what waits on David"
+            ));
         }
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
