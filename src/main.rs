@@ -7,7 +7,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
-    extract::{Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -528,7 +528,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle & worktree hot-swap
         "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive"
-        | "add_overlay" | "remove_overlay" | "bind_worktree" => {
+        | "add_overlay" | "remove_overlay" | "bind_worktree" | "schedule_notice"
+        | "scheduled_notices" => {
             vec![MutationKind::AgentChanged]
         }
         "swap_worktree" | "handoff_ready" | "assume_handoff" => {
@@ -1463,6 +1464,100 @@ struct NoticePayload {
     /// Hold the notice for a seat that holds a task ( working or assigned ) until it is idle ( H1 ).
     #[serde(default)]
     hold: bool,
+    /// Send it later ( N1 ): HH:MM ( local, next occurrence ), YYYY-MM-DD HH:MM ( local ), RFC 3339 or +N m/h.
+    #[serde(default)]
+    at: Option<String>,
+    /// With `at`: "daily" posts it every day at that local time.
+    #[serde(default)]
+    repeat: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ScheduledListQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+/// `GET /api/notices/scheduled`: notices still to go out, soonest first ( `?all=true`: sent and cancelled too ).
+async fn api_list_scheduled_notices(
+    State(server): State<TaskGraphServer>,
+    Query(q): Query<ScheduledListQuery>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    match tokio::task::spawn_blocking(move || db.list_scheduled_notices(q.all)).await {
+        Ok(Ok(rows)) => Json(json!({ "notices": rows, "count": rows.len() })).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `DELETE /api/notices/scheduled/{id}`: cancel a notice still to go out.
+async fn api_cancel_scheduled_notice(
+    State(server): State<TaskGraphServer>,
+    Path(id): Path<i64>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    match tokio::task::spawn_blocking(move || db.cancel_scheduled_notice(id)).await {
+        Ok(Ok(n)) => Json(json!({ "ok": true, "cancelled": n })).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// How often the scheduler looks for scheduled notices that are due ( N1 ).
+const NOTICE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Post scheduled notices as they fall due ( N1 ), until the server shuts down.
+fn spawn_notice_scheduler(server: TaskGraphServer) {
+    let shutdown = server.shutdown_token.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(NOTICE_SCHEDULER_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let res = tokio::task::spawn_blocking(move || {
+                db.fire_due_notices(task_graph_mcp::db::now_ms())
+            })
+            .await;
+            match res {
+                Ok(Ok(fired)) if !fired.is_empty() => {
+                    for f in &fired {
+                        info!(
+                            "Scheduled notice {} sent to [{}], held for [{}]{}",
+                            f.id,
+                            f.sent_to.join(", "),
+                            f.held_for.join(", "),
+                            if f.late { " ( late )" } else { "" }
+                        );
+                    }
+                    server.broadcast_mutations(&[MutationKind::AgentChanged], "scheduled_notice");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Scheduled notices: {}", e),
+                Err(e) => warn!("Scheduled notices task: {}", e),
+            }
+        }
+    });
 }
 
 /// `POST /api/notices`: one notice event per target seat, waking its wait (e.g. ai_memory changed).
@@ -1478,6 +1573,34 @@ async fn api_post_notice(
             .into_response();
     }
     let db = Arc::clone(&server.tool_handler.load().db);
+    if let Some(at) = p.at.clone().filter(|a| !a.trim().is_empty()) {
+        let res = tokio::task::spawn_blocking(move || {
+            let due = task_graph_mcp::db::scheduled_notices::parse_due(
+                &at,
+                task_graph_mcp::db::now_ms(),
+            )?;
+            db.schedule_notice(
+                &p.to,
+                &p.except,
+                p.from.trim(),
+                &p.text,
+                p.hold,
+                due,
+                p.repeat.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+        return match res {
+            Ok(n) => Json(json!({ "ok": true, "scheduled": n })).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let res = tokio::task::spawn_blocking(move || {
         db.post_notice_held(&p.to, &p.except, p.from.trim(), &p.text, p.hold)
     })
@@ -1753,6 +1876,11 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
         .route("/api/worktrees/assume", post(api_assume_handoff))
         .route("/api/workers/profiles", post(api_sync_worker_profiles))
         .route("/api/notices", post(api_post_notice))
+        .route("/api/notices/scheduled", get(api_list_scheduled_notices))
+        .route(
+            "/api/notices/scheduled/{id}",
+            axum::routing::delete(api_cancel_scheduled_notice),
+        )
         .route("/api/self-handoff", get(api_self_handoff))
         .with_state(server)
         .merge(mcp_routes);
@@ -1815,6 +1943,7 @@ async fn run_http_server(
 
     let shutdown_token = server.shutdown_token.clone();
     let shutdown_notify = Arc::clone(&server.event_notify);
+    spawn_notice_scheduler(server.clone());
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
@@ -2640,6 +2769,72 @@ mod http_tests {
             let (st_nf, _, _) = raw_http(addr, "GET", p, &[], "").await;
             assert_eq!(st_nf, 404, "unmatched {} must return 404", p);
         }
+    }
+
+    #[tokio::test]
+    async fn post_notice_at_schedules_lists_and_cancels() {
+        let server = test_server();
+        {
+            let handler = server.tool_handler.load();
+            let ids_cfg = &handler.config.ids;
+            handler
+                .db
+                .register_worker(
+                    Some("linux-invalid".to_string()),
+                    vec!["coordinator".to_string()],
+                    true,
+                    ids_cfg,
+                    None,
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+        let app = build_http_router(server, Some("topsecret".to_string()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+        ];
+
+        // `at` keeps it for later: nothing is sent now.
+        let payload = r#"{"to":["linux-invalid"],"from":"orc8","text":"start the ASan run","at":"+2h","repeat":"daily"}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
+        assert_eq!(st, 200, "body={}", body);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["scheduled"]["status"], "scheduled", "{}", body);
+        assert_eq!(v["scheduled"]["repeat"], "daily");
+        assert!(v.get("sent_to").is_none(), "not sent now: {}", body);
+        let id = v["scheduled"]["id"].as_i64().unwrap();
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/notices/scheduled", auth, "").await;
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["count"], 1);
+
+        let (st, _, body) = raw_http(
+            addr,
+            "DELETE",
+            &format!("/api/notices/scheduled/{}", id),
+            auth,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200, "body={}", body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["cancelled"]["status"],
+            "cancelled"
+        );
+        let (_, _, body) = raw_http(addr, "GET", "/api/notices/scheduled", auth, "").await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["count"], 0);
+
+        // A bad time is refused.
+        let bad = r#"{"to":["linux-invalid"],"from":"orc8","text":"x","at":"whenever"}"#;
+        let (st, _, _) = raw_http(addr, "POST", "/api/notices", auth, bad).await;
+        assert_eq!(st, 400);
     }
 
     #[tokio::test]

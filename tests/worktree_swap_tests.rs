@@ -1232,3 +1232,119 @@ async fn findings_never_deleted_closed_by_date_and_reopened() {
     );
     assert!(open.contains("| D1 | A regression | release |"), "{}", open);
 }
+
+/// N1: a scheduled notice goes out once at its time, as an ordinary notice; before then its seat sees nothing.
+#[tokio::test]
+async fn scheduled_notice_goes_once_at_its_time() {
+    let (db, _notify, handler, ctx) = make_env();
+    for id in ["orc8", "linux-invalid"] {
+        handler
+            .call_tool("connect", json!({ "worker_id": id }), &ctx)
+            .await
+            .unwrap();
+    }
+    let r = jv(handler
+        .call_tool(
+            "schedule_notice",
+            json!({ "worker_id": "orc8", "to": "linux-invalid", "text": "03:00: start the ASan run", "at": "+90m" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    let id = r["scheduled"]["id"].as_i64().expect("an id");
+    assert_eq!(r["scheduled"]["status"], "scheduled");
+    let due = r["scheduled"]["due_at"].as_i64().unwrap();
+
+    // Not yet due: nothing goes out.
+    assert!(db.fire_due_notices(due - 1).unwrap().is_empty());
+    assert!(notices_for(&db, "linux-invalid").is_empty());
+
+    // Due: it goes once, from the seat that scheduled it.
+    let fired = db.fire_due_notices(due + 1).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].sent_to, vec!["linux-invalid"]);
+    assert!(!fired[0].late);
+    assert_eq!(
+        notices_for(&db, "linux-invalid"),
+        vec!["03:00: start the ASan run"]
+    );
+    assert!(db.fire_due_notices(due + 60_000).unwrap().is_empty());
+    assert_eq!(notices_for(&db, "linux-invalid").len(), 1);
+
+    let n = db.get_scheduled_notice(id).unwrap().unwrap();
+    assert_eq!(n.status, "sent");
+    assert_eq!(n.sent_count, 1);
+    assert_eq!(n.last_sent_to, Some(vec!["linux-invalid".to_string()]));
+
+    // It is listed with all=true only; it cannot be cancelled once sent.
+    let l = jv(handler
+        .call_tool("scheduled_notices", json!({}), &ctx)
+        .await
+        .unwrap());
+    assert_eq!(l["count"], 0);
+    let l = jv(handler
+        .call_tool("scheduled_notices", json!({ "all": true }), &ctx)
+        .await
+        .unwrap());
+    assert_eq!(l["count"], 1);
+    assert!(db.cancel_scheduled_notice(id).is_err());
+}
+
+/// N1: a daily notice goes out and moves to the same time next day; a cancelled one never goes; one due long
+/// ago ( the server was down ) goes once, marked late.
+#[tokio::test]
+async fn scheduled_notice_daily_cancel_and_late() {
+    let (db, _notify, handler, ctx) = make_env();
+    handler
+        .call_tool("connect", json!({ "worker_id": "linux-invalid" }), &ctx)
+        .await
+        .unwrap();
+    let t0 = 1_800_000_000_000_i64;
+    let to = vec!["linux-invalid".to_string()];
+
+    let daily = db
+        .schedule_notice(&to, &[], "orc8", "nightly", false, t0, Some("daily"))
+        .unwrap();
+    let fired = db.fire_due_notices(t0 + 1000).unwrap();
+    assert_eq!(fired.len(), 1);
+    let d = db.get_scheduled_notice(daily.id).unwrap().unwrap();
+    assert_eq!(d.status, "scheduled", "a daily notice stays scheduled");
+    assert_eq!(d.sent_count, 1);
+    let step = d.due_at - t0;
+    assert!(
+        (23 * 3_600_000..=25 * 3_600_000).contains(&step),
+        "next day, same local time: {} ms",
+        step
+    );
+    db.cancel_scheduled_notice(daily.id).unwrap();
+    assert!(db.fire_due_notices(d.due_at + 1000).unwrap().is_empty());
+    assert_eq!(notices_for(&db, "linux-invalid"), vec!["nightly"]);
+
+    let late = db
+        .schedule_notice(&to, &[], "orc8", "wake", false, t0, None)
+        .unwrap();
+    let fired = db.fire_due_notices(t0 + 3_600_000).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].id, late.id);
+    assert!(fired[0].late);
+    let texts = notices_for(&db, "linux-invalid");
+    assert!(
+        texts[1].starts_with("wake ( due ")
+            && texts[1].ends_with("sent late: the server was down )"),
+        "{:?}",
+        texts
+    );
+
+    // A past time is refused when scheduling through the tool.
+    let err = handler
+        .call_tool(
+            "schedule_notice",
+            json!({ "worker_id": "orc8", "to": "linux-invalid", "text": "x", "at": "2020-01-01 03:00" }),
+            &ctx,
+        )
+        .await;
+    assert!(
+        err.is_err() || jv(err.unwrap()).to_string().contains("past"),
+        "a past time is refused"
+    );
+}
