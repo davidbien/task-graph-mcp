@@ -65,6 +65,16 @@
             font-size: 0.75rem; white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
         }
         .empty { color: var(--text-secondary); font-size: 0.875rem; padding: 0.5rem 0; }
+        details.card > summary { list-style: none; cursor: pointer; user-select: none; }
+        details.card > summary::-webkit-details-marker { display: none; }
+        details.card > summary h2::before {
+            content: "−"; display: inline-block; width: 1.4rem; height: 1.4rem; line-height: 1.3rem; text-align: center;
+            border: 1px solid var(--text-secondary); border-radius: 0.25rem; color: var(--text-secondary); font-weight: 400;
+        }
+        details.card:not([open]) > summary h2::before { content: "+"; }
+        details.card:not([open]) > summary h2 { margin-bottom: 0; }
+        details.card > summary .reason { margin: 0.25rem 0 0.5rem 2.15rem; }
+        details.card:not([open]) > summary .reason { margin-bottom: 0; }
     </style>
 </head>
 <body>
@@ -203,10 +213,21 @@
         return el;
     }
 
+    // The page's order ( David, 2026-12-17 ): Antigravity's Claude and GPT, the smallest quota, last.
+    const ORDER = ["claude", "antigravity_gemini", "antigravity_claude_gpt"];
+    const byOrder = (a, b) => ((ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99)) || a.localeCompare(b);
+    // Which pools are folded, kept in this browser.
+    const folded = () => { try { return JSON.parse(localStorage.getItem("quota.folded") || "[]"); } catch { return []; } };
+    function remember() {
+        localStorage.setItem("quota.folded", JSON.stringify(
+            [...document.querySelectorAll("details.card")].filter(d => !d.open).map(d => d.dataset.pool)));
+    }
+
     function render(data) {
         const pools = data.pools || {};
         const names = Array.from(new Set([...Object.keys(pools),
-            ...Object.keys(data.series || {}).map(k => k.split("/")[0])])).sort();
+            ...Object.keys(data.series || {}).map(k => k.split("/")[0])])).sort(byOrder);
+        const shut = folded();
         document.getElementById("sub").textContent =
             "Each pool's capacity left, and how fast it is being spent ( its first derivative ), from the quota poller" +
             (data.updated_at ? " — last poll " + fmtTime(Date.parse(data.updated_at) / 1000) : "") + ".";
@@ -233,10 +254,13 @@
         root.innerHTML = "";
         for (const pool of names) {
             const p = pools[pool] || {};
-            const card = document.createElement("div");
+            const card = document.createElement("details");
             card.className = "card";
-            card.innerHTML = `<h2>${esc(pool)} ${p.state ? `<span class="state ${stateClass(p.state)}">${stateIcon(p.state)} ${esc(p.state)}</span>` : ""}</h2>
-                <div class="reason">${esc(p.reason || "")}</div>`;
+            card.dataset.pool = pool;
+            card.open = !shut.includes(pool);
+            card.innerHTML = `<summary><h2>${esc(pool)} ${p.state ? `<span class="state ${stateClass(p.state)}">${stateIcon(p.state)} ${esc(p.state)}</span>` : ""}</h2>
+                <div class="reason">${esc(p.reason || "")}</div></summary>`;
+            card.addEventListener("toggle", remember);
             let any = false;
             for (const [w, wname] of WINDOWS) {
                 const pts = (data.series || {})[pool + "/" + w];
