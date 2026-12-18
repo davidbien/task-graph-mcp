@@ -45,6 +45,44 @@ fn parse_overlays(overlays_json: &Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Insert a `joined` worker event for `worker_id`, its details a JSON object of the seat's
+/// `model`, `effort`, `tags` and bound worktree's `project` ( the worktree goes in `worktree_id` ).
+/// Does nothing when the seat has no row.
+pub(crate) fn insert_joined_event(conn: &Connection, worker_id: &str, now: i64) -> Result<()> {
+    type JoinRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<JoinRow> = conn
+        .query_row(
+            "SELECT w.tags, w.model_kind, w.effort, w.worktree_id, wt.project
+             FROM workers w LEFT JOIN worktrees wt ON wt.id = w.worktree_id
+             WHERE w.id = ?1",
+            params![worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((tags_json, model, effort, worktree_id, project)) = row else {
+        return Ok(());
+    };
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let details = serde_json::json!({
+        "model": model,
+        "effort": effort,
+        "tags": tags,
+        "project": project,
+    });
+    conn.execute(
+        "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+         VALUES (?1, NULL, ?2, 'joined', ?3, ?4)",
+        params![worker_id, worktree_id, details.to_string(), now],
+    )?;
+    Ok(())
+}
+
 /// Internal helper to get a worker using an existing connection (avoids deadlock).
 fn get_worker_internal(conn: &Connection, worker_id: &str) -> Result<Option<Worker>> {
     let mut stmt = conn.prepare(
@@ -131,6 +169,26 @@ impl Database {
         overlays: Vec<String>,
         max_claims: Option<i32>,
     ) -> Result<Worker> {
+        self.register_worker_created(
+            worker_id, tags, force, ids_config, workflow, overlays, max_claims,
+        )
+        .map(|(worker, _)| worker)
+    }
+
+    /// As [`Database::register_worker`], also saying whether the seat's row was created
+    /// ( `true`: a new seat, or one back after a stale eviction deleted its row ) or only
+    /// refreshed by a `force` reconnect of a seat that is still registered ( `false` ).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_worker_created(
+        &self,
+        worker_id: Option<String>,
+        tags: Vec<String>,
+        force: bool,
+        ids_config: &IdsConfig,
+        workflow: Option<String>,
+        overlays: Vec<String>,
+        max_claims: Option<i32>,
+    ) -> Result<(Worker, bool)> {
         // Validate user-provided ID upfront (before acquiring connection)
         let provided_id = match worker_id {
             Some(id) => {
@@ -199,19 +257,29 @@ impl Database {
                 )?;
             }
 
-            Ok(Worker {
-                id,
-                tags,
-                max_claims,
-                registered_at: now,
-                last_heartbeat: now,
-                last_status: None,
-                last_phase: None,
-                last_task_id: None,
-                workflow,
-                overlays,
-            })
+            Ok((
+                Worker {
+                    id,
+                    tags,
+                    max_claims,
+                    registered_at: now,
+                    last_heartbeat: now,
+                    last_status: None,
+                    last_phase: None,
+                    last_task_id: None,
+                    workflow,
+                    overlays,
+                },
+                !exists,
+            ))
         })
+    }
+
+    /// Record that a seat joined: a `joined` row in `worker_events`, carrying the seat's model,
+    /// effort, tags and the worktree/project it is bound to. Call it once, when the seat's row was
+    /// created ( see [`Database::register_worker_created`] ), not on a reconnect of a live seat.
+    pub fn record_worker_joined(&self, worker_id: &str) -> Result<()> {
+        self.with_conn(|conn| insert_joined_event(conn, worker_id, now_ms()))
     }
 
     /// Get a worker by ID.
@@ -353,7 +421,21 @@ impl Database {
 
     /// Atomically register `worker_id` if absent or refresh `last_heartbeat` if already registered.
     /// Optionally updates `pool` when supplied.
-    pub fn ensure_worker_registered(&self, worker_id: &str, pool: Option<&str>) -> Result<()> {
+    /// A seat whose row this creates has joined: a `joined` worker event is recorded, carrying
+    /// `model` and `effort` when given. Returns `true` when the row was created.
+    pub fn ensure_worker_registered(&self, worker_id: &str, pool: Option<&str>) -> Result<bool> {
+        self.ensure_worker_registered_with_profile(worker_id, pool, None, None)
+    }
+
+    /// As [`Database::ensure_worker_registered`], also setting the seat's model and effort
+    /// when given ( before the `joined` event is recorded, so it carries them ).
+    pub fn ensure_worker_registered_with_profile(
+        &self,
+        worker_id: &str,
+        pool: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<bool> {
         if worker_id.trim().is_empty() {
             return Err(anyhow!("Worker ID cannot be empty"));
         }
@@ -365,8 +447,18 @@ impl Database {
             ));
         }
         let now = now_ms();
+        let model = model.map(str::trim).filter(|s| !s.is_empty());
+        let effort = effort.map(str::trim).filter(|s| !s.is_empty());
         self.with_conn_mut(|conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existed: bool = tx
+                .query_row(
+                    "SELECT 1 FROM workers WHERE id = ?1",
+                    params![worker_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
             let initial_sequence: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(id), 0) + 1 FROM claim_sequence",
@@ -382,8 +474,18 @@ impl Database {
                      pool = COALESCE(excluded.pool, workers.pool)",
                 params![worker_id, now, initial_sequence, pool],
             )?;
+            if model.is_some() || effort.is_some() {
+                tx.execute(
+                    "UPDATE workers SET model_kind = COALESCE(?2, model_kind), effort = COALESCE(?3, effort)
+                     WHERE id = ?1",
+                    params![worker_id, model, effort],
+                )?;
+            }
+            if !existed {
+                insert_joined_event(&tx, worker_id, now)?;
+            }
             tx.commit()?;
-            Ok(())
+            Ok(!existed)
         })
     }
 

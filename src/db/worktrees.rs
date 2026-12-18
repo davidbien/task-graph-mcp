@@ -566,6 +566,14 @@ impl Database {
                 )
                 .unwrap_or(1);
 
+            // A seat whose row this bind creates has joined ( recorded below, once bound ).
+            let existed: bool = tx
+                .query_row("SELECT 1 FROM workers WHERE id = ?1", params![wid], |_| {
+                    Ok(true)
+                })
+                .optional()?
+                .unwrap_or(false);
+
             tx.execute(
                 "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence, pool, model_kind, effort)
                  VALUES (?1, '[]', 1, ?2, ?2, ?3, ?4, ?5, ?6)
@@ -620,6 +628,10 @@ impl Database {
                      WHERE id = ?3",
                     params![wid, now, &final_wt_id],
                 )?;
+            }
+
+            if !existed {
+                super::agents::insert_joined_event(&tx, wid, now)?;
             }
 
             let wt = load_worktree_in_tx(&tx, &final_wt_id)?

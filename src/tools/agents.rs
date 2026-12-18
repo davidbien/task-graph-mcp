@@ -288,7 +288,7 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
     // pool, active lease, claimed tasks, and file locks.
 
     let overlays = get_string_array(&args, "overlays").unwrap_or_default();
-    let worker = db.register_worker(
+    let (worker, created) = db.register_worker_created(
         worker_id, tags, force, ids_config, workflow, overlays, max_claims,
     )?;
     db.set_worker_profile(
@@ -296,6 +296,11 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         get_string(&args, "model").as_deref(),
         get_string(&args, "effort").as_deref(),
     )?;
+    // A new seat, or one back after a stale eviction deleted its row, has joined: --all waits
+    // hear it. A force reconnect of a seat still registered ( a /clear ) is not a join.
+    if created {
+        db.record_worker_joined(&worker.id)?;
+    }
 
     // Build config summary for the response
     let timed_states: Vec<&str> = states_config

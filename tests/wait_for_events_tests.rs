@@ -668,3 +668,176 @@ async fn completed_row_in_history_and_dashboard_names_worker() {
         completed_line
     );
 }
+
+/// Cursors now, so a following wait sees only what happens after this call.
+async fn cursors_now(handler: &ToolHandler, ctx: &ToolContext) -> Value {
+    let res = call_json(handler, ctx, "wait_for_events", json!({ "timeout_s": 0 })).await;
+    json!({
+        "since_id": res["cursor"],
+        "since_directive_id": res["directive_cursor"],
+        "since_worker_event_id": res["worker_event_cursor"],
+    })
+}
+
+/// An --all wait ( no worker_ids ) from `since`, draining at once, with extra args merged in.
+async fn all_wait(handler: &ToolHandler, ctx: &ToolContext, since: &Value, extra: Value) -> Value {
+    let mut args = since.clone();
+    args["timeout_s"] = json!(0);
+    args["include_stale"] = json!(false);
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    call_json(handler, ctx, "wait_for_events", args).await
+}
+
+fn joined_lines(res: &Value) -> Vec<String> {
+    res["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|l| l.contains(" joined"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn all_wait_hears_a_fresh_seat_join_once_with_its_profile() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "carbon1-x", "tags": ["code"], "model": "gemini-4-carbon", "effort": "high" }),
+    )
+    .await;
+
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    let joins = joined_lines(&res);
+    assert_eq!(joins.len(), 1, "res={}", res);
+    let line = &joins[0];
+    assert!(line.starts_with("[J#"), "line={}", line);
+    assert!(line.contains("worker carbon1-x joined"), "line={}", line);
+    assert!(line.contains("model=gemini-4-carbon"), "line={}", line);
+    assert!(line.contains("effort=high"), "line={}", line);
+    assert!(line.contains("tags=code"), "line={}", line);
+}
+
+#[tokio::test]
+async fn force_reconnect_of_a_live_seat_is_not_a_join() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "force": true }),
+    )
+    .await;
+
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    assert!(joined_lines(&res).is_empty(), "res={}", res);
+    assert_eq!(res["timed_out"], true, "res={}", res);
+}
+
+#[tokio::test]
+async fn reconnect_after_stale_eviction_is_a_join() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id = 'w1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // This wait's stale check evicts w1 ( its row is deleted ).
+    let res = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "timeout_s": 0, "include_stale": true, "stale_timeout_s": 60 }),
+    )
+    .await;
+    assert_eq!(res["events"][0], "worker w1 went stale", "res={}", res);
+
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(
+        &handler,
+        &ctx,
+        "connect",
+        json!({ "worker_id": "w1", "force": true }),
+    )
+    .await;
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    let joins = joined_lines(&res);
+    assert_eq!(joins.len(), 1, "res={}", res);
+    assert!(joins[0].contains("worker w1 joined"), "res={}", res);
+}
+
+#[tokio::test]
+async fn include_joins_false_hears_no_join() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+
+    let res = all_wait(&handler, &ctx, &since, json!({ "include_joins": false })).await;
+    assert!(joined_lines(&res).is_empty(), "res={}", res);
+    assert_eq!(res["timed_out"], true, "res={}", res);
+}
+
+#[tokio::test]
+async fn a_seat_never_hears_its_own_join() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+
+    // The seat's own wait ( worker_ids ) gets no joins.
+    let res = all_wait(&handler, &ctx, &since, json!({ "worker_ids": ["w1"] })).await;
+    assert!(joined_lines(&res).is_empty(), "res={}", res);
+    // An --all wait made as w1 ( seat / heartbeat_worker ) does not hear w1 join.
+    let res = all_wait(&handler, &ctx, &since, json!({ "seat": "w1" })).await;
+    assert!(joined_lines(&res).is_empty(), "res={}", res);
+    let res = all_wait(&handler, &ctx, &since, json!({ "heartbeat_worker": "w1" })).await;
+    assert!(joined_lines(&res).is_empty(), "res={}", res);
+    // Another seat's --all wait does.
+    let res = all_wait(&handler, &ctx, &since, json!({ "seat": "coord" })).await;
+    assert_eq!(joined_lines(&res).len(), 1, "res={}", res);
+}
+
+#[tokio::test]
+async fn bind_after_connect_adds_no_second_join_and_a_bind_only_seat_joins_with_its_tree() {
+    let (_db, _notify, handler, ctx) = make_handler();
+    let since = cursors_now(&handler, &ctx).await;
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "w1" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "bind_worktree",
+        json!({ "worker_id": "w1", "worktree": "box:/src/a", "project": "proj" }),
+    )
+    .await;
+    // A seat first seen by its bind joins once, with its tree and project.
+    call_json(
+        &handler,
+        &ctx,
+        "bind_worktree",
+        json!({ "worker_id": "w2", "worktree": "box:/src/a", "model_kind": "opus", "pool": "claude" }),
+    )
+    .await;
+
+    let res = all_wait(&handler, &ctx, &since, json!({})).await;
+    let joins = joined_lines(&res);
+    assert_eq!(joins.len(), 2, "res={}", res);
+    assert!(joins[0].contains("worker w1 joined"), "res={}", res);
+    assert!(!joins[0].contains("worktree="), "res={}", res);
+    assert!(joins[1].contains("worker w2 joined"), "res={}", res);
+    assert!(joins[1].contains("model=opus"), "res={}", res);
+    assert!(joins[1].contains("worktree=box:/src/a"), "res={}", res);
+    assert!(joins[1].contains("project=proj"), "res={}", res);
+}

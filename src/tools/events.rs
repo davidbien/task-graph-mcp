@@ -57,6 +57,8 @@ pub struct WaitOptions {
     pub include_stale: bool,
     pub include_directives: bool,
     pub include_handoffs: bool,
+    /// Deliver `joined` lines ( a seat registered ) to --all waits ( default true ).
+    pub include_joins: bool,
     pub stale_timeout_s: i64,
     pub include_phases: bool,
     pub limit: usize,
@@ -107,6 +109,7 @@ impl WaitOptions {
         let include_stale = get_bool(args, "include_stale").unwrap_or(true);
         let include_directives = get_bool(args, "include_directives").unwrap_or(true);
         let include_handoffs = get_bool(args, "include_handoffs").unwrap_or(true);
+        let include_joins = get_bool(args, "include_joins").unwrap_or(true);
         let stale_timeout_s = get_i64(args, "stale_timeout_s")
             .map(|t| t.max(MIN_STALE_TIMEOUT_S))
             .unwrap_or(DEFAULT_STALE_TIMEOUT_S);
@@ -129,6 +132,7 @@ impl WaitOptions {
             include_stale,
             include_directives,
             include_handoffs,
+            include_joins,
             stale_timeout_s,
             include_phases,
             limit,
@@ -185,6 +189,10 @@ pub fn get_tools() -> Vec<Tool> {
             "include_handoffs": {
                 "type": "boolean",
                 "description": "Emit events when worktree hot-swap handoffs are requested, ready, forced, or assumed (default true)."
+            },
+            "include_joins": {
+                "type": "boolean",
+                "description": "Emit an event when a seat joins (registers new, or comes back after a stale eviction) on --all waits, i.e. without worker_ids (default true). A seat's own wait never sees its own join."
             },
             "stale_timeout_s": {
                 "type": "integer",
@@ -534,6 +542,10 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
         ));
     }
 
+    if wev.event_type == "joined" {
+        return format_join(wev, opts);
+    }
+
     if wev.event_type == "stale_evicted" {
         if !opts.include_stale {
             return None;
@@ -597,6 +609,52 @@ fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> 
     }
 
     None
+}
+
+/// A `joined` line, for --all waits only: a seat's wait ( `worker_ids` ) does not get joins, and a
+/// wait never gets the join of the seat it waits as ( `seat` / `heartbeat_worker` ).
+fn format_join(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
+    if !opts.include_joins || opts.worker_ids.is_some() {
+        return None;
+    }
+    let me = wev.worker_id.as_str();
+    if opts.seat.as_deref() == Some(me) || opts.heartbeat_worker.as_deref() == Some(me) {
+        return None;
+    }
+    let details: Value = wev
+        .details
+        .as_deref()
+        .and_then(|d| serde_json::from_str(d).ok())
+        .unwrap_or(Value::Null);
+    let field = |k: &str| {
+        details
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut line = format!("[J#{}] worker {} joined", wev.id, wev.worker_id);
+    if let Some(m) = field("model") {
+        line.push_str(&format!(" model={}", m));
+    }
+    if let Some(e) = field("effort") {
+        line.push_str(&format!(" effort={}", e));
+    }
+    let tags: Vec<&str> = details
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !tags.is_empty() {
+        line.push_str(&format!(" tags={}", tags.join(",")));
+    }
+    if let Some(ref wt) = wev.worktree_id {
+        line.push_str(&format!(" worktree={}", wt));
+    }
+    if let Some(p) = field("project") {
+        line.push_str(&format!(" project={}", p));
+    }
+    Some(line)
 }
 
 fn format_directive(d: &Directive) -> String {

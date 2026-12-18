@@ -259,12 +259,20 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
             path: None,
             project: None,
             pool: pool_arg,
-            model_kind: None,
-            effort: None,
+            model_kind: model_arg.clone(),
+            effort: effort_arg.clone(),
             make_active: None,
         })?;
     } else {
-        ensure_worker(handler, &worker_id, pool_arg.as_deref())?;
+        handler
+            .db
+            .ensure_worker_registered_with_profile(
+                &worker_id,
+                pool_arg.as_deref(),
+                model_arg.as_deref(),
+                effort_arg.as_deref(),
+            )
+            .map_err(|e| ToolError::invalid_value("worker_id", &e.to_string()))?;
     }
     handler
         .db

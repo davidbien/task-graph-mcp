@@ -1227,6 +1227,7 @@ struct WaitQuery {
     include_stale: Option<bool>,
     include_directives: Option<bool>,
     include_handoffs: Option<bool>,
+    include_joins: Option<bool>,
     stale_timeout_s: Option<i64>,
     include_phases: Option<bool>,
     limit: Option<i64>,
@@ -1283,6 +1284,9 @@ async fn api_wait_handler(
     }
     if let Some(v) = q.include_handoffs {
         args.insert("include_handoffs".into(), json!(v));
+    }
+    if let Some(v) = q.include_joins {
+        args.insert("include_joins".into(), json!(v));
     }
     if let Some(v) = q.stale_timeout_s {
         args.insert("stale_timeout_s".into(), json!(v));
