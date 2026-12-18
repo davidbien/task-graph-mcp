@@ -223,6 +223,34 @@ impl Database {
     }
 
     /// Get active workers for dashboard display.
+    /// Each worker's task in hand, as (task id, title, status): the working one first, else the newest
+    /// assigned one; for every worker, fresh or stale ( the workers page lists them all ).
+    pub fn worker_active_tasks(
+        &self,
+    ) -> Result<HashMap<String, (String, Option<String>, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT worker_id, id, title, status FROM tasks
+                 WHERE worker_id IS NOT NULL AND status IN ('working', 'assigned') AND deleted_at IS NULL
+                 ORDER BY worker_id, CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC",
+            )?;
+            let mut out = HashMap::new();
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (w, id, title, status) = r?;
+                out.entry(w).or_insert((id, title, status));
+            }
+            Ok(out)
+        })
+    }
+
     pub fn get_active_workers(&self) -> Result<Vec<DashboardWorker>> {
         self.with_conn(|conn| {
             // Consider workers active if heartbeat within last 5 minutes

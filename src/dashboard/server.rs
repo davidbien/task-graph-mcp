@@ -466,11 +466,12 @@ fn effort_rank(effort: Option<&str>) -> u8 {
 
 /// The `data-k-*` attributes a row of the workers table is sorted by ( workers.html sorts on the client, so the
 /// order survives the 5 s refresh ): text for names, numbers for effort rank, times in ms and claims.
-fn worker_sort_attrs(w: &crate::types::WorkerInfo) -> String {
+fn worker_sort_attrs(w: &crate::types::WorkerInfo, task: &str) -> String {
     let attr = html_escape;
     format!(
-        r#"data-k-id="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-tags="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
+        r#"data-k-id="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-tags="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
         attr(&w.id.to_lowercase()),
+        attr(&task.to_lowercase()),
         attr(&w.model_kind.as_deref().unwrap_or("").to_lowercase()),
         effort_rank(w.effort.as_deref()),
         attr(&w.worktree_id.as_deref().unwrap_or("").to_lowercase()),
@@ -479,6 +480,17 @@ fn worker_sort_attrs(w: &crate::types::WorkerInfo) -> String {
         w.last_heartbeat,
         w.claim_count,
     )
+}
+
+/// A worker's task in hand as the team view words it: "working ID: title", "assigned ID", or "idle".
+fn worker_task_text(task: Option<&(String, Option<String>, String)>) -> String {
+    match task {
+        Some((id, title, status)) => match title.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() && status == "working" => format!("{status} {id}: {t}"),
+            _ => format!("{status} {id}"),
+        },
+        None => "idle".to_string(),
+    }
 }
 
 /// Workers list API endpoint for htmx - returns HTML fragment with full worker details.
@@ -500,6 +512,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
     let prompts = tokio::task::spawn_blocking(crate::remote_links::local_prompts)
         .await
         .unwrap_or_default();
+    let tasks = state.db().worker_active_tasks().unwrap_or_default();
     let now = now_ms();
     let mut html = String::from(
         r#"<table>
@@ -507,6 +520,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             <tr>
                 <th></th>
                 <th class="sortable" data-sort="id">Worker ID</th>
+                <th class="sortable" data-sort="task">Task</th>
                 <th class="sortable" data-sort="model">Model</th>
                 <th class="sortable" data-sort="effort" data-num="1">Effort</th>
                 <th class="sortable" data-sort="workspace">Workspace</th>
@@ -565,6 +579,8 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             None => dash(),
         };
 
+        let task_text = worker_task_text(tasks.get(&worker.id));
+
         // The seat's name, a link to its Remote Control page when it gave one
         let worker_id_escaped = format!(
             "{}{}",
@@ -577,6 +593,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             r#"<tr class="expandable-row" {sort_attrs} onclick="toggleWorkerDetail('{worker_id_attr}')">
                 <td><span id="expand-icon-{worker_id_attr}" class="expand-icon">&#9654;</span></td>
                 <td><div class="worker-status"><span class="status-dot {status_class}"></span>{worker_id_escaped}</div></td>
+                <td>{task_html}</td>
                 <td>{model_html}</td>
                 <td>{effort_html}</td>
                 <td>{workspace_html}</td>
@@ -586,7 +603,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <td>{claim_count}</td>
             </tr>
             <tr id="worker-detail-{worker_id_attr}" class="detail-row">
-                <td colspan="9">
+                <td colspan="10">
                     <div class="detail-content"
                          hx-get="/api/workers/{worker_id_attr}/details"
                          hx-trigger="load-details"
@@ -595,7 +612,8 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                     </div>
                 </td>
             </tr>"#,
-            sort_attrs = worker_sort_attrs(worker),
+            sort_attrs = worker_sort_attrs(worker, &task_text),
+            task_html = html_escape(&task_text),
             worker_id_attr = worker_id_attr,
             worker_id_escaped = worker_id_escaped,
             model_html = model_html,
@@ -3423,12 +3441,17 @@ mod tests {
             worktree_id: None,
             lease_role: None,
         };
-        let a = worker_sort_attrs(&w);
+        let a = worker_sort_attrs(&w, "Working T-1: Fix");
         assert_eq!(
             a,
-            r#"data-k-id="neon1-linux-task" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-tags="worker a&quot;b" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+            r#"data-k-id="neon1-linux-task" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-tags="worker a&quot;b" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
         );
         assert!(effort_rank(None) < effort_rank(Some("low")));
+        let t = |id: &str, title: Option<&str>, st: &str| (id.to_string(), title.map(String::from), st.to_string());
+        assert_eq!(worker_task_text(None), "idle");
+        assert_eq!(worker_task_text(Some(&t("T-1", Some("Fix it"), "working"))), "working T-1: Fix it");
+        assert_eq!(worker_task_text(Some(&t("T-1", Some(" "), "working"))), "working T-1");
+        assert_eq!(worker_task_text(Some(&t("T-2", Some("Fix it"), "assigned"))), "assigned T-2");
         assert!(effort_rank(Some("high")) < effort_rank(Some("xhigh")));
         assert!(effort_rank(Some("xhigh")) < effort_rank(Some("max")));
     }
