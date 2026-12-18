@@ -657,8 +657,12 @@ fn error_to_exit_code(err: &anyhow::Error) -> u8 {
             | ErrorCode::DependencyCycle
             | ErrorCode::DependencyNotSatisfied
             | ErrorCode::GatesNotSatisfied
-            | ErrorCode::TagMismatch => exit_codes::CLAIM_FAILED,
-            ErrorCode::NotOwner => exit_codes::PERMISSION_DENIED,
+            | ErrorCode::TagMismatch
+            | ErrorCode::WorktreePinned
+            | ErrorCode::HandoffPending => exit_codes::CLAIM_FAILED,
+            ErrorCode::NotOwner | ErrorCode::WorktreeNotActiveHolder => {
+                exit_codes::PERMISSION_DENIED
+            }
             ErrorCode::MissingRequiredField
             | ErrorCode::InvalidFieldValue
             | ErrorCode::InvalidState

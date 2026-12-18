@@ -115,9 +115,10 @@ pub fn claim(
 
     // Auto-mark files if provided
     let files_marked: Vec<String> = if let Some(file_paths) = get_string_or_array(&args, "files") {
+        let wt_root = db.get_worker_worktree_path(&worker_id).ok().flatten();
         let mut marked = Vec::new();
         for path in file_paths {
-            let normalized = super::files::normalize_file_path(&path);
+            let normalized = super::files::normalize_file_path_with_root(&path, wt_root.as_deref());
             // Advisory mark with task_id for auto-cleanup on task completion
             let _warning = db.lock_file(
                 normalized.clone(),

@@ -1,20 +1,24 @@
-//! Long-poll event waiting tool for low-token coordinator wakeups.
+//! Long-poll event waiting tool for low-token coordinator and standby-seat wakeups.
 //!
-//! Reads monotonic `task_sequence` rows starting after `since_id` and waits on
-//! an in-process `tokio::sync::Notify` (with a 1-second fallback poll so writes
-//! from external stdio/CLI/dashboard processes also wake the caller).
+//! Reads monotonic `task_sequence`, `directives`, and `worker_events` rows starting
+//! after their respective cursors and waits on an in-process `tokio::sync::Notify`
+//! (with a 1-second fallback poll so writes from external stdio/CLI/dashboard
+//! processes also wake the caller).
 
-use super::{get_bool, get_i64, get_string_array, make_tool};
+use super::{get_bool, get_i64, get_string, get_string_array, make_tool};
 use crate::db::Database;
+use crate::db::agents::WorkerEventRecord;
 use crate::db::directives::Directive;
 use crate::types::TaskSequenceEvent;
 use anyhow::Result;
 use rmcp::model::Tool;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Default statuses watched when `states` is omitted.
 pub const DEFAULT_WATCH_STATES: &[&str] = &["completed", "failed", "consult"];
@@ -24,6 +28,7 @@ const MAX_TIMEOUT_S: u64 = 600;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const DEFAULT_STALE_TIMEOUT_S: i64 = 300;
+const MIN_STALE_TIMEOUT_S: i64 = 30;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REASON_MAX_CHARS: usize = 120;
@@ -34,13 +39,16 @@ const COMMIT_MAX_CHARS: usize = 12;
 pub struct WaitOptions {
     pub since_id: Option<i64>,
     pub since_directive_id: Option<i64>,
+    pub since_worker_event_id: Option<i64>,
     pub timeout_s: u64,
     pub states: Option<HashSet<String>>,
     pub match_all_states: bool,
     pub task_ids: Option<HashSet<String>>,
     pub worker_ids: Option<HashSet<String>>,
+    pub heartbeat_worker: Option<String>,
     pub include_stale: bool,
     pub include_directives: bool,
+    pub include_handoffs: bool,
     pub stale_timeout_s: i64,
     pub include_phases: bool,
     pub limit: usize,
@@ -51,6 +59,7 @@ impl WaitOptions {
     pub fn from_args(args: &Value, disconnect_state: String) -> Self {
         let since_id = get_i64(args, "since_id").filter(|&id| id >= 0);
         let since_directive_id = get_i64(args, "since_directive_id").filter(|&id| id >= 0);
+        let since_worker_event_id = get_i64(args, "since_worker_event_id").filter(|&id| id >= 0);
         let timeout_s = get_i64(args, "timeout_s")
             .map(|t| t.clamp(0, MAX_TIMEOUT_S as i64) as u64)
             .unwrap_or(DEFAULT_TIMEOUT_S);
@@ -71,11 +80,15 @@ impl WaitOptions {
         let worker_ids = get_string_array(args, "worker_ids")
             .filter(|v| !v.is_empty())
             .map(|v| v.into_iter().collect());
+        let heartbeat_worker = get_string(args, "heartbeat_worker")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let include_stale = get_bool(args, "include_stale").unwrap_or(true);
         let include_directives = get_bool(args, "include_directives").unwrap_or(true);
+        let include_handoffs = get_bool(args, "include_handoffs").unwrap_or(true);
         let stale_timeout_s = get_i64(args, "stale_timeout_s")
-            .filter(|&t| t >= 0)
+            .map(|t| t.max(MIN_STALE_TIMEOUT_S))
             .unwrap_or(DEFAULT_STALE_TIMEOUT_S);
         let include_phases = get_bool(args, "include_phases").unwrap_or(false);
         let limit = get_i64(args, "limit")
@@ -85,13 +98,16 @@ impl WaitOptions {
         Self {
             since_id,
             since_directive_id,
+            since_worker_event_id,
             timeout_s,
             states,
             match_all_states,
             task_ids,
             worker_ids,
+            heartbeat_worker,
             include_stale,
             include_directives,
+            include_handoffs,
             stale_timeout_s,
             include_phases,
             limit,
@@ -104,15 +120,19 @@ impl WaitOptions {
 pub fn get_tools() -> Vec<Tool> {
     vec![make_tool(
         "wait_for_events",
-        "Long-poll until matching task state transitions or stale-worker evictions occur, then return compact one-line summaries and the next `cursor`. Costs no tokens while blocked.",
+        "Long-poll until matching task state transitions, worktree handoffs, quota directive changes, or stale-worker evictions occur, then return compact one-line summaries and the next cursors. Costs no tokens while blocked.",
         json!({
             "since_id": {
                 "type": "integer",
-                "description": "Sequence cursor from the previous call. Omit to wait only for new events starting from now."
+                "description": "Task sequence cursor from the previous call. Omit to wait only for new events starting from now."
             },
             "since_directive_id": {
                 "type": "integer",
                 "description": "Directive cursor from the previous call. Omit to wait only for new directives starting from now."
+            },
+            "since_worker_event_id": {
+                "type": "integer",
+                "description": "Worker/handoff event cursor from the previous call. Omit to wait only for new worker/handoff events starting from now."
             },
             "timeout_s": {
                 "type": "integer",
@@ -139,11 +159,15 @@ pub fn get_tools() -> Vec<Tool> {
             },
             "include_directives": {
                 "type": "boolean",
-                "description": "Emit events when new quota/coordination directives are issued (default true)."
+                "description": "Emit events when quota/coordination directives are issued or cleared (default true)."
+            },
+            "include_handoffs": {
+                "type": "boolean",
+                "description": "Emit events when worktree hot-swap handoffs are requested, ready, forced, or assumed (default true)."
             },
             "stale_timeout_s": {
                 "type": "integer",
-                "description": "Heartbeat timeout in seconds for stale-worker eviction checks (default 300)."
+                "description": "Heartbeat timeout in seconds for stale-worker eviction checks (default 300, min 30)."
             },
             "include_phases": {
                 "type": "boolean",
@@ -175,24 +199,38 @@ pub async fn wait_for_events_raw(
     event_notify: Arc<Notify>,
     opts: WaitOptions,
 ) -> Result<Value> {
-    let mut cursor = match opts.since_id {
-        Some(id) => id,
-        None => {
-            let db_clone = Arc::clone(&db);
-            tokio::task::spawn_blocking(move || db_clone.get_max_sequence_id())
-                .await
-                .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??
-        }
-    };
+    wait_for_events_cancellable(db, event_notify, None, opts).await
+}
 
-    let mut directive_cursor = match opts.since_directive_id {
-        Some(id) => id,
-        None => {
-            let db_clone = Arc::clone(&db);
-            tokio::task::spawn_blocking(move || db_clone.get_max_directive_id())
-                .await
-                .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??
-        }
+/// Long-poll implementation with optional server-shutdown cancellation token.
+pub async fn wait_for_events_cancellable(
+    db: Arc<Database>,
+    event_notify: Arc<Notify>,
+    shutdown_token: Option<CancellationToken>,
+    opts: WaitOptions,
+) -> Result<Value> {
+    let (mut cursor, mut directive_cursor, mut worker_event_cursor) = {
+        let db_clone = Arc::clone(&db);
+        let s_id = opts.since_id;
+        let d_id = opts.since_directive_id;
+        let w_id = opts.since_worker_event_id;
+        tokio::task::spawn_blocking(move || -> Result<(i64, i64, i64)> {
+            let c = match s_id {
+                Some(id) => id,
+                None => db_clone.get_max_sequence_id()?,
+            };
+            let dc = match d_id {
+                Some(id) => id,
+                None => db_clone.get_max_directive_id()?,
+            };
+            let wc = match w_id {
+                Some(id) => id,
+                None => db_clone.get_max_worker_event_id()?,
+            };
+            Ok((c, dc, wc))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??
     };
 
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
@@ -205,10 +243,9 @@ pub async fn wait_for_events_raw(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let do_stale_check = opts.include_stale
-            && last_stale_check
-                .map(|t| t.elapsed() >= STALE_CHECK_INTERVAL)
-                .unwrap_or(true);
+        let do_stale_check = last_stale_check
+            .map(|t| t.elapsed() >= STALE_CHECK_INTERVAL)
+            .unwrap_or(true);
         if do_stale_check {
             last_stale_check = Some(Instant::now());
         }
@@ -217,45 +254,62 @@ pub async fn wait_for_events_raw(
         let opts_clone = opts.clone();
         let current_cursor = cursor;
         let current_dir_cursor = directive_cursor;
+        let current_wev_cursor = worker_event_cursor;
 
-        let (new_cursor, new_dir_cursor, lines) = tokio::task::spawn_blocking(move || {
-            collect_events(
-                &db_clone,
-                current_cursor,
-                current_dir_cursor,
-                &opts_clone,
-                do_stale_check,
-            )
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??;
+        let (new_cursor, new_dir_cursor, new_wev_cursor, lines) =
+            tokio::task::spawn_blocking(move || {
+                collect_events(
+                    &db_clone,
+                    current_cursor,
+                    current_dir_cursor,
+                    current_wev_cursor,
+                    &opts_clone,
+                    do_stale_check,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Task join error: {}", e))??;
 
         cursor = new_cursor;
         directive_cursor = new_dir_cursor;
+        worker_event_cursor = new_wev_cursor;
 
         if !lines.is_empty() {
             return Ok(json!({
                 "cursor": cursor,
                 "directive_cursor": directive_cursor,
+                "worker_event_cursor": worker_event_cursor,
                 "events": lines,
                 "timed_out": false
             }));
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || shutdown_token.as_ref().is_some_and(|t| t.is_cancelled()) {
             return Ok(json!({
                 "cursor": cursor,
                 "directive_cursor": directive_cursor,
+                "worker_event_cursor": worker_event_cursor,
                 "events": [],
                 "timed_out": true
             }));
         }
 
         let sleep_for = remaining.min(FALLBACK_POLL_INTERVAL);
-        tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep(sleep_for) => {}
+        match &shutdown_token {
+            Some(token) => {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    _ = token.cancelled() => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
         }
     }
 }
@@ -264,76 +318,236 @@ fn collect_events(
     db: &Database,
     mut cursor: i64,
     mut directive_cursor: i64,
+    mut worker_event_cursor: i64,
     opts: &WaitOptions,
     do_stale_check: bool,
-) -> Result<(i64, i64, Vec<String>)> {
-    let mut idle_stale_lines = Vec::new();
-
-    if do_stale_check
-        && let Ok(summary) = db.cleanup_stale_workers(opts.stale_timeout_s, &opts.disconnect_state)
-        && summary.workers_evicted > 0
-        && summary.tasks_released == 0
-    {
-        for wid in summary.evicted_worker_ids {
-            if opts
-                .worker_ids
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&wid))
-            {
-                idle_stale_lines.push(format!("worker {} went stale", wid));
-            }
+) -> Result<(i64, i64, i64, Vec<String>)> {
+    if do_stale_check {
+        if let Some(ref wid) = opts.heartbeat_worker {
+            let _ = db.touch_worker_heartbeat(wid);
         }
+        if opts.include_stale {
+            let _ = db.cleanup_stale_workers(opts.stale_timeout_s, &opts.disconnect_state);
+        }
+        let _ = db.escalate_expired_handoffs();
     }
 
-    let mut lines = Vec::new();
-    let fetch_batch = (opts.limit.max(50) as i64).min(200);
+    db.with_conn(|conn| {
+        let mut lines = Vec::new();
+        let fetch_batch = (opts.limit.max(50) as i64).min(200);
 
-    loop {
-        let rows = db.get_sequence_events_since(cursor, fetch_batch)?;
-        if rows.is_empty() {
-            break;
+        loop {
+            let rows = query_sequence_events_since(conn, cursor, fetch_batch)?;
+            if rows.is_empty() {
+                break;
+            }
+            let fetched = rows.len() as i64;
+            for row in rows {
+                cursor = row.id;
+                let resolved_worker = resolve_worker_conn(conn, &row);
+                if matches_event(&row, resolved_worker.as_deref(), opts) {
+                    lines.push(format_event_conn(conn, &row, resolved_worker.as_deref()));
+                    if lines.len() >= opts.limit {
+                        return Ok((cursor, directive_cursor, worker_event_cursor, lines));
+                    }
+                }
+            }
+            if fetched < fetch_batch {
+                break;
+            }
         }
-        let fetched = rows.len() as i64;
-        for row in rows {
-            cursor = row.id;
-            let resolved_worker = resolve_worker(db, &row);
-            if matches_event(&row, resolved_worker.as_deref(), opts) {
-                lines.push(format_event(db, &row, resolved_worker.as_deref()));
-                if lines.len() >= opts.limit {
-                    return Ok((cursor, directive_cursor, lines));
+
+        if opts.include_directives {
+            for d in query_directive_events_since(conn, directive_cursor)? {
+                directive_cursor = d.id;
+                let target_matches = d.target == "*"
+                    || opts
+                        .worker_ids
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&d.target));
+                if target_matches {
+                    lines.push(format_directive(&d));
+                    if lines.len() >= opts.limit {
+                        return Ok((cursor, directive_cursor, worker_event_cursor, lines));
+                    }
                 }
             }
         }
-        if fetched < fetch_batch {
-            break;
-        }
-    }
 
-    if opts.include_directives {
-        for d in db.get_active_directives_since(directive_cursor)? {
-            directive_cursor = d.id;
-            let target_matches = d.target == "*"
-                || opts
-                    .worker_ids
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&d.target));
-            if target_matches {
-                lines.push(format_directive(&d));
-                if lines.len() >= opts.limit {
-                    return Ok((cursor, directive_cursor, lines));
+        if opts.include_stale || opts.include_handoffs {
+            loop {
+                let wevs = query_worker_events_since(conn, worker_event_cursor, fetch_batch)?;
+                if wevs.is_empty() {
+                    break;
+                }
+                let fetched = wevs.len() as i64;
+                for wev in wevs {
+                    worker_event_cursor = wev.id;
+                    if let Some(line) = format_matching_worker_event(&wev, opts) {
+                        lines.push(line);
+                        if lines.len() >= opts.limit {
+                            return Ok((cursor, directive_cursor, worker_event_cursor, lines));
+                        }
+                    }
+                }
+                if fetched < fetch_batch {
+                    break;
                 }
             }
         }
-    }
 
-    for stale_line in idle_stale_lines {
-        if lines.len() >= opts.limit {
-            break;
+        Ok((cursor, directive_cursor, worker_event_cursor, lines))
+    })
+}
+
+fn query_sequence_events_since(
+    conn: &Connection,
+    since_id: i64,
+    limit: i64,
+) -> Result<Vec<TaskSequenceEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, worker_id, status, phase, reason, timestamp, end_timestamp, concurrency
+         FROM task_sequence
+         WHERE id > ?1
+         ORDER BY id ASC
+         LIMIT ?2",
+    )?;
+    let events = stmt
+        .query_map(params![since_id, limit], |row| {
+            Ok(TaskSequenceEvent {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                worker_id: row.get(2)?,
+                status: row.get(3)?,
+                phase: row.get(4)?,
+                reason: row.get(5)?,
+                timestamp: row.get(6)?,
+                end_timestamp: row.get(7)?,
+                concurrency: row.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(events)
+}
+
+fn query_directive_events_since(conn: &Connection, since_id: i64) -> Result<Vec<Directive>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+         FROM directives
+         WHERE (active = 1 OR action = 'CLEARED') AND id > ?1
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![since_id], |row| {
+            Ok(Directive {
+                id: row.get(0)?,
+                target: row.get(1)?,
+                pool: row.get(2)?,
+                action: row.get(3)?,
+                reason: row.get(4)?,
+                until: row.get(5)?,
+                switch_to: row.get(6)?,
+                active: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn query_worker_events_since(
+    conn: &Connection,
+    since_id: i64,
+    limit: i64,
+) -> Result<Vec<WorkerEventRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, worker_id, peer_worker_id, worktree_id, event_type, details, timestamp
+         FROM worker_events
+         WHERE id > ?1
+         ORDER BY id ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![since_id, limit], |row| {
+            Ok(WorkerEventRecord {
+                id: row.get(0)?,
+                worker_id: row.get(1)?,
+                peer_worker_id: row.get(2)?,
+                worktree_id: row.get(3)?,
+                event_type: row.get(4)?,
+                details: row.get(5)?,
+                timestamp: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn format_matching_worker_event(wev: &WorkerEventRecord, opts: &WaitOptions) -> Option<String> {
+    if wev.event_type == "stale_evicted" {
+        if !opts.include_stale {
+            return None;
         }
-        lines.push(stale_line);
+        let matches_worker = opts
+            .worker_ids
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&wev.worker_id));
+        if matches_worker {
+            return Some(format!("worker {} went stale", wev.worker_id));
+        }
+        return None;
     }
 
-    Ok((cursor, directive_cursor, lines))
+    if wev.event_type.starts_with("handoff_") {
+        if !opts.include_handoffs {
+            return None;
+        }
+        let matches_worker = opts.worker_ids.as_ref().is_none_or(|allowed| {
+            allowed.contains(&wev.worker_id)
+                || wev
+                    .peer_worker_id
+                    .as_deref()
+                    .is_some_and(|p| allowed.contains(p))
+        });
+        if !matches_worker {
+            return None;
+        }
+        let wt = wev.worktree_id.as_deref().unwrap_or("unknown");
+        let peer = wev.peer_worker_id.as_deref().unwrap_or("-");
+        let mut line = match wev.event_type.as_str() {
+            "handoff_requested" => format!(
+                "[H#{}] handoff_requested worktree={} from={} to={}",
+                wev.id, wt, peer, wev.worker_id
+            ),
+            "handoff_ready" => format!(
+                "[H#{}] handoff_ready worktree={} from={} to={}",
+                wev.id, wt, peer, wev.worker_id
+            ),
+            "handoff_forced" => format!(
+                "[H#{}] handoff_forced worktree={} from={} to={}",
+                wev.id, wt, peer, wev.worker_id
+            ),
+            "handoff_assumed" => format!(
+                "[H#{}] handoff_assumed worktree={} by={} (from={})",
+                wev.id, wt, wev.worker_id, peer
+            ),
+            other => format!(
+                "[H#{}] {} worktree={} worker={}",
+                wev.id, other, wt, wev.worker_id
+            ),
+        };
+        if let Some(ref det) = wev.details {
+            let short = first_line_truncated(det, REASON_MAX_CHARS);
+            if !short.is_empty() {
+                line.push_str(" — ");
+                line.push_str(&short);
+            }
+        }
+        return Some(line);
+    }
+
+    None
 }
 
 fn format_directive(d: &Directive) -> String {
@@ -359,13 +573,39 @@ fn format_directive(d: &Directive) -> String {
     line
 }
 
-fn resolve_worker(db: &Database, ev: &TaskSequenceEvent) -> Option<String> {
+fn resolve_worker_conn(conn: &Connection, ev: &TaskSequenceEvent) -> Option<String> {
     if let Some(ref wid) = ev.worker_id {
         return Some(wid.clone());
     }
-    db.get_previous_worker_for_task(&ev.task_id, ev.id)
+    conn.query_row(
+        "SELECT worker_id FROM task_sequence
+         WHERE task_id = ?1 AND id < ?2 AND worker_id IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        params![&ev.task_id, ev.id],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn latest_commit_for_event(conn: &Connection, task_id: &str, timestamp: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT content FROM attachments
+         WHERE task_id = ?1 AND attachment_type = 'commit' AND file_path IS NULL AND created_at <= ?2
+         ORDER BY sequence DESC LIMIT 1",
+        params![task_id, timestamp],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .or_else(|| {
+        conn.query_row(
+            "SELECT content FROM attachments
+             WHERE task_id = ?1 AND attachment_type = 'commit' AND file_path IS NULL
+             ORDER BY sequence DESC LIMIT 1",
+            params![task_id],
+            |row| row.get::<_, String>(0),
+        )
         .ok()
-        .flatten()
+    })
 }
 
 fn matches_event(ev: &TaskSequenceEvent, worker: Option<&str>, opts: &WaitOptions) -> bool {
@@ -400,10 +640,18 @@ fn matches_event(ev: &TaskSequenceEvent, worker: Option<&str>, opts: &WaitOption
         return opts.include_phases;
     }
 
+    if ev
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("question:"))
+    {
+        return true;
+    }
+
     false
 }
 
-fn format_event(db: &Database, ev: &TaskSequenceEvent, worker: Option<&str>) -> String {
+fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&str>) -> String {
     let worker = worker.unwrap_or("unknown");
 
     if ev.reason.as_deref() == Some("stale_release") {
@@ -412,7 +660,7 @@ fn format_event(db: &Database, ev: &TaskSequenceEvent, worker: Option<&str>) -> 
 
     if let Some(ref status) = ev.status {
         let mut line = format!("[#{}] {} {} by {}", ev.id, ev.task_id, status, worker);
-        if let Ok(Some(commit)) = db.get_latest_attachment_content(&ev.task_id, "commit") {
+        if let Some(commit) = latest_commit_for_event(conn, &ev.task_id, ev.timestamp) {
             let short: String = commit
                 .lines()
                 .next()
@@ -438,6 +686,13 @@ fn format_event(db: &Database, ev: &TaskSequenceEvent, worker: Option<&str>) -> 
 
     if let Some(ref phase) = ev.phase {
         return format!("[#{}] {} phase:{} by {}", ev.id, ev.task_id, phase, worker);
+    }
+
+    if let Some(ref reason) = ev.reason {
+        let short = first_line_truncated(reason, REASON_MAX_CHARS);
+        if !short.is_empty() {
+            return format!("[#{}] {} {} by {}", ev.id, ev.task_id, short, worker);
+        }
     }
 
     format!("[#{}] {} updated by {}", ev.id, ev.task_id, worker)

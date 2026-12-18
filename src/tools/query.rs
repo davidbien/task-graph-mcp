@@ -105,16 +105,10 @@ fn validate_readonly_sql(sql: &str) -> Result<(), ToolError> {
     let first_word = normalized.split_whitespace().next().unwrap_or("");
 
     if first_word != "SELECT" && first_word != "WITH" {
+        let preview: String = first_word.chars().take(20).collect();
         return Err(ToolError::new(
             ErrorCode::InvalidFieldValue,
-            format!(
-                "Only SELECT queries are allowed. Got: {}",
-                if first_word.len() > 20 {
-                    &first_word[..20]
-                } else {
-                    first_word
-                }
-            ),
+            format!("Only SELECT queries are allowed. Got: {}", preview),
         )
         .with_field("sql"));
     }
@@ -187,13 +181,18 @@ pub fn query(db: &Database, default_format: OutputFormat, args: Value) -> Result
     // Validate the query is read-only
     validate_readonly_sql(&sql)?;
 
-    // Execute the query with timeout
-    let result = db.with_conn(|conn| {
-        // Set a busy timeout for this connection
-        conn.busy_timeout(Duration::from_secs(QUERY_TIMEOUT_SECS))?;
-
+    // Execute the query on an isolated read-only connection with authorizer + deadline
+    let result = db.with_readonly_conn(Duration::from_secs(QUERY_TIMEOUT_SECS), |conn| {
         // Prepare the statement
         let mut stmt = conn.prepare(&sql)?;
+        if !stmt.readonly() {
+            return Err(ToolError::new(
+                ErrorCode::InvalidFieldValue,
+                "Only read-only SQL statements are allowed",
+            )
+            .with_field("sql")
+            .into());
+        }
 
         // Get column names
         let column_count = stmt.column_count();

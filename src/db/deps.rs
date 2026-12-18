@@ -835,6 +835,32 @@ impl Database {
                 (String::new(), String::new())
             };
 
+            let (worktree_clause, agent_wt_param): (String, Option<String>) =
+                if let Some(aid) = agent_id {
+                    let wt: Option<String> = conn
+                        .query_row(
+                            "SELECT worktree_id FROM workers WHERE id = ?1",
+                            params![aid],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    match wt {
+                        Some(wt_id) => {
+                            let clause = format!(
+                                "AND (t.worktree_id IS NULL OR t.worktree_id = ?{})",
+                                param_idx
+                            );
+                            param_idx += 1;
+                            (clause, Some(wt_id))
+                        }
+                        None => ("AND t.worktree_id IS NULL".to_string(), None),
+                    }
+                } else {
+                    (String::new(), None)
+                };
+            let _ = param_idx;
+
             let sql = format!(
                 "SELECT t.*
                  FROM tasks t
@@ -854,13 +880,19 @@ impl Database {
                  )
                  {}
                  {}
+                 {}
                  ORDER BY {}",
-                type_clause, state_clause, agent_needed_clause, agent_wanted_clause, order_clause
+                type_clause,
+                state_clause,
+                agent_needed_clause,
+                agent_wanted_clause,
+                worktree_clause,
+                order_clause
             );
 
             let mut stmt = conn.prepare(&sql)?;
 
-            // Build params: initial state + blocking states + types + agent tags (twice if present)
+            // Build params: initial state + blocking states + types + agent tags (twice if present) + worktree
             let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
             params_vec.push(Box::new(states_config.initial.clone()));
             for state in &states_config.blocking_states {
@@ -877,6 +909,9 @@ impl Database {
                 for tag in tags {
                     params_vec.push(Box::new(tag.clone()));
                 }
+            }
+            if let Some(wt_id) = agent_wt_param {
+                params_vec.push(Box::new(wt_id));
             }
             let params_refs: Vec<&dyn rusqlite::ToSql> =
                 params_vec.iter().map(|b| b.as_ref()).collect();

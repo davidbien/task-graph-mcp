@@ -20,87 +20,114 @@ use crate::format::{OutputFormat, ToolResult};
 use anyhow::Result;
 use rmcp::model::Tool;
 use serde_json::{Value, json};
-use std::path::{Component, Path, PathBuf};
 
 /// The prefix that triggers exclusive lock semantics.
 const LOCK_PREFIX: &str = "lock:";
 
-/// Normalize a file path to an absolute, canonical form.
-///
-/// This function:
-/// 1. Resolves relative paths against the current working directory
-/// 2. Normalizes path components (removes `.`, resolves `..`)
-/// 3. Uses forward slashes for consistency across platforms
-/// 4. Works with non-existent files (doesn't require file to exist)
-///
-/// # Examples
-/// - `src/main.rs` -> `/project/src/main.rs`
-/// - `./src/../src/main.rs` -> `/project/src/main.rs`
-/// - `/absolute/path.rs` -> `/absolute/path.rs`
-pub(crate) fn normalize_file_path(path: &str) -> String {
-    let path = Path::new(path);
-
-    // Get absolute path
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        // Resolve relative to current directory
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
-
-    // Normalize the path (resolve . and ..)
-    let normalized = normalize_path_components(&absolute);
-
-    // Convert to string with forward slashes for consistency
-    path_to_forward_slashes(&normalized)
+/// Check if a forward-slash normalized string begins with a Windows drive prefix (`C:/...`).
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
 }
 
-/// Normalize path components without requiring the file to exist.
-/// Handles `.` and `..` components.
-fn normalize_path_components(path: &Path) -> PathBuf {
-    let mut components = Vec::new();
+/// Collapse `.` and `..` segments in a forward-slash path across Unix, Windows, and
+/// repo-relative paths without prepending the server host's CWD (`$HOME` under systemd).
+pub(crate) fn normalize_slash_path(raw: &str) -> String {
+    let slashed = raw.trim().replace('\\', "/");
+    if slashed.is_empty() {
+        return ".".to_string();
+    }
 
-    for component in path.components() {
-        match component {
-            Component::Prefix(p) => {
-                // Windows drive prefix (e.g., C:)
-                components.push(Component::Prefix(p));
+    let (prefix, rest, is_abs) = if has_windows_drive_prefix(&slashed) {
+        let drive = format!("{}:", (slashed.as_bytes()[0] as char).to_ascii_uppercase());
+        (Some(drive), &slashed[3..], true)
+    } else if let Some(stripped) = slashed.strip_prefix('/') {
+        (None, stripped, true)
+    } else {
+        (None, slashed.as_str(), false)
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last()
+                && last != ".."
+            {
+                stack.pop();
+            } else if !is_abs {
+                stack.push("..");
             }
-            Component::RootDir => {
-                components.push(Component::RootDir);
-            }
-            Component::CurDir => {
-                // Skip `.` - it refers to current directory
-            }
-            Component::ParentDir => {
-                // Go up one directory if possible
-                if let Some(Component::Normal(_)) = components.last() {
-                    components.pop();
-                } else {
-                    // Can't go up from root, keep the component
-                    // (this handles edge cases like `/../foo`)
-                    components.push(Component::ParentDir);
-                }
-            }
-            Component::Normal(name) => {
-                components.push(Component::Normal(name));
-            }
+        } else {
+            stack.push(seg);
         }
     }
 
-    components.iter().collect()
+    let joined = stack.join("/");
+    match (prefix, is_abs) {
+        (Some(drive), _) => {
+            if joined.is_empty() {
+                format!("{}/", drive)
+            } else {
+                format!("{}/{}", drive, joined)
+            }
+        }
+        (None, true) => format!("/{}", joined),
+        (None, false) => {
+            if joined.is_empty() {
+                ".".to_string()
+            } else {
+                joined
+            }
+        }
+    }
 }
 
-/// Convert path to string using forward slashes.
-fn path_to_forward_slashes(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+/// Normalize a file path for cross-machine coordination.
+///
+/// - Converts Windows backslashes to `/` and resolves `.` / `..` without prepending
+///   the server host's working directory.
+/// - When `worktree_root` is known, strips the worktree prefix so absolute paths from
+///   macOS (`/Volumes/.../src/lib.rs`), Linux (`/data/.../src/lib.rs`), Windows
+///   (`C:\dv\...\src\lib.rs`), and relative paths (`src/lib.rs`) all normalize to `"src/lib.rs"`.
+pub(crate) fn normalize_file_path_with_root(path: &str, worktree_root: Option<&str>) -> String {
+    let norm = normalize_slash_path(path);
+    if let Some(root) = worktree_root {
+        let root_norm = normalize_slash_path(root);
+        let root_trimmed = root_norm.trim_end_matches('/');
+        if !root_trimmed.is_empty() && root_trimmed != "." {
+            if has_windows_drive_prefix(&norm) && has_windows_drive_prefix(root_trimmed) {
+                if norm.len() > root_trimmed.len()
+                    && norm.as_bytes()[root_trimmed.len()] == b'/'
+                    && norm[..root_trimmed.len()].eq_ignore_ascii_case(root_trimmed)
+                {
+                    return norm[root_trimmed.len() + 1..].to_string();
+                }
+            } else if let Some(rel) = norm
+                .strip_prefix(root_trimmed)
+                .and_then(|r| r.strip_prefix('/'))
+                && !rel.is_empty()
+            {
+                return rel.to_string();
+            }
+        }
+    }
+    norm
 }
 
-/// Normalize a vector of file paths.
-fn normalize_file_paths(paths: Vec<String>) -> Vec<String> {
-    paths.into_iter().map(|p| normalize_file_path(&p)).collect()
+#[cfg(test)]
+pub(crate) fn normalize_file_path(path: &str) -> String {
+    normalize_file_path_with_root(path, None)
+}
+
+/// Normalize a vector of file paths against an optional worktree root.
+fn normalize_file_paths_with_root(paths: Vec<String>, root: Option<&str>) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|p| normalize_file_path_with_root(&p, root))
+        .collect()
 }
 
 /// Format milliseconds as human-readable duration (e.g., "5m 30s", "2h 15m")
@@ -242,8 +269,9 @@ pub fn mark_file(db: &Database, args: Value) -> Result<Value> {
         }
     }
 
-    // Normalize regular file paths to absolute canonical form
-    let normalized_regular = normalize_file_paths(regular_paths);
+    // Normalize regular file paths relative to worker's worktree root (if bound)
+    let wt_root = db.get_worker_worktree_path(&worker_id).ok().flatten();
+    let normalized_regular = normalize_file_paths_with_root(regular_paths, wt_root.as_deref());
 
     let mut results = Vec::new();
     let mut warnings = Vec::new();
@@ -342,12 +370,13 @@ pub fn unmark_file(db: &Database, args: Value) -> Result<Value> {
         }
         Some(IdList::Ids(files)) => {
             // Separate lock: paths (no normalization) from regular paths (normalize)
+            let wt_root = db.get_worker_worktree_path(&worker_id).ok().flatten();
             let mut all_paths: Vec<String> = Vec::new();
             for f in files {
                 if f.starts_with(LOCK_PREFIX) {
                     all_paths.push(f);
                 } else {
-                    all_paths.push(normalize_file_path(&f));
+                    all_paths.push(normalize_file_path_with_root(&f, wt_root.as_deref()));
                 }
             }
             // Unmark each one
@@ -386,6 +415,9 @@ pub fn list_marks(db: &Database, default_format: OutputFormat, args: Value) -> R
     }
 
     // Normalize file paths in the filter if provided (skip lock: prefixed paths)
+    let wt_root = worker_id
+        .as_deref()
+        .and_then(|wid| db.get_worker_worktree_path(wid).ok().flatten());
     let normalized_files = files.map(|paths| {
         paths
             .into_iter()
@@ -393,7 +425,7 @@ pub fn list_marks(db: &Database, default_format: OutputFormat, args: Value) -> R
                 if p.starts_with(LOCK_PREFIX) {
                     p
                 } else {
-                    normalize_file_path(&p)
+                    normalize_file_path_with_root(&p, wt_root.as_deref())
                 }
             })
             .collect()
@@ -509,46 +541,35 @@ mod tests {
 
     #[test]
     fn test_normalize_path_components() {
-        // Test removing current directory markers
-        let path = Path::new("/foo/./bar/./baz");
-        let normalized = normalize_path_components(path);
-        assert_eq!(path_to_forward_slashes(&normalized), "/foo/bar/baz");
-
-        // Test resolving parent directory markers
-        let path = Path::new("/foo/bar/../baz");
-        let normalized = normalize_path_components(path);
-        assert_eq!(path_to_forward_slashes(&normalized), "/foo/baz");
-
-        // Test complex case
-        let path = Path::new("/foo/bar/./baz/../qux");
-        let normalized = normalize_path_components(path);
-        assert_eq!(path_to_forward_slashes(&normalized), "/foo/bar/qux");
+        assert_eq!(normalize_file_path("/foo/./bar/./baz"), "/foo/bar/baz");
+        assert_eq!(normalize_file_path("/foo/bar/../baz"), "/foo/baz");
+        assert_eq!(normalize_file_path("/foo/bar/./baz/../qux"), "/foo/bar/qux");
     }
 
     #[test]
-    fn test_path_to_forward_slashes() {
-        // Test Windows-style path
-        let path = Path::new("C:\\foo\\bar\\baz");
-        assert_eq!(path_to_forward_slashes(path), "C:/foo/bar/baz");
-
-        // Test Unix-style path (no change)
-        let path = Path::new("/foo/bar/baz");
-        assert_eq!(path_to_forward_slashes(path), "/foo/bar/baz");
+    fn test_cross_os_and_worktree_relative_normalization() {
+        assert_eq!(
+            normalize_file_path_with_root("C:\\dv\\sdo1\\src\\lib.rs", Some("c:\\dv\\sdo1")),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_file_path_with_root(
+                "/Volumes/T7/dv/sdo1-w4/src/lib.rs",
+                Some("/Volumes/T7/dv/sdo1-w4/")
+            ),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_file_path_with_root("./src/../src/lib.rs", Some("/data/dv/sdo1")),
+            "src/lib.rs"
+        );
+        assert_eq!(normalize_file_path("C:\\foo\\bar\\baz"), "C:/foo/bar/baz");
     }
 
     #[test]
     fn test_normalize_file_paths() {
-        // Test that normalization is applied to all paths in a vector
         let paths = vec!["src/main.rs".to_string(), "./src/lib.rs".to_string()];
-        let normalized = normalize_file_paths(paths);
-
-        // All paths should be absolute (start with / or drive letter on Windows)
-        for path in &normalized {
-            assert!(
-                path.starts_with('/') || (path.len() > 2 && path.chars().nth(1) == Some(':')),
-                "Path should be absolute: {}",
-                path
-            );
-        }
+        let normalized = normalize_file_paths_with_root(paths, None);
+        assert_eq!(normalized, vec!["src/main.rs", "src/lib.rs"]);
     }
 }

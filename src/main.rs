@@ -23,18 +23,21 @@ use rmcp::{
         ResourceUpdatedNotificationParam, ServerCapabilities, SubscribeRequestParams,
         UnsubscribeRequestParams,
     },
-    service::RequestContext,
+    service::{Peer, RequestContext},
     transport::{
         io::stdio,
         streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+            StreamableHttpServerConfig, StreamableHttpService,
+            session::local::{LocalSessionManager, SessionConfig},
         },
     },
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use task_graph_mcp::cli::diff::DiffArgs;
 use task_graph_mcp::cli::diff::DiffFormat;
 use task_graph_mcp::cli::export::ExportArgs;
@@ -50,6 +53,7 @@ use task_graph_mcp::db::Database;
 use task_graph_mcp::db::directives::DirectiveInput;
 use task_graph_mcp::db::export::ExportOptions;
 use task_graph_mcp::db::import::ImportMode;
+use task_graph_mcp::db::worktrees::{BindWorktreeInput, HandoffReadyInput, SwapWorktreeInput};
 use task_graph_mcp::error::ToolError;
 use task_graph_mcp::export::diff::{diff_snapshot_vs_database, diff_snapshots};
 use task_graph_mcp::export::{CURRENT_SCHEMA_VERSION, Snapshot};
@@ -61,6 +65,7 @@ use task_graph_mcp::tools::{
     ToolContext, ToolHandler, ToolProfile, events as event_tools, worker as worker_tools,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
@@ -77,6 +82,10 @@ fn discover_docs_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
+
+type PeerRegistry = Arc<Mutex<HashMap<u64, (Peer<RoleServer>, Arc<SubscriptionManager>)>>>;
+
 /// MCP server handler.
 ///
 /// Uses `ArcSwap` for `tool_handler` and `resource_handler` so that the config
@@ -84,16 +93,22 @@ fn discover_docs_dir() -> Option<std::path::PathBuf> {
 /// on disk, without restarting the server.
 #[derive(Clone)]
 struct TaskGraphServer {
+    session_key: u64,
     tool_handler: Arc<ArcSwap<ToolHandler>>,
     resource_handler: Arc<ArcSwap<ResourceHandler>>,
     prompts: Arc<ArcSwap<Prompts>>,
     /// Atomic level filter for logging (client can adjust via logging/setLevel).
     level_filter: Arc<LogLevelFilter>,
-    /// Tracks which resource URIs the client has subscribed to for update
+    /// Tracks which resource URIs this client has subscribed to for update
     /// notifications, enabling interrupt-style coordination instead of polling.
     subscriptions: Arc<SubscriptionManager>,
+    /// Cross-session registry of active subscribed peers so mutations from any
+    /// HTTP session or REST endpoint notify all subscribed clients.
+    peer_registry: PeerRegistry,
     /// Broadcast wakeup signal for in-process `wait_for_events` callers.
     event_notify: Arc<Notify>,
+    /// Shared cancellation token triggered on SIGINT/SIGTERM for clean shutdown.
+    shutdown_token: CancellationToken,
     /// Tool profile exposed to this client (`Full` or slim `Worker`).
     profile: ToolProfile,
 }
@@ -112,8 +127,10 @@ impl TaskGraphServer {
         path_mapper: Arc<task_graph_mcp::paths::PathMapper>,
         level_filter: Arc<LogLevelFilter>,
         profile: ToolProfile,
+        is_http: bool,
     ) -> Self {
         let event_notify = Arc::new(Notify::new());
+        let shutdown_token = CancellationToken::new();
         let tool_handler = Arc::new(
             ToolHandler::new(
                 Arc::clone(&db),
@@ -126,7 +143,9 @@ impl TaskGraphServer {
                 default_page_size,
                 path_mapper,
             )
-            .with_event_notify(Arc::clone(&event_notify)),
+            .with_event_notify(Arc::clone(&event_notify))
+            .with_shutdown_token(shutdown_token.clone())
+            .with_http_mode(is_http),
         );
         // Auto-discover docs directory
         let docs_dir = discover_docs_dir();
@@ -137,27 +156,85 @@ impl TaskGraphServer {
         let resource_handler = Arc::new(resource_handler);
 
         Self {
+            session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::Relaxed),
             tool_handler: Arc::new(ArcSwap::from(tool_handler)),
             resource_handler: Arc::new(ArcSwap::from(resource_handler)),
             prompts: Arc::new(ArcSwap::from(prompts)),
             level_filter,
             subscriptions: Arc::new(SubscriptionManager::new()),
+            peer_registry: Arc::new(Mutex::new(HashMap::new())),
             event_notify,
+            shutdown_token,
             profile,
         }
     }
 
     /// Clone shared handlers for a new HTTP MCP session, while giving the session
-    /// its own independent subscription table and log-level filter.
+    /// its own independent subscription table and log-level filter and sharing
+    /// the cross-session peer notification registry.
     fn clone_for_session(&self, profile: ToolProfile) -> Self {
         Self {
+            session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::Relaxed),
             tool_handler: Arc::clone(&self.tool_handler),
             resource_handler: Arc::clone(&self.resource_handler),
             prompts: Arc::clone(&self.prompts),
             level_filter: Arc::new(LogLevelFilter::default()),
             subscriptions: Arc::new(SubscriptionManager::new()),
+            peer_registry: Arc::clone(&self.peer_registry),
             event_notify: Arc::clone(&self.event_notify),
+            shutdown_token: self.shutdown_token.clone(),
             profile,
+        }
+    }
+
+    /// Wake in-process `wait_for_events` callers and broadcast resource update
+    /// notifications across all subscribed MCP sessions (pruning disconnected peers).
+    fn broadcast_mutations(&self, mutations: &[MutationKind], source: &str) {
+        if mutations.is_empty() {
+            return;
+        }
+        self.event_notify.notify_waiters();
+
+        let targets: Vec<(u64, Peer<RoleServer>, Vec<String>)> = {
+            let guard = self.peer_registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter_map(|(&key, (peer, subs))| {
+                    if !subs.has_subscriptions() {
+                        return None;
+                    }
+                    let affected = subs.affected_subscriptions(mutations);
+                    if affected.is_empty() {
+                        None
+                    } else {
+                        Some((key, peer.clone(), affected))
+                    }
+                })
+                .collect()
+        };
+
+        if !targets.is_empty() {
+            let registry = Arc::clone(&self.peer_registry);
+            let source_owned = source.to_string();
+            tokio::spawn(async move {
+                let mut dead_keys = Vec::new();
+                for (key, peer, uris) in targets {
+                    for uri in uris {
+                        debug!(uri = %uri, source = %source_owned, "Sending resource updated notification");
+                        let param = ResourceUpdatedNotificationParam { uri };
+                        if peer.notify_resource_updated(param).await.is_err() {
+                            dead_keys.push(key);
+                            break;
+                        }
+                    }
+                }
+                if !dead_keys.is_empty() {
+                    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    for k in dead_keys {
+                        guard.remove(&k);
+                    }
+                }
+            });
         }
     }
 }
@@ -215,10 +292,17 @@ impl ServerHandler for TaskGraphServer {
     async fn subscribe(
         &self,
         request: SubscribeRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<(), ErrorData> {
         let uri = request.uri;
         let is_new = self.subscriptions.subscribe(&uri);
+        {
+            let mut guard = self.peer_registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                self.session_key,
+                (context.peer.clone(), Arc::clone(&self.subscriptions)),
+            );
+        }
         if is_new {
             info!(uri = %uri, "Client subscribed to resource");
         } else {
@@ -234,6 +318,10 @@ impl ServerHandler for TaskGraphServer {
     ) -> std::result::Result<(), ErrorData> {
         let uri = request.uri;
         let was_present = self.subscriptions.unsubscribe(&uri);
+        if !self.subscriptions.has_subscriptions() {
+            let mut guard = self.peer_registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.session_key);
+        }
         if was_present {
             info!(uri = %uri, "Client unsubscribed from resource");
         } else {
@@ -273,18 +361,34 @@ impl ServerHandler for TaskGraphServer {
             .with_name(format!("tool:{}", tool_name));
         let tool_ctx = ToolContext::new(logger);
 
-        let handler = self.tool_handler.load();
+        let handler = self.tool_handler.load_full();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let call_result = match self.profile {
             ToolProfile::Worker => {
                 if worker_tools::is_worker_tool(&tool_name) {
-                    worker_tools::call_tool(&handler, &tool_name, args)
-                        .map(task_graph_mcp::format::ToolResult::Json)
+                    let tname = tool_name.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        worker_tools::call_tool(&handler, &tname, args)
+                            .map(task_graph_mcp::format::ToolResult::Json)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+                    .and_then(|r| r)
                 } else {
                     Err(ToolError::unknown_tool(&tool_name).into())
                 }
             }
-            ToolProfile::Full => handler.call_tool(&tool_name, args, &tool_ctx).await,
+            ToolProfile::Full => {
+                if ToolHandler::is_async_tool(&tool_name) {
+                    handler.call_tool(&tool_name, args, &tool_ctx).await
+                } else {
+                    let tname = tool_name.to_string();
+                    tokio::task::spawn_blocking(move || handler.call_tool_sync(&tname, args))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+                        .and_then(|r| r)
+                }
+            }
         };
         match call_result {
             Ok(result) => {
@@ -292,24 +396,9 @@ impl ServerHandler for TaskGraphServer {
                 debug!(tool = %tool_name, duration_ms = elapsed.as_millis() as u64, "Tool call succeeded");
 
                 // Wake any in-process wait_for_events callers and notify subscribed
-                // resources about mutations from this tool call.
+                // resources across all active sessions about mutations from this tool call.
                 let mutations = mutations_for_tool(&tool_name);
-                if !mutations.is_empty() {
-                    self.event_notify.notify_waiters();
-                    if self.subscriptions.has_subscriptions() {
-                        let affected = self.subscriptions.affected_subscriptions(&mutations);
-                        if !affected.is_empty() {
-                            let peer = context.peer.clone();
-                            tokio::spawn(async move {
-                                for uri in affected {
-                                    debug!(uri = %uri, tool = %tool_name, "Sending resource updated notification");
-                                    let param = ResourceUpdatedNotificationParam { uri };
-                                    let _ = peer.notify_resource_updated(param).await;
-                                }
-                            });
-                        }
-                    }
-                }
+                self.broadcast_mutations(&mutations, &tool_name);
 
                 Ok(CallToolResult {
                     content: vec![Content::text(result.into_string())],
@@ -389,9 +478,14 @@ impl ServerHandler for TaskGraphServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ReadResourceResult, ErrorData> {
-        let handler = self.resource_handler.load();
+        let handler = self.resource_handler.load_full();
         let uri_string = request.uri.to_string();
-        match handler.read_resource(&uri_string).await {
+        let uri_for_exec = uri_string.clone();
+        let res = tokio::task::spawn_blocking(move || handler.read_resource_sync(&uri_for_exec))
+            .await
+            .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+            .and_then(|r| r);
+        match res {
             Ok(result) => Ok(ReadResourceResult {
                 contents: vec![ResourceContents::text(
                     serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -432,9 +526,17 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         }
         // File coordination
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
-        // Agent lifecycle
-        "connect" | "disconnect" | "cleanup_stale" | "set_directive" => {
+        // Agent lifecycle & worktree hot-swap
+        "connect" | "disconnect" | "cleanup_stale" | "set_directive" | "add_overlay"
+        | "remove_overlay" | "bind_worktree" => {
             vec![MutationKind::AgentChanged]
+        }
+        "swap_worktree" | "handoff_ready" | "assume_handoff" => {
+            vec![
+                MutationKind::TaskChanged,
+                MutationKind::AgentChanged,
+                MutationKind::FileMarkChanged,
+            ]
         }
         // Attachments
         "attach" | "detach" => vec![MutationKind::AttachmentChanged],
@@ -453,7 +555,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "get" | "list_tasks" | "list_agents" | "list_marks" | "mark_updates" | "attachments"
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
-        | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives" => {
+        | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives"
+        | "list_worktrees" => {
             vec![]
         }
         // Skills tools are read-only
@@ -600,6 +703,7 @@ async fn main() -> Result<()> {
                 config_path_used,
                 cli.http,
                 cli.http_token,
+                cli.allow_unauthenticated_http,
                 cli_profile_to_tool_profile(cli.profile),
             )
             .await?;
@@ -619,6 +723,7 @@ async fn main() -> Result<()> {
                     config_path_used,
                     cli.http,
                     cli.http_token,
+                    cli.allow_unauthenticated_http,
                     cli_profile_to_tool_profile(cli.profile),
                 )
                 .await?;
@@ -841,7 +946,9 @@ fn reload_config(server: &TaskGraphServer, reload_ctx: &ReloadContext) {
             reload_ctx.default_page_size,
             Arc::clone(&reload_ctx.path_mapper),
         )
-        .with_event_notify(Arc::clone(&server.event_notify)),
+        .with_event_notify(Arc::clone(&server.event_notify))
+        .with_shutdown_token(server.shutdown_token.clone())
+        .with_http_mode(reload_ctx.is_http),
     );
 
     // Build new ResourceHandler
@@ -872,9 +979,11 @@ struct ReloadContext {
     path_mapper: Arc<task_graph_mcp::paths::PathMapper>,
     default_format: OutputFormat,
     default_page_size: i32,
+    is_http: bool,
 }
 
 /// Run the MCP server
+#[allow(clippy::too_many_arguments)]
 async fn run_server(
     config: Config,
     prompts: Prompts,
@@ -882,6 +991,7 @@ async fn run_server(
     config_path_used: Option<String>,
     http_addr: Option<String>,
     http_token: Option<String>,
+    allow_unauthenticated_http: bool,
     profile: ToolProfile,
 ) -> Result<()> {
     // Ensure directories exist
@@ -981,6 +1091,8 @@ async fn run_server(
     // Create level filter for unified logging (defaults to Debug - logs everything)
     let level_filter = Arc::new(LogLevelFilter::default());
 
+    let is_http = http_addr.is_some();
+
     let server = TaskGraphServer::new(
         Arc::clone(&db),
         config.server.media_dir.clone(),
@@ -993,6 +1105,7 @@ async fn run_server(
         Arc::clone(&path_mapper),
         level_filter,
         profile,
+        is_http,
     );
 
     // Build the reload context with immutable state needed for config hot-reload
@@ -1004,6 +1117,7 @@ async fn run_server(
         path_mapper,
         default_format: config.server.default_format,
         default_page_size: config.server.default_page_size,
+        is_http,
     };
 
     // Start config file watcher for hot-reload
@@ -1035,7 +1149,7 @@ async fn run_server(
                 e
             )
         })?;
-        run_http_server(server, addr, http_token).await?;
+        run_http_server(server, addr, http_token, allow_unauthenticated_http).await?;
     } else {
         // Run the stdio server
         info!("Server ready, listening on stdio");
@@ -1080,11 +1194,25 @@ async fn require_bearer_token(
     }
 }
 
+/// Map `rmcp`'s `401 Unauthorized` for an unknown/expired `mcp-session-id` on `/mcp*`
+/// to `404 Not Found` (per the MCP Streamable HTTP spec) so clients auto-reinitialize
+/// after a server restart instead of triggering OAuth Dynamic Client Registration.
+/// Must run inside `require_bearer_token` so missing/invalid bearer tokens still get `401`.
+async fn remap_stale_mcp_session_401(req: Request, next: Next) -> Response {
+    let has_session_id = req.headers().contains_key("mcp-session-id");
+    let mut resp = next.run(req).await;
+    if has_session_id && resp.status() == StatusCode::UNAUTHORIZED {
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+    }
+    resp
+}
+
 /// Query parameters for `GET /api/wait` (lightweight HTTP long-poll for background-task waiters).
 #[derive(Debug, serde::Deserialize)]
 struct WaitQuery {
     since_id: Option<i64>,
     since_directive_id: Option<i64>,
+    since_worker_event_id: Option<i64>,
     timeout_s: Option<i64>,
     /// Comma-separated statuses (e.g. `completed,failed,consult` or `*`).
     states: Option<String>,
@@ -1092,8 +1220,11 @@ struct WaitQuery {
     task_ids: Option<String>,
     /// Comma-separated worker IDs.
     worker_ids: Option<String>,
+    /// Optional worker ID of the caller itself; refreshes `last_heartbeat` while parked.
+    heartbeat_worker: Option<String>,
     include_stale: Option<bool>,
     include_directives: Option<bool>,
+    include_handoffs: Option<bool>,
     stale_timeout_s: Option<i64>,
     include_phases: Option<bool>,
     limit: Option<i64>,
@@ -1121,6 +1252,9 @@ async fn api_wait_handler(
     if let Some(v) = q.since_directive_id {
         args.insert("since_directive_id".into(), json!(v));
     }
+    if let Some(v) = q.since_worker_event_id {
+        args.insert("since_worker_event_id".into(), json!(v));
+    }
     if let Some(v) = q.timeout_s {
         args.insert("timeout_s".into(), json!(v));
     }
@@ -1133,11 +1267,17 @@ async fn api_wait_handler(
     if let Some(v) = split_csv(q.worker_ids) {
         args.insert("worker_ids".into(), json!(v));
     }
+    if let Some(v) = q.heartbeat_worker {
+        args.insert("heartbeat_worker".into(), json!(v));
+    }
     if let Some(v) = q.include_stale {
         args.insert("include_stale".into(), json!(v));
     }
     if let Some(v) = q.include_directives {
         args.insert("include_directives".into(), json!(v));
+    }
+    if let Some(v) = q.include_handoffs {
+        args.insert("include_handoffs".into(), json!(v));
     }
     if let Some(v) = q.stale_timeout_s {
         args.insert("stale_timeout_s".into(), json!(v));
@@ -1153,9 +1293,10 @@ async fn api_wait_handler(
         &Value::Object(args),
         handler.config.states.disconnect_state.clone(),
     );
-    match event_tools::wait_for_events_raw(
+    match event_tools::wait_for_events_cancellable(
         Arc::clone(&handler.db),
         Arc::clone(&server.event_notify),
+        Some(server.shutdown_token.clone()),
         opts,
     )
     .await
@@ -1180,12 +1321,15 @@ async fn api_list_directives(
     State(server): State<TaskGraphServer>,
     Query(q): Query<DirectivesQuery>,
 ) -> Response {
-    let handler = server.tool_handler.load();
-    match handler.db.list_directives(
-        q.target.as_deref(),
-        q.pool.as_deref(),
-        q.include_inactive.unwrap_or(false),
-    ) {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let include_inactive = q.include_inactive.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || {
+        db.list_directives(q.target.as_deref(), q.pool.as_deref(), include_inactive)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
+    match res {
         Ok(list) => Json(json!({ "directives": list })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1199,14 +1343,18 @@ async fn api_set_directive(
     State(server): State<TaskGraphServer>,
     Json(input): Json<DirectiveInput>,
 ) -> Response {
-    let handler = server.tool_handler.load();
-    match handler.db.set_directive(&input) {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.set_directive(&input))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
         Ok(Some(d)) => {
-            server.event_notify.notify_waiters();
+            server.broadcast_mutations(&[MutationKind::AgentChanged], "http_set_directive");
             Json(json!({ "ok": true, "directive": d })).into_response()
         }
         Ok(None) => {
-            server.event_notify.notify_waiters();
+            server.broadcast_mutations(&[MutationKind::AgentChanged], "http_clear_directive");
             Json(json!({ "ok": true, "cleared": true })).into_response()
         }
         Err(e) => (
@@ -1234,11 +1382,15 @@ async fn api_sync_directives(
         SyncDirectivesPayload::List(v) => v,
         SyncDirectivesPayload::Envelope { directives } => directives,
     };
-    let handler = server.tool_handler.load();
-    match handler.db.sync_directives(&desired) {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.sync_directives(&desired))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
         Ok(changed) => {
             if changed > 0 {
-                server.event_notify.notify_waiters();
+                server.broadcast_mutations(&[MutationKind::AgentChanged], "http_sync_directives");
             }
             Json(json!({ "ok": true, "changed": changed })).into_response()
         }
@@ -1250,6 +1402,164 @@ async fn api_sync_directives(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct WorktreesQuery {
+    machine: Option<String>,
+    project: Option<String>,
+}
+
+async fn api_list_worktrees(
+    State(server): State<TaskGraphServer>,
+    Query(q): Query<WorktreesQuery>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || {
+        db.list_worktrees(q.machine.as_deref(), q.project.as_deref())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
+    match res {
+        Ok(list) => Json(json!({ "worktrees": list })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_bind_worktree(
+    State(server): State<TaskGraphServer>,
+    Json(input): Json<BindWorktreeInput>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.bind_worktree(&input))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(wt) => {
+            server.broadcast_mutations(&[MutationKind::AgentChanged], "http_bind_worktree");
+            Json(json!({ "ok": true, "worktree": wt })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_swap_worktree(
+    State(server): State<TaskGraphServer>,
+    Json(input): Json<SwapWorktreeInput>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.swap_worktree(&input))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(outcome) => {
+            server.broadcast_mutations(
+                &[
+                    MutationKind::TaskChanged,
+                    MutationKind::AgentChanged,
+                    MutationKind::FileMarkChanged,
+                ],
+                "http_swap_worktree",
+            );
+            Json(json!({
+                "ok": true,
+                "state": outcome.state,
+                "worktree": outcome.worktree,
+                "handoff": outcome.handoff
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_handoff_ready(
+    State(server): State<TaskGraphServer>,
+    Json(input): Json<HandoffReadyInput>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || db.complete_worktree_handoff(&input))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(handoff) => {
+            server.broadcast_mutations(
+                &[
+                    MutationKind::TaskChanged,
+                    MutationKind::AgentChanged,
+                    MutationKind::FileMarkChanged,
+                ],
+                "http_handoff_ready",
+            );
+            Json(json!({ "ok": true, "handoff": handoff })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AssumeHandoffPayload {
+    worker_id: String,
+}
+
+async fn api_assume_handoff(
+    State(server): State<TaskGraphServer>,
+    Json(payload): Json<AssumeHandoffPayload>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let wid = payload.worker_id;
+    let res = tokio::task::spawn_blocking(move || {
+        let _ = db.ensure_worker_registered(&wid, None);
+        db.assume_pending_handoff(&wid)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
+    match res {
+        Ok(handoff) => {
+            if handoff.is_some() {
+                server.broadcast_mutations(&[MutationKind::AgentChanged], "http_assume_handoff");
+            }
+            Json(json!({ "ok": true, "handoff": handoff })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+const HTTP_SESSION_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn new_expiring_session_manager() -> Arc<LocalSessionManager> {
+    Arc::new(LocalSessionManager {
+        sessions: Default::default(),
+        session_config: SessionConfig {
+            channel_capacity: SessionConfig::DEFAULT_CHANNEL_CAPACITY,
+            keep_alive: Some(HTTP_SESSION_KEEP_ALIVE),
+        },
+    })
+}
+
 /// Build the axum router for Streamable HTTP MCP (`/mcp`, `/mcp/worker`),
 /// `/api/wait`, `/api/directives`, and `/health`.
 fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Router {
@@ -1257,54 +1567,103 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
     let full_server = server.clone();
     let mcp_full = StreamableHttpService::new(
         move || Ok(full_server.clone_for_session(default_profile)),
-        LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        new_expiring_session_manager(),
+        StreamableHttpServerConfig {
+            cancellation_token: server.shutdown_token.child_token(),
+            ..Default::default()
+        },
     );
 
     let worker_server = server.clone();
     let mcp_worker = StreamableHttpService::new(
         move || Ok(worker_server.clone_for_session(ToolProfile::Worker)),
-        LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        new_expiring_session_manager(),
+        StreamableHttpServerConfig {
+            cancellation_token: server.shutdown_token.child_token(),
+            ..Default::default()
+        },
     );
 
-    let mut protected = Router::new()
+    let mcp_routes = Router::new()
         .route_service("/mcp", mcp_full)
         .route_service("/mcp/worker", mcp_worker)
+        .route_layer(middleware::from_fn(remap_stale_mcp_session_401));
+
+    let mut protected = Router::new()
         .route("/api/wait", get(api_wait_handler))
         .route(
             "/api/directives",
             get(api_list_directives).post(api_set_directive),
         )
         .route("/api/directives/sync", post(api_sync_directives))
-        .with_state(server);
+        .route(
+            "/api/worktrees",
+            get(api_list_worktrees).post(api_bind_worktree),
+        )
+        .route("/api/worktrees/swap", post(api_swap_worktree))
+        .route("/api/worktrees/handoff", post(api_handoff_ready))
+        .route("/api/worktrees/assume", post(api_assume_handoff))
+        .with_state(server)
+        .merge(mcp_routes);
 
     if let Some(token) = http_token.filter(|t| !t.is_empty()) {
-        protected = protected.layer(middleware::from_fn_with_state(
+        protected = protected.route_layer(middleware::from_fn_with_state(
             Arc::new(token),
             require_bearer_token,
         ));
     }
 
-    let cors = tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
-        .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
-        .expose_headers([header::HeaderName::from_static("mcp-session-id")]);
-
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(protected)
-        .layer(cors)
 }
 
-/// Run the MCP server over Streamable HTTP until Ctrl+C.
+/// Validate that non-loopback HTTP binds require bearer authentication unless explicitly overridden.
+fn validate_http_bind_auth(
+    addr: std::net::SocketAddr,
+    auth_enabled: bool,
+    allow_unauthenticated_http: bool,
+) -> Result<()> {
+    if !addr.ip().is_loopback() && !auth_enabled && !allow_unauthenticated_http {
+        anyhow::bail!(
+            "Refusing to bind Streamable HTTP server to non-loopback address '{}' without a bearer token \
+             (--http-token or TASK_GRAPH_TOKEN). Bind to 127.0.0.1, set TASK_GRAPH_TOKEN, or pass \
+             --allow-unauthenticated-http to override.",
+            addr
+        );
+    }
+    Ok(())
+}
+
+/// Wait for SIGINT (Ctrl+C) or SIGTERM (systemd stop/restart).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Run the MCP server over Streamable HTTP until SIGINT or SIGTERM.
 async fn run_http_server(
     server: TaskGraphServer,
     addr: std::net::SocketAddr,
     http_token: Option<String>,
+    allow_unauthenticated_http: bool,
 ) -> Result<()> {
     let auth_enabled = http_token.as_deref().is_some_and(|t| !t.is_empty());
+    validate_http_bind_auth(addr, auth_enabled, allow_unauthenticated_http)?;
+
+    let shutdown_token = server.shutdown_token.clone();
+    let shutdown_notify = Arc::clone(&server.event_notify);
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
@@ -1316,9 +1675,11 @@ async fn run_http_server(
     );
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
             info!("Shutting down HTTP MCP server");
+            shutdown_token.cancel();
+            shutdown_notify.notify_waiters();
         })
         .await?;
 
@@ -1850,7 +2211,19 @@ mod http_tests {
             Arc::new(task_graph_mcp::paths::PathMapper::default()),
             Arc::new(LogLevelFilter::default()),
             ToolProfile::Full,
+            true,
         )
+    }
+
+    #[test]
+    fn non_loopback_http_requires_bearer_token_by_default() {
+        let loopback: std::net::SocketAddr = "127.0.0.1:31995".parse().unwrap();
+        let remote: std::net::SocketAddr = "0.0.0.0:31995".parse().unwrap();
+
+        assert!(validate_http_bind_auth(loopback, false, false).is_ok());
+        assert!(validate_http_bind_auth(remote, false, false).is_err());
+        assert!(validate_http_bind_auth(remote, true, false).is_ok());
+        assert!(validate_http_bind_auth(remote, false, true).is_ok());
     }
 
     #[test]
@@ -1958,5 +2331,100 @@ mod http_tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["directives"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["directives"][0]["action"], "STAND_DOWN");
+
+        // Worktree HTTP endpoints require auth and execute bind -> swap -> handoff_ready atomically.
+        let (st_unauth, _, _) = raw_http(addr, "GET", "/api/worktrees", &[], "").await;
+        assert_eq!(st_unauth, 401);
+
+        let (st, _, _) = raw_http(
+            addr,
+            "POST",
+            "/api/worktrees",
+            auth,
+            r#"{"worker_id":"gem-1","worktree":"vengeance:/data/dv/slot1","pool":"antigravity_gemini"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _, _) = raw_http(
+            addr,
+            "POST",
+            "/api/worktrees",
+            auth,
+            r#"{"worker_id":"opus-1","worktree":"vengeance:/data/dv/slot1","pool":"claude"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/worktrees/swap",
+            auth,
+            r#"{"worktree":"vengeance:/data/dv/slot1","to_pool":"claude","reason":"swap test"}"#,
+        )
+        .await;
+        assert_eq!(st, 200, "swap body={}", body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["state"],
+            "requested"
+        );
+
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/worktrees/handoff",
+            auth,
+            r#"{"worker_id":"gem-1","note":"ready for opus"}"#,
+        )
+        .await;
+        assert_eq!(st, 200, "handoff body={}", body);
+        let handoff_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(handoff_val["handoff"]["to_worker_id"], "opus-1");
+        assert_eq!(handoff_val["handoff"]["lease_epoch"], 2);
+
+        // Stale mcp-session-id with a valid bearer token returns 404 (not 401)
+        // so MCP clients re-initialize instead of triggering OAuth DCR.
+        let stale_headers = &[
+            ("Authorization", "Bearer topsecret"),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("mcp-session-id", "00000000-0000-0000-0000-000000000000"),
+        ];
+        for p in ["/mcp", "/mcp/worker"] {
+            let (st_stale, _, _) = raw_http(
+                addr,
+                "POST",
+                p,
+                stale_headers,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            )
+            .await;
+            assert_eq!(st_stale, 404, "stale session on {} must return 404", p);
+
+            // Missing bearer token with a stale mcp-session-id still returns 401.
+            let (st_noauth, _, _) = raw_http(
+                addr,
+                "POST",
+                p,
+                &stale_headers[1..],
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            )
+            .await;
+            assert_eq!(
+                st_noauth, 401,
+                "unauth stale session on {} must return 401",
+                p
+            );
+        }
+
+        // Unmatched OAuth discovery / DCR routes return 404, not 401.
+        for p in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/register",
+        ] {
+            let (st_nf, _, _) = raw_http(addr, "GET", p, &[], "").await;
+            assert_eq!(st_nf, 404, "unmatched {} must return 404", p);
+        }
     }
 }

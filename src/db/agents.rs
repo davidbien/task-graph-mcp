@@ -5,7 +5,19 @@ use crate::config::IdsConfig;
 use crate::types::{CleanupSummary, DisconnectSummary, Worker};
 use anyhow::{Result, anyhow};
 use petname::{Generator, Petnames};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
+
+/// Immutable lifecycle or handoff event recorded in `worker_events` (V010).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkerEventRecord {
+    pub id: i64,
+    pub worker_id: String,
+    pub peer_worker_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub event_type: String,
+    pub details: Option<String>,
+    pub timestamp: i64,
+}
 
 /// Maximum length for worker IDs (4-word petnames can be ~50 chars).
 pub const MAX_WORKER_ID_LEN: usize = 64;
@@ -326,28 +338,97 @@ impl Database {
         })
     }
 
-    /// Unregister a worker (releases all claims).
+    /// Lightweight heartbeat update for a registered worker (e.g. while parked in `/api/wait`).
+    /// Does not register unknown workers; returns `true` if a row was updated.
+    pub fn touch_worker_heartbeat(&self, worker_id: &str) -> Result<bool> {
+        let now = now_ms();
+        self.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE workers SET last_heartbeat = ?1 WHERE id = ?2",
+                params![now, worker_id],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    /// Atomically register `worker_id` if absent or refresh `last_heartbeat` if already registered.
+    /// Optionally updates `pool` when supplied.
+    pub fn ensure_worker_registered(&self, worker_id: &str, pool: Option<&str>) -> Result<()> {
+        if worker_id.trim().is_empty() {
+            return Err(anyhow!("Worker ID cannot be empty"));
+        }
+        if worker_id.len() > MAX_WORKER_ID_LEN {
+            return Err(anyhow!(
+                "Worker ID must be at most {} characters, got {}",
+                MAX_WORKER_ID_LEN,
+                worker_id.len()
+            ));
+        }
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let initial_sequence: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(id), 0) + 1 FROM claim_sequence",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            tx.execute(
+                "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence, pool)
+                 VALUES (?1, '[]', 1, ?2, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     last_heartbeat = excluded.last_heartbeat,
+                     pool = COALESCE(excluded.pool, workers.pool)",
+                params![worker_id, now, initial_sequence, pool],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Unregister a worker (releases all claims on non-deleted tasks).
     /// Returns a summary of released tasks and files.
     pub fn unregister_worker(
         &self,
         worker_id: &str,
         final_status: &str,
     ) -> Result<DisconnectSummary> {
+        let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
 
-            // Release all task claims, setting them to final_status
+            // Release active (non-deleted) task claims, setting them to final_status
             let tasks_released = tx.execute(
-                "UPDATE tasks SET worker_id = NULL, claimed_at = NULL, status = ?2
-                 WHERE worker_id = ?1",
-                params![worker_id, final_status],
+                "UPDATE tasks SET worker_id = NULL, claimed_at = NULL, status = ?2, updated_at = ?3
+                 WHERE worker_id = ?1 AND deleted_at IS NULL",
+                params![worker_id, final_status, now],
             )? as i32;
 
-            // Remove all file locks
+            // Clear dangling worker_id on soft-deleted tasks without altering their status
+            tx.execute(
+                "UPDATE tasks SET worker_id = NULL, claimed_at = NULL
+                 WHERE worker_id = ?1 AND deleted_at IS NOT NULL",
+                params![worker_id],
+            )?;
+
+            // Close open claim_sequence entries and remove file locks
+            tx.execute(
+                "UPDATE claim_sequence SET end_timestamp = ?1
+                 WHERE worker_id = ?2 AND end_timestamp IS NULL",
+                params![now, worker_id],
+            )?;
             let files_released = tx.execute(
                 "DELETE FROM file_locks WHERE worker_id = ?1",
                 params![worker_id],
             )? as i32;
+
+            // Reset any worktree where this worker was the active holder back to idle
+            tx.execute(
+                "UPDATE worktrees SET active_worker_id = NULL, lease_state = 'idle', updated_at = ?1
+                 WHERE active_worker_id = ?2",
+                params![now, worker_id],
+            )?;
 
             // Remove worker
             tx.execute("DELETE FROM workers WHERE id = ?1", params![worker_id])?;
@@ -746,93 +827,203 @@ impl Database {
         })
     }
 
-    /// Cleanup stale workers by evicting them and releasing their claims.
+    /// Cleanup stale workers atomically in a single IMMEDIATE transaction.
     ///
-    /// For each stale worker, individual `task_sequence` entries are inserted
-    /// for every released task before calling `unregister_worker()`. This allows
-    /// polling agents to discover released tasks gradually via the sequence table
-    /// rather than all tasks becoming available simultaneously (which would cause
-    /// scheduling storms when an agent holding many tasks times out).
-    ///
-    /// Returns a summary of the cleanup operation.
+    /// Re-verifies `last_heartbeat < cutoff` inside the write transaction to prevent
+    /// TOCTOU races, skips soft-deleted tasks, accumulates elapsed timed-state duration,
+    /// accurately counts released file locks, and persists idle-worker evictions to
+    /// `worker_events` so all concurrent `wait_for_events` callers observe them.
     pub fn cleanup_stale_workers(
         &self,
         timeout_seconds: i64,
         final_status: &str,
     ) -> Result<CleanupSummary> {
-        let stale_workers = self.get_stale_workers(timeout_seconds)?;
+        let now = now_ms();
+        let cutoff = now - (timeout_seconds.max(0) * 1000);
 
-        let mut total_tasks_released = 0;
-        let mut total_files_released = 0;
-        let mut evicted_worker_ids = Vec::new();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        for worker in &stale_workers {
-            // Record individual task_sequence entries BEFORE bulk-releasing
-            let released_task_ids =
-                self.record_stale_release_transitions(&worker.id, final_status)?;
+            let stale_workers: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT w.id, w.last_heartbeat
+                     FROM workers w
+                     LEFT JOIN worktrees wt ON w.worktree_id = wt.id
+                     WHERE w.last_heartbeat < ?1
+                       AND NOT (w.worktree_id IS NOT NULL AND w.id != COALESCE(wt.active_worker_id, ''))
+                     ORDER BY w.registered_at ASC",
+                )?;
+                stmt.query_map(params![cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
 
-            if released_task_ids.len() > 5 {
-                eprintln!(
-                    "[cleanup] Bulk-releasing {} task claims from stale agent '{}' (last heartbeat: {})",
-                    released_task_ids.len(),
-                    worker.id,
-                    worker.last_heartbeat,
-                );
+            let mut total_tasks_released = 0i32;
+            let mut total_files_released = 0i32;
+            let mut evicted_worker_ids = Vec::new();
+
+            for (wid, last_hb) in stale_workers {
+                let active_tasks: Vec<(String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, status FROM tasks WHERE worker_id = ?1 AND deleted_at IS NULL",
+                    )?;
+                    stmt.query_map(params![&wid], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+
+                if active_tasks.len() > 5 {
+                    eprintln!(
+                        "[cleanup] Bulk-releasing {} task claims from stale agent '{}' (last heartbeat: {})",
+                        active_tasks.len(),
+                        wid,
+                        last_hb,
+                    );
+                }
+
+                for (task_id, prev_status) in &active_tasks {
+                    let open_transition: Option<(i64, i64)> = tx
+                        .query_row(
+                            "SELECT id, timestamp FROM task_sequence
+                             WHERE task_id = ?1 AND end_timestamp IS NULL AND status IS NOT NULL
+                             ORDER BY id DESC LIMIT 1",
+                            params![task_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .ok();
+
+                    if let Some((open_id, start_ts)) = open_transition {
+                        tx.execute(
+                            "UPDATE task_sequence SET end_timestamp = ?1 WHERE id = ?2",
+                            params![now, open_id],
+                        )?;
+                        if prev_status == "working" {
+                            let elapsed = (now - start_ts).max(0);
+                            tx.execute(
+                                "UPDATE tasks SET time_actual_ms = COALESCE(time_actual_ms, 0) + ?1 WHERE id = ?2",
+                                params![elapsed, task_id],
+                            )?;
+                        }
+                    }
+
+                    tx.execute(
+                        "INSERT INTO task_sequence (task_id, worker_id, status, reason, timestamp)
+                         VALUES (?1, ?2, ?3, 'stale_release', ?4)",
+                        params![task_id, &wid, final_status, now],
+                    )?;
+                }
+
+                let tasks_released = tx.execute(
+                    "UPDATE tasks SET worker_id = NULL, claimed_at = NULL, status = ?2, updated_at = ?3
+                     WHERE worker_id = ?1 AND deleted_at IS NULL",
+                    params![&wid, final_status, now],
+                )? as i32;
+
+                tx.execute(
+                    "UPDATE tasks SET worker_id = NULL, claimed_at = NULL
+                     WHERE worker_id = ?1 AND deleted_at IS NOT NULL",
+                    params![&wid],
+                )?;
+
+                // Record dropped file marks in claim_sequence and delete file_locks once
+                let locked_files: Vec<String> = {
+                    let mut stmt =
+                        tx.prepare("SELECT file_path FROM file_locks WHERE worker_id = ?1")?;
+                    stmt.query_map(params![&wid], |row| row.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                if !locked_files.is_empty() {
+                    tx.execute(
+                        "UPDATE claim_sequence SET end_timestamp = ?1
+                         WHERE worker_id = ?2 AND end_timestamp IS NULL",
+                        params![now, &wid],
+                    )?;
+                    for fp in &locked_files {
+                        tx.execute(
+                            "INSERT INTO claim_sequence (file_path, worker_id, event, reason, timestamp)
+                             VALUES (?1, ?2, 'released', 'stale_eviction', ?3)",
+                            params![fp, &wid, now],
+                        )?;
+                    }
+                }
+                let files_released = tx.execute(
+                    "DELETE FROM file_locks WHERE worker_id = ?1",
+                    params![&wid],
+                )? as i32;
+
+                tx.execute(
+                    "UPDATE worktrees SET active_worker_id = NULL, lease_state = 'idle', updated_at = ?1
+                     WHERE active_worker_id = ?2",
+                    params![now, &wid],
+                )?;
+
+                let deleted = tx.execute(
+                    "DELETE FROM workers WHERE id = ?1 AND last_heartbeat < ?2",
+                    params![&wid, cutoff],
+                )?;
+                if deleted > 0 {
+                    if tasks_released == 0 {
+                        tx.execute(
+                            "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
+                             VALUES (?1, NULL, NULL, 'stale_evicted', NULL, ?2)",
+                            params![&wid, now],
+                        )?;
+                    }
+                    total_tasks_released += tasks_released;
+                    total_files_released += files_released;
+                    evicted_worker_ids.push(wid);
+                }
             }
 
-            // Release file locks first
-            let _ = self.release_worker_locks(&worker.id);
+            tx.commit()?;
 
-            // Unregister the worker (releases task claims and removes worker)
-            if let Ok(summary) = self.unregister_worker(&worker.id, final_status) {
-                total_tasks_released += summary.tasks_released;
-                total_files_released += summary.files_released;
-                evicted_worker_ids.push(worker.id.clone());
-            }
-        }
-
-        Ok(CleanupSummary {
-            workers_evicted: evicted_worker_ids.len() as i32,
-            tasks_released: total_tasks_released,
-            files_released: total_files_released,
-            final_status: final_status.to_string(),
-            evicted_worker_ids,
+            Ok(CleanupSummary {
+                workers_evicted: evicted_worker_ids.len() as i32,
+                tasks_released: total_tasks_released,
+                files_released: total_files_released,
+                final_status: final_status.to_string(),
+                evicted_worker_ids,
+            })
         })
     }
 
-    /// Record individual task_sequence entries for each task claimed by a stale
-    /// worker before it is unregistered. Provides gradual discovery and audit trail.
-    fn record_stale_release_transitions(
-        &self,
-        worker_id: &str,
-        final_status: &str,
-    ) -> Result<Vec<String>> {
+    /// Return the highest `worker_events.id`, or 0 if empty.
+    pub fn get_max_worker_event_id(&self) -> Result<i64> {
         self.with_conn(|conn| {
-            let now = now_ms();
+            let max_id: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM worker_events", [], |r| {
+                    r.get(0)
+                })?;
+            Ok(max_id)
+        })
+    }
 
-            let mut stmt = conn.prepare("SELECT id FROM tasks WHERE worker_id = ?1")?;
-            let released_task_ids: Vec<String> = stmt
-                .query_map(params![worker_id], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            for task_id in &released_task_ids {
-                // Close any open status transition
-                conn.execute(
-                    "UPDATE task_sequence SET end_timestamp = ?1
-                     WHERE task_id = ?2 AND end_timestamp IS NULL AND status IS NOT NULL",
-                    params![now, task_id],
-                )?;
-
-                // Insert stale_release transition
-                conn.execute(
-                    "INSERT INTO task_sequence (task_id, worker_id, status, reason, timestamp)
-                     VALUES (?1, ?2, ?3, 'stale_release', ?4)",
-                    params![task_id, worker_id, final_status, now],
-                )?;
-            }
-
-            Ok(released_task_ids)
+    /// Return `worker_events` strictly after `since_id`, ordered ascending.
+    pub fn get_worker_events_since(
+        &self,
+        since_id: i64,
+        limit: i64,
+    ) -> Result<Vec<WorkerEventRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, worker_id, peer_worker_id, worktree_id, event_type, details, timestamp
+                 FROM worker_events
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![since_id, limit], |row| {
+                    Ok(WorkerEventRecord {
+                        id: row.get(0)?,
+                        worker_id: row.get(1)?,
+                        peer_worker_id: row.get(2)?,
+                        worktree_id: row.get(3)?,
+                        event_type: row.get(4)?,
+                        details: row.get(5)?,
+                        timestamp: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 

@@ -36,7 +36,7 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Force reconnection if worker ID already exists (default: false). Use for stuck worker recovery."
+                    "description": "Force reconnection if worker ID already exists (default: false). Updates heartbeat/tags/workflow/overlays in place while preserving worktree binding, active lease, and claimed tasks (for reconnects or same-name Gemini replacement). Use disconnect to release claims."
                 },
                 "db_path": {
                     "type": "string",
@@ -250,13 +250,10 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
     let disconnect_status = states_config.disconnect_state.clone();
     let _ = db.cleanup_stale_workers(300, &disconnect_status);
 
-    // If force-reconnecting, expire the old worker first to release its claimed tasks
-    if force
-        && let Some(ref wid) = worker_id
-        && db.get_worker(wid)?.is_some()
-    {
-        let _ = db.expire_worker(wid, &disconnect_status);
-    }
+    // Note: when `force=true`, let `db.register_worker` update the existing row in place
+    // rather than calling `expire_worker`, so reconnects and same-name session replacements
+    // (e.g. a fresh Gemini chat replacing a full-context one) keep their worktree binding,
+    // pool, active lease, claimed tasks, and file locks.
 
     let overlays = get_string_array(&args, "overlays").unwrap_or_default();
     let worker = db.register_worker(

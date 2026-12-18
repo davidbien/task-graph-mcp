@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
@@ -2338,46 +2337,51 @@ async fn api_sql_execute(
 
     let limit = form.limit.map(|l| l.clamp(1, 1000)).unwrap_or(100);
 
-    // Execute the query
-    let result = state.db().with_conn(|conn| {
-        conn.busy_timeout(Duration::from_secs(5))?;
+    // Execute the query on an isolated read-only connection with authorizer + deadline
+    let result = state
+        .db()
+        .with_readonly_conn(Duration::from_secs(5), |conn| {
+            let mut stmt = conn.prepare(sql)?;
+            if !stmt.readonly() {
+                anyhow::bail!("Only read-only SQL statements are allowed");
+            }
+            let column_count = stmt.column_count();
+            let columns: Vec<String> = (0..column_count)
+                .map(|i| stmt.column_name(i).unwrap_or("?").to_string())
+                .collect();
 
-        let mut stmt = conn.prepare(sql)?;
-        let column_count = stmt.column_count();
-        let columns: Vec<String> = (0..column_count)
-            .map(|i| stmt.column_name(i).unwrap_or("?").to_string())
-            .collect();
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            let mut row_iter = stmt.query([])?;
+            let mut count = 0;
 
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut row_iter = stmt.query([])?;
-        let mut count = 0;
+            while let Some(row) = row_iter.next()? {
+                if count >= limit {
+                    break;
+                }
 
-        while let Some(row) = row_iter.next()? {
-            if count >= limit {
-                break;
+                let mut row_values: Vec<String> = Vec::with_capacity(column_count);
+                for i in 0..column_count {
+                    let value = match row.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => "NULL".to_string(),
+                        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+                        rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                        rusqlite::types::ValueRef::Text(s) => {
+                            String::from_utf8_lossy(s).to_string()
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            format!("[BLOB {} bytes]", b.len())
+                        }
+                    };
+                    row_values.push(value);
+                }
+                rows.push(row_values);
+                count += 1;
             }
 
-            let mut row_values: Vec<String> = Vec::with_capacity(column_count);
-            for i in 0..column_count {
-                let value = match row.get_ref(i)? {
-                    rusqlite::types::ValueRef::Null => "NULL".to_string(),
-                    rusqlite::types::ValueRef::Integer(i) => i.to_string(),
-                    rusqlite::types::ValueRef::Real(f) => f.to_string(),
-                    rusqlite::types::ValueRef::Text(s) => String::from_utf8_lossy(s).to_string(),
-                    rusqlite::types::ValueRef::Blob(b) => {
-                        format!("[BLOB {} bytes]", b.len())
-                    }
-                };
-                row_values.push(value);
-            }
-            rows.push(row_values);
-            count += 1;
-        }
+            let has_more = row_iter.next()?.is_some();
 
-        let has_more = row_iter.next()?.is_some();
-
-        Ok((columns, rows, count, has_more))
-    });
+            Ok((columns, rows, count, has_more))
+        });
 
     match result {
         Ok((columns, rows, row_count, truncated)) => {
@@ -2498,12 +2502,6 @@ async fn api_sql_schema(State(state): State<DashboardServer>) -> Html<String> {
 
 /// Build the router with all routes.
 fn build_router(state: DashboardServer) -> Router {
-    // Configure CORS for development
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
     Router::new()
         // Page routes
         .route("/", get(root))
@@ -2564,7 +2562,6 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/api", get(api_root))
         .route("/api/health", get(health))
         // Add middleware
-        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

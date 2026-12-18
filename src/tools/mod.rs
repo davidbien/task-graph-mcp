@@ -20,6 +20,7 @@ pub mod tasks;
 pub mod tracking;
 pub mod worker;
 pub mod workflows;
+pub mod worktrees;
 
 pub use context::ToolContext;
 
@@ -43,6 +44,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Tool handler that processes MCP tool calls.
 pub struct ToolHandler {
@@ -58,6 +60,10 @@ pub struct ToolHandler {
     pub path_mapper: Arc<crate::paths::PathMapper>,
     /// Shared wakeup signal for `wait_for_events` long-pollers.
     pub event_notify: Arc<Notify>,
+    /// Shared shutdown token so in-flight long-polls abort cleanly on server exit.
+    pub shutdown_token: CancellationToken,
+    /// True when serving over Streamable HTTP (enables network-boundary restrictions).
+    pub is_http: bool,
 }
 
 impl ToolHandler {
@@ -84,6 +90,8 @@ impl ToolHandler {
             default_page_size,
             path_mapper,
             event_notify: Arc::new(Notify::new()),
+            shutdown_token: CancellationToken::new(),
+            is_http: false,
         }
     }
 
@@ -91,6 +99,18 @@ impl ToolHandler {
     /// across handler reloads and sessions.
     pub fn with_event_notify(mut self, event_notify: Arc<Notify>) -> Self {
         self.event_notify = event_notify;
+        self
+    }
+
+    /// Attach a shared shutdown token for clean termination of long-polling tool calls.
+    pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
+        self.shutdown_token = shutdown_token;
+        self
+    }
+
+    /// Enable network-boundary restrictions when serving over HTTP.
+    pub fn with_http_mode(mut self, is_http: bool) -> Self {
+        self.is_http = is_http;
         self
     }
 
@@ -206,10 +226,19 @@ impl ToolHandler {
         // Quota/coordination directive tools
         tools.extend(directives::get_tools());
 
+        // Worktree designation & hot-hot AI swap tools
+        tools.extend(worktrees::get_tools());
+
         tools
     }
 
-    /// Call a tool by name.
+    /// Return `true` if `name` performs asynchronous waiting and should not be
+    /// wrapped in an outer `spawn_blocking`.
+    pub fn is_async_tool(name: &str) -> bool {
+        matches!(name, "wait_for_events" | "mark_updates")
+    }
+
+    /// Call a tool by name (async entry point).
     #[allow(unused_variables)]
     pub async fn call_tool(
         &self,
@@ -217,6 +246,30 @@ impl ToolHandler {
         arguments: Value,
         ctx: &ToolContext,
     ) -> Result<ToolResult> {
+        match name {
+            "mark_updates" => files::mark_updates_async(Arc::clone(&self.db), arguments)
+                .await
+                .map(ToolResult::Json),
+            "wait_for_events" => {
+                let opts = events::WaitOptions::from_args(
+                    &arguments,
+                    self.config.states.disconnect_state.clone(),
+                );
+                events::wait_for_events_cancellable(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.event_notify),
+                    Some(self.shutdown_token.clone()),
+                    opts,
+                )
+                .await
+                .map(ToolResult::Json)
+            }
+            _ => self.call_tool_sync(name, arguments),
+        }
+    }
+
+    /// Synchronous implementation for all non-long-polling tools (safe to run inside `spawn_blocking`).
+    pub fn call_tool_sync(&self, name: &str, arguments: Value) -> Result<ToolResult> {
         // Helper to wrap JSON results
         let json = |r: Result<Value>| r.map(ToolResult::Json);
 
@@ -297,16 +350,21 @@ impl ToolHandler {
                 let worker_id = arguments
                     .get("worker_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let workflow = self.get_workflow_for_worker(worker_id);
-                json(tasks::update(
+                    .unwrap_or("")
+                    .to_string();
+                let workflow = self.get_workflow_for_worker(&worker_id);
+                let mut val = tasks::update(
                     tasks::UpdateOptions {
                         db: &self.db,
                         config: &self.config,
                         workflows: &workflow,
                     },
                     arguments,
-                ))
+                )?;
+                if !worker_id.is_empty() {
+                    worker::attach_piggyback_to_json(&self.db, &worker_id, &mut val);
+                }
+                Ok(ToolResult::Json(val))
             }
             "bulk_update" => {
                 // Look up worker's workflow for prompts
@@ -334,7 +392,14 @@ impl ToolHandler {
             )),
 
             // Tracking tools
-            "thinking" => json(tracking::thinking(&self.db, &self.config.states, arguments)),
+            "thinking" => {
+                let agent_id = get_string(&arguments, "agent");
+                let mut val = tracking::thinking(&self.db, &self.config.states, arguments)?;
+                if let Some(ref aid) = agent_id {
+                    worker::attach_piggyback_to_json(&self.db, aid, &mut val);
+                }
+                Ok(ToolResult::Json(val))
+            }
             "task_history" => tracking::task_history(
                 &self.db,
                 &self.config.states,
@@ -358,31 +423,41 @@ impl ToolHandler {
                 let worker_id = arguments
                     .get("worker_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let workflow = self.get_workflow_for_worker(worker_id);
-                json(claiming::claim(
-                    &self.db,
-                    &self.config,
-                    &workflow,
-                    arguments,
-                ))
+                    .unwrap_or("")
+                    .to_string();
+                let workflow = self.get_workflow_for_worker(&worker_id);
+                let mut val = claiming::claim(&self.db, &self.config, &workflow, arguments)?;
+                if !worker_id.is_empty() {
+                    worker::attach_piggyback_to_json(&self.db, &worker_id, &mut val);
+                }
+                Ok(ToolResult::Json(val))
             }
 
             // File coordination tools
             "mark_file" => json(files::mark_file(&self.db, arguments)),
             "unmark_file" => json(files::unmark_file(&self.db, arguments)),
             "list_marks" => files::list_marks(&self.db, self.default_format, arguments),
-            "mark_updates" => {
-                json(files::mark_updates_async(std::sync::Arc::clone(&self.db), arguments).await)
-            }
+            "mark_updates" => json(files::mark_updates(&self.db, arguments)),
 
             // Attachment tools
-            "attach" => json(attachments::attach(
-                &self.db,
-                &self.media_dir,
-                &self.config.attachments,
-                arguments,
-            )),
+            "attach" => {
+                if self.is_http
+                    && let Some(fp) = get_string(&arguments, "file")
+                    && !attachments::is_in_media_dir(&fp, &self.media_dir)
+                {
+                    return Err(ToolError::new(
+                        crate::error::ErrorCode::InvalidPath,
+                        "External host file references are disabled over HTTP; pass inline 'content' (optionally with store_as_file=true) or reference a file inside media_dir.",
+                    )
+                    .into());
+                }
+                json(attachments::attach(
+                    &self.db,
+                    &self.media_dir,
+                    &self.config.attachments,
+                    arguments,
+                ))
+            }
             "attachments" => {
                 attachments::attachments(&self.db, &self.media_dir, self.default_format, arguments)
             }
@@ -437,19 +512,16 @@ impl ToolHandler {
             // Workflow discovery tools (no connection required)
             "list_workflows" => json(workflows::list_workflows(&self.config.workflows)),
 
-            "wait_for_events" => json(
-                events::wait_for_events(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.event_notify),
-                    self.config.states.disconnect_state.clone(),
-                    arguments,
-                )
-                .await,
-            ),
-
             // Directive tools
             "set_directive" => json(directives::set_directive(&self.db, arguments)),
             "list_directives" => json(directives::list_directives(&self.db, arguments)),
+
+            // Worktree & hot-hot AI swap tools
+            "bind_worktree" => json(worktrees::bind_worktree(&self.db, arguments)),
+            "list_worktrees" => json(worktrees::list_worktrees(&self.db, arguments)),
+            "swap_worktree" => json(worktrees::swap_worktree(&self.db, arguments)),
+            "handoff_ready" => json(worktrees::handoff_ready(&self.db, arguments)),
+            "assume_handoff" => json(worktrees::assume_handoff(&self.db, arguments)),
 
             // Feedback tools (gated by config)
             "give_feedback" | "list_feedback" if !self.config.feedback.enabled => {

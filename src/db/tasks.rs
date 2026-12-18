@@ -19,6 +19,27 @@ use rusqlite::{Connection, Row, params};
 /// where auto_completed_parents is a list of (id, title) pairs for parents auto-completed via rollup.
 type UpdateResult = (Task, Vec<String>, Vec<String>, Vec<(String, String)>);
 
+/// Validate a caller-supplied task ID (reject empty, oversized, path-separator, traversal, or control characters).
+pub(crate) fn validate_custom_task_id(id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err(anyhow!("Task ID must not be empty"));
+    }
+    if id.len() > 64 {
+        return Err(anyhow!("Task ID must not exceed 64 characters"));
+    }
+    if id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || id.chars().any(|c| c.is_control())
+    {
+        return Err(anyhow!(
+            "Task ID '{}' contains disallowed path separator, '..', or control characters",
+            id
+        ));
+    }
+    Ok(())
+}
+
 /// Options for creating a task tree from nested input.
 #[derive(Debug)]
 pub struct CreateTreeOptions<'a> {
@@ -301,7 +322,13 @@ impl Database {
         states_config: &StatesConfig,
         ids_config: &IdsConfig,
     ) -> Result<Task> {
-        let task_id = id.unwrap_or_else(|| generate_task_id(ids_config));
+        let task_id = match id {
+            Some(custom_id) => {
+                validate_custom_task_id(&custom_id)?;
+                custom_id
+            }
+            None => generate_task_id(ids_config),
+        };
         let now = now_ms();
         let priority = clamp_priority(priority.unwrap_or(PRIORITY_DEFAULT));
         let initial_status = &states_config.initial;
@@ -462,13 +489,7 @@ impl Database {
     /// `tasks.id` inside a transaction, then re-enables and verifies FK
     /// integrity.
     pub fn rename_task(&self, old_id: &str, new_id: &str) -> Result<()> {
-        // Validate new_id
-        if new_id.is_empty() {
-            return Err(anyhow!("new_id must not be empty"));
-        }
-        if new_id.len() > 64 {
-            return Err(anyhow!("new_id must not exceed 64 characters"));
-        }
+        validate_custom_task_id(new_id)?;
 
         self.with_conn_mut(|conn| {
             // Pre-check: old_id must exist
@@ -778,6 +799,59 @@ skipping directly to a terminal state is not permitted.",
             let task =
                 get_task_internal(&tx, task_id)?.ok_or_else(|| anyhow!("Task not found"))?;
 
+            struct AgentWtLeaseRow {
+                wt_id: String,
+                active_holder: Option<String>,
+                pending_to: Option<String>,
+                lease_state: String,
+                epoch: i64,
+            }
+
+            // Look up caller's worktree lease state (if bound) and task's pinned worktree
+            let agent_wt_info: Option<AgentWtLeaseRow> = if !agent_id.is_empty() {
+                tx.query_row(
+                    "SELECT wt.id, wt.active_worker_id, wt.pending_worker_id, wt.lease_state, wt.lease_epoch
+                     FROM workers w
+                     INNER JOIN worktrees wt ON w.worktree_id = wt.id
+                     WHERE w.id = ?1",
+                    params![agent_id],
+                    |r| {
+                        Ok(AgentWtLeaseRow {
+                            wt_id: r.get(0)?,
+                            active_holder: r.get(1)?,
+                            pending_to: r.get(2)?,
+                            lease_state: r.get(3)?,
+                            epoch: r.get(4)?,
+                        })
+                    },
+                )
+                .ok()
+            } else {
+                None
+            };
+
+            if !force
+                && assignee.is_none()
+                && let Some(ref info) = agent_wt_info
+                && info.active_holder.as_deref() != Some(agent_id)
+            {
+                return Err(ToolError::worktree_not_active(
+                    &info.wt_id,
+                    info.active_holder.as_deref(),
+                    info.epoch,
+                )
+                .into());
+            }
+
+            let current_task_wt: Option<String> = tx
+                .query_row(
+                    "SELECT worktree_id FROM tasks WHERE id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+
             // Owner-only validation: if task is claimed, only owner can update (unless force)
             if let Some(ref current_owner) = task.worker_id
                 && current_owner != agent_id && !force {
@@ -843,7 +917,7 @@ skipping directly to a terminal state is not permitted.",
                 if is_owned_by_other && !force {
                     return Err(anyhow!(
                         "Task is already claimed by agent '{}'. Use force=true to reassign.",
-                        current_owner.unwrap()
+                        current_owner.unwrap_or("unknown")
                     ));
                 }
 
@@ -890,8 +964,27 @@ skipping directly to a terminal state is not permitted.",
                 if is_owned_by_other && !force {
                     return Err(anyhow!(
                         "Task is already claimed by agent '{}'",
-                        current_owner.unwrap()
+                        current_owner.unwrap_or("unknown")
                     ));
+                }
+
+                // Enforce worktree pending-handoff freeze and worktree pinning on non-forced claims
+                if !force {
+                    if let Some(ref info) = agent_wt_info
+                        && info.lease_state == "handoff_pending"
+                    {
+                        return Err(ToolError::handoff_pending(
+                            &info.wt_id,
+                            info.pending_to.as_deref(),
+                        )
+                        .into());
+                    }
+                    let caller_wt = agent_wt_info.as_ref().map(|t| t.wt_id.as_str());
+                    if let Some(ref pinned_wt) = current_task_wt
+                        && caller_wt != Some(pinned_wt.as_str())
+                    {
+                        return Err(ToolError::worktree_pinned(task_id, pinned_wt).into());
+                    }
                 }
 
                 // Check for unsatisfied blocking dependencies (skip if force)
@@ -955,8 +1048,13 @@ skipping directly to a terminal state is not permitted.",
                 )?;
             }
 
-            // RELEASE: Transitioning to non-timed state (but not terminal)
-            if !new_is_timed && !new_is_terminal && task.worker_id.is_some() {
+            // RELEASE: Transitioning to non-timed state (but not terminal, and not paused-owner states)
+            if !new_is_timed
+                && !new_is_terminal
+                && new_status != "consult"
+                && new_status != "assigned"
+                && task.worker_id.is_some()
+            {
                 // Verify ownership (unless force)
                 if is_owned_by_other && !force {
                     return Err(anyhow!("Task is not owned by this agent"));
@@ -1026,13 +1124,26 @@ skipping directly to a terminal state is not permitted.",
                 )?;
             }
 
+            let new_task_wt: Option<String> = if new_is_terminal || (force && new_owner.is_none())
+            {
+                None
+            } else if new_is_timed && new_owner.as_deref() == Some(agent_id) {
+                agent_wt_info
+                    .as_ref()
+                    .map(|t| t.wt_id.clone())
+                    .or(current_task_wt)
+            } else {
+                current_task_wt
+            };
+
             tx.execute(
                 "UPDATE tasks SET
                     title = ?1, description = ?2, status = ?3, phase = ?4, priority = ?5,
                     points = ?6, started_at = ?7, completed_at = ?8, updated_at = ?9,
                     tags = ?10, worker_id = ?11, claimed_at = ?12,
-                    needed_tags = ?13, wanted_tags = ?14, time_estimate_ms = ?15
-                WHERE id = ?16",
+                    needed_tags = ?13, wanted_tags = ?14, time_estimate_ms = ?15,
+                    worktree_id = ?16
+                WHERE id = ?17",
                 params![
                     new_title,
                     new_description,
@@ -1049,6 +1160,7 @@ skipping directly to a terminal state is not permitted.",
                     serde_json::to_string(&new_needed_tags)?,
                     serde_json::to_string(&new_wanted_tags)?,
                     new_time_estimate_ms,
+                    new_task_wt,
                     task_id,
                 ],
             )?;

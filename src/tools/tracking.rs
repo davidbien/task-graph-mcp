@@ -404,8 +404,9 @@ pub fn project_history(
                         "ongoing".to_string()
                     };
                     let agent = event.worker_id.as_deref().unwrap_or("-");
-                    let short_task = if event.task_id.len() > 12 {
-                        format!("{}...", &event.task_id[..12])
+                    let short_task = if event.task_id.chars().count() > 12 {
+                        let prefix: String = event.task_id.chars().take(12).collect();
+                        format!("{}...", prefix)
                     } else {
                         event.task_id.clone()
                     };

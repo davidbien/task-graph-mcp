@@ -6,9 +6,26 @@
 //! optional `reason`, `until` (ISO-8601), and `to` (`switch_to`).
 
 use super::{Database, now_ms};
+use crate::error::ToolError;
 use anyhow::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Allowed directive action values accepted by `set_directive` and `sync_directives`.
+pub const VALID_DIRECTIVE_ACTIONS: &[&str] = &[
+    "WIND_DOWN",
+    "STAND_DOWN",
+    "WAIT",
+    "SWITCH_POOL",
+    "STAND_UP",
+    "CLEAR",
+    "OK",
+];
+
+/// Mutually-exclusive pool lifecycle states for a `(target, pool)` pair.
+/// (`SWITCH_POOL` may coexist alongside `WIND_DOWN` / `STAND_DOWN` / `WAIT`.)
+const LIFECYCLE_ACTIONS: &[&str] = &["WIND_DOWN", "STAND_DOWN", "WAIT", "STAND_UP"];
 
 /// A stored directive row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +65,15 @@ fn default_wildcard() -> String {
     "*".to_string()
 }
 
+fn normalize_scope(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "*".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Canonical key used to deduplicate directives during sync.
 fn directive_key(d: &DirectiveInput) -> (String, String, String) {
     (
@@ -75,50 +101,67 @@ fn row_to_directive(row: &rusqlite::Row<'_>) -> rusqlite::Result<Directive> {
 impl Database {
     /// Set (insert or update) an active directive for `(target, pool)`.
     /// Passing `action = "CLEAR"` or `"OK"` deactivates all active directives
-    /// for `(target, pool)` and returns `Ok(None)`.
+    /// for `(target, pool)`, records a `CLEARED` event row for waiters if any
+    /// active row was cleared, and returns `Ok(None)`.
     pub fn set_directive(&self, input: &DirectiveInput) -> Result<Option<Directive>> {
         let now = now_ms();
         let action = input.action.trim().to_ascii_uppercase();
-        let target = if input.target.trim().is_empty() {
-            "*".to_string()
-        } else {
-            input.target.trim().to_string()
-        };
-        let pool = if input.pool.trim().is_empty() {
-            "*".to_string()
-        } else {
-            input.pool.trim().to_string()
-        };
+        if !VALID_DIRECTIVE_ACTIONS.contains(&action.as_str()) {
+            return Err(ToolError::invalid_value(
+                "action",
+                &format!(
+                    "Invalid directive action '{}'. Expected one of: {}",
+                    input.action,
+                    VALID_DIRECTIVE_ACTIONS.join(", ")
+                ),
+            )
+            .into());
+        }
+        let target = normalize_scope(&input.target);
+        let pool = normalize_scope(&input.pool);
 
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
 
             if action == "CLEAR" || action == "OK" {
+                let deactivated = tx.execute(
+                    "UPDATE directives SET active = 0, updated_at = ?1
+                     WHERE target = ?2 AND pool = ?3 AND active = 1",
+                    params![now, target, pool],
+                )?;
+                if deactivated > 0 {
+                    tx.execute(
+                        "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at)
+                         VALUES (?1, ?2, 'CLEARED', ?3, NULL, NULL, 0, ?4, ?4)",
+                        params![target, pool, input.reason, now],
+                    )?;
+                }
+                tx.commit()?;
+                return Ok(None);
+            }
+
+            if action == "STAND_UP" {
+                // STAND_UP clears all prior active directives (including SWITCH_POOL) for (target, pool).
                 tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
                      WHERE target = ?2 AND pool = ?3 AND active = 1",
                     params![now, target, pool],
                 )?;
-                tx.commit()?;
-                return Ok(None);
-            }
-
-            // Deactivate any prior active directive for the same (target, pool, action)
-            // so the new directive gets a fresh monotonic id for waiters.
-            tx.execute(
-                "UPDATE directives SET active = 0, updated_at = ?1
-                 WHERE target = ?2 AND pool = ?3 AND action = ?4 AND active = 1",
-                params![now, target, pool, action],
-            )?;
-
-            // When issuing STAND_UP, clear active WIND_DOWN/STAND_DOWN/WAIT/SWITCH_POOL
-            // for the same (target, pool).
-            if action == "STAND_UP" {
+            } else if LIFECYCLE_ACTIONS.contains(&action.as_str()) {
+                // WIND_DOWN, STAND_DOWN, and WAIT are mutually exclusive with each other and STAND_UP.
                 tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
                      WHERE target = ?2 AND pool = ?3 AND active = 1
-                       AND action IN ('WIND_DOWN', 'STAND_DOWN', 'WAIT', 'SWITCH_POOL')",
+                       AND action IN ('WIND_DOWN', 'STAND_DOWN', 'WAIT', 'STAND_UP')",
                     params![now, target, pool],
+                )?;
+            } else {
+                // SWITCH_POOL replaces any prior active SWITCH_POOL (and clears a stale STAND_UP).
+                tx.execute(
+                    "UPDATE directives SET active = 0, updated_at = ?1
+                     WHERE target = ?2 AND pool = ?3 AND active = 1
+                       AND action IN (?4, 'STAND_UP')",
+                    params![now, target, pool, action],
                 )?;
             }
 
@@ -150,9 +193,55 @@ impl Database {
     }
 
     /// Replace the active directive set with `desired` (idempotent).
-    /// Returns the number of rows inserted or deactivated (0 if unchanged).
+    /// Returns the number of active rows inserted or deactivated (0 if unchanged).
     pub fn sync_directives(&self, desired: &[DirectiveInput]) -> Result<usize> {
         let now = now_ms();
+        let mut desired_map: HashMap<(String, String, String), DirectiveInput> = HashMap::new();
+        for d in desired {
+            let mut norm = d.clone();
+            norm.action = norm.action.trim().to_ascii_uppercase();
+            if norm.action.is_empty() || norm.action == "OK" || norm.action == "CLEAR" {
+                continue;
+            }
+            if !VALID_DIRECTIVE_ACTIONS.contains(&norm.action.as_str()) {
+                return Err(ToolError::invalid_value(
+                    "action",
+                    &format!(
+                        "Invalid directive action '{}'. Expected one of: {}",
+                        d.action,
+                        VALID_DIRECTIVE_ACTIONS.join(", ")
+                    ),
+                )
+                .into());
+            }
+            norm.target = normalize_scope(&norm.target);
+            norm.pool = normalize_scope(&norm.pool);
+
+            // Prevent conflicting lifecycle actions within the same sync payload for (target, pool).
+            if LIFECYCLE_ACTIONS.contains(&norm.action.as_str()) {
+                for other in LIFECYCLE_ACTIONS {
+                    desired_map.remove(&(
+                        norm.target.clone(),
+                        norm.pool.clone(),
+                        (*other).to_string(),
+                    ));
+                }
+            }
+            if norm.action == "STAND_UP" {
+                desired_map.remove(&(
+                    norm.target.clone(),
+                    norm.pool.clone(),
+                    "SWITCH_POOL".to_string(),
+                ));
+            }
+            desired_map.insert(directive_key(&norm), norm);
+        }
+
+        let desired_scopes: HashSet<(String, String)> = desired_map
+            .keys()
+            .map(|(t, p, _)| (t.clone(), p.clone()))
+            .collect();
+
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
 
@@ -165,24 +254,9 @@ impl Database {
                     .collect::<Result<Vec<_>, _>>()?
             };
 
-            let mut desired_map = std::collections::HashMap::new();
-            for d in desired {
-                let mut norm = d.clone();
-                norm.action = norm.action.trim().to_ascii_uppercase();
-                if norm.action == "OK" || norm.action == "CLEAR" || norm.action.is_empty() {
-                    continue;
-                }
-                if norm.target.trim().is_empty() {
-                    norm.target = "*".to_string();
-                }
-                if norm.pool.trim().is_empty() {
-                    norm.pool = "*".to_string();
-                }
-                desired_map.insert(directive_key(&norm), norm);
-            }
-
             let mut changed = 0usize;
-            let mut matched_keys = std::collections::HashSet::new();
+            let mut matched_keys = HashSet::new();
+            let mut cleared_scopes: BTreeSet<(String, String)> = BTreeSet::new();
 
             for cur in &current {
                 let key = (cur.target.clone(), cur.pool.clone(), cur.action.clone());
@@ -200,6 +274,10 @@ impl Database {
                             params![now, cur.id],
                         )?;
                         changed += 1;
+                        let scope = (cur.target.clone(), cur.pool.clone());
+                        if !desired_scopes.contains(&scope) {
+                            cleared_scopes.insert(scope);
+                        }
                     }
                 }
             }
@@ -214,6 +292,16 @@ impl Database {
                     params![d.target, d.pool, d.action, d.reason, d.until, d.switch_to, now],
                 )?;
                 changed += 1;
+            }
+
+            // Record an explicit CLEARED row per fully-cleared (target, pool) scope so
+            // wait_for_events callers receive a wakeup when directives lift.
+            for (target, pool) in cleared_scopes {
+                tx.execute(
+                    "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at)
+                     VALUES (?1, ?2, 'CLEARED', NULL, NULL, NULL, 0, ?3, ?3)",
+                    params![target, pool, now],
+                )?;
             }
 
             tx.commit()?;
@@ -275,6 +363,22 @@ impl Database {
                 "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
                  FROM directives
                  WHERE active = 1 AND id > ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since_id], row_to_directive)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Return active directives and `CLEARED` transitions strictly after `since_id`, ordered ascending.
+    pub fn get_directive_events_since(&self, since_id: i64) -> Result<Vec<Directive>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+                 FROM directives
+                 WHERE (active = 1 OR action = 'CLEARED') AND id > ?1
                  ORDER BY id ASC",
             )?;
             let rows = stmt

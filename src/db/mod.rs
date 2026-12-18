@@ -28,14 +28,17 @@ pub mod state_transitions;
 pub mod stats;
 pub mod tasks;
 pub mod template;
+pub mod worktrees;
 
 pub use deps::AddDependencyResult;
 pub use search::{AttachmentMatch, SearchResult};
 
-use anyhow::Result;
-use rusqlite::Connection;
-use std::path::Path;
+use anyhow::{Result, anyhow};
+use rusqlite::hooks::{AuthAction, Authorization};
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod embedded {
     use refinery::embed_migrations;
@@ -46,12 +49,48 @@ mod embedded {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    db_path: Option<PathBuf>,
+}
+
+fn readonly_authorizer(ctx: rusqlite::hooks::AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
+        AuthAction::Function { function_name }
+            if !function_name.eq_ignore_ascii_case("load_extension") =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+fn install_readonly_hooks(conn: &Connection, timeout: Duration, deadline: Instant) -> Result<()> {
+    conn.busy_timeout(timeout)?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.authorizer(Some(readonly_authorizer));
+    conn.progress_handler(5_000, Some(move || Instant::now() >= deadline));
+    Ok(())
+}
+
+struct ReadonlyHookReset<'a>(&'a Connection);
+
+impl Drop for ReadonlyHookReset<'_> {
+    fn drop(&mut self) {
+        self.0.progress_handler(0, None::<fn() -> bool>);
+        self.0
+            .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>);
+        let _ = self.0.execute_batch("PRAGMA query_only = OFF;");
+        let _ = self.0.busy_timeout(Duration::from_millis(5000));
+    }
 }
 
 impl Database {
     /// Open or create the database at the given path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let path_buf = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path_buf)?;
 
         // Enable WAL mode for concurrent access
         conn.execute_batch(
@@ -62,6 +101,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: Some(path_buf),
         };
 
         db.run_migrations()?;
@@ -78,11 +118,37 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: None,
         };
 
         db.run_migrations()?;
 
         Ok(db)
+    }
+
+    /// Execute a read-only SQL closure with an engine-level authorizer,
+    /// `SQLITE_OPEN_READ_ONLY` isolation (for file-backed DBs), and a hard
+    /// wall-clock progress-handler deadline so runaway queries cannot wedge
+    /// the write mutex.
+    pub fn with_readonly_conn<F, T>(&self, timeout: Duration, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        let deadline = Instant::now() + timeout;
+        if let Some(ref path) = self.db_path {
+            let ro_conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| anyhow!("Failed to open read-only connection: {}", e))?;
+            install_readonly_hooks(&ro_conn, timeout, deadline)?;
+            f(&ro_conn)
+        } else {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            install_readonly_hooks(&conn, timeout, deadline)?;
+            let _reset = ReadonlyHookReset(&conn);
+            f(&conn)
+        }
     }
 
     /// Run database migrations.

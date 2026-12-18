@@ -541,20 +541,25 @@ impl ResourceHandler {
         ]
     }
 
-    /// Read a resource by URI.
-    pub async fn read_resource(&self, uri: &str) -> Result<Value> {
+    /// Read a resource by URI (synchronous).
+    pub fn read_resource_sync(&self, uri: &str) -> Result<Value> {
         if uri.starts_with("query://") {
-            self.read_query_resource(uri).await
+            self.read_query_resource_sync(uri)
         } else if uri.starts_with("config://") {
-            self.read_config_resource(uri).await
+            self.read_config_resource_sync(uri)
         } else if uri.starts_with("docs://") {
-            self.read_docs_resource(uri).await
+            self.read_docs_resource_sync(uri)
         } else {
             Err(anyhow::anyhow!("Unknown resource URI: {}", uri))
         }
     }
 
-    async fn read_query_resource(&self, uri: &str) -> Result<Value> {
+    /// Read a resource by URI.
+    pub async fn read_resource(&self, uri: &str) -> Result<Value> {
+        self.read_resource_sync(uri)
+    }
+
+    fn read_query_resource_sync(&self, uri: &str) -> Result<Value> {
         let path = uri.strip_prefix("query://").unwrap_or("");
 
         match path {
@@ -585,7 +590,7 @@ impl ResourceHandler {
         }
     }
 
-    async fn read_config_resource(&self, uri: &str) -> Result<Value> {
+    fn read_config_resource_sync(&self, uri: &str) -> Result<Value> {
         let path = uri.strip_prefix("config://").unwrap_or("");
 
         match path {
@@ -619,7 +624,7 @@ impl ResourceHandler {
         }
     }
 
-    async fn read_docs_resource(&self, uri: &str) -> Result<Value> {
+    fn read_docs_resource_sync(&self, uri: &str) -> Result<Value> {
         let path = uri.strip_prefix("docs://").unwrap_or("");
         let skills_dir = self.skills_dir.as_deref();
         let docs_dir = self.docs_dir.as_deref();

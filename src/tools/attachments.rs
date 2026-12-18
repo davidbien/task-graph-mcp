@@ -170,6 +170,20 @@ fn validate_mime_type(mime: &str) -> Result<()> {
 /// Since sanitized filenames are pure ASCII, bytes == chars == UTF-16 units.
 const MAX_FILENAME_LEN: usize = 255;
 
+/// Sanitize an identifier for safe pure-ASCII filename embedding (prevents path traversal
+/// and guarantees single-byte UTF-8 slicing).
+fn sanitize_filename_part(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Generate a unique filename for media storage.
 fn generate_media_filename(task_id: &str, attachment_type: &str, mime_type: &str) -> String {
     let timestamp = std::time::SystemTime::now()
@@ -191,27 +205,20 @@ fn generate_media_filename(task_id: &str, attachment_type: &str, mime_type: &str
         _ => "bin",
     };
 
-    // Sanitize type for filename
-    let safe_type: String = attachment_type
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    // Sanitize both task_id and attachment_type to pure ASCII [A-Za-z0-9_-]
+    let mut safe_task_id = sanitize_filename_part(task_id);
+    let safe_type = sanitize_filename_part(attachment_type);
 
-    // Truncate safe_type to fit within MAX_FILENAME_LEN.
-    // Fixed parts: {task_id}_{safe_type}_{timestamp}.{ext}
-    //   separators: 2 underscores + 1 dot = 3
-    //   timestamp: up to 13 digits for millis (until year 2286)
+    // Truncate safe_task_id and safe_type to fit strictly within MAX_FILENAME_LEN (255 bytes).
+    // Fixed parts: {safe_task_id}_{safe_type}_{timestamp}.{ext}
     let timestamp_str = timestamp.to_string();
-    let fixed_len = task_id.len() + 1 + 1 + timestamp_str.len() + 1 + ext.len();
-    // budget = MAX_FILENAME_LEN - fixed_len (for safe_type portion)
+    let suffix_len = 1 + 1 + timestamp_str.len() + 1 + ext.len(); // two '_' + '.' + ts + ext
+    let max_task_len = MAX_FILENAME_LEN.saturating_sub(suffix_len);
+    if safe_task_id.len() > max_task_len {
+        safe_task_id.truncate(max_task_len);
+    }
+    let fixed_len = safe_task_id.len() + suffix_len;
     let safe_type = if fixed_len >= MAX_FILENAME_LEN {
-        // No room for safe_type at all — still unique via timestamp
         String::new()
     } else {
         let budget = MAX_FILENAME_LEN - fixed_len;
@@ -222,19 +229,17 @@ fn generate_media_filename(task_id: &str, attachment_type: &str, mime_type: &str
         }
     };
 
-    format!("{}_{}_{}.{}", task_id, safe_type, timestamp_str, ext)
+    format!("{}_{}_{}.{}", safe_task_id, safe_type, timestamp_str, ext)
 }
 
-/// Check if a file path is within the media directory.
-fn is_in_media_dir(file_path: &str, media_dir: &Path) -> bool {
+/// Check if a file path is strictly within the media directory (canonicalized).
+pub(crate) fn is_in_media_dir(file_path: &str, media_dir: &Path) -> bool {
     let file_path = Path::new(file_path);
 
-    // Try to canonicalize both paths for comparison
     if let (Ok(file_abs), Ok(media_abs)) = (file_path.canonicalize(), media_dir.canonicalize()) {
         file_abs.starts_with(media_abs)
     } else {
-        // Fall back to string prefix check
-        file_path.starts_with(media_dir)
+        false
     }
 }
 
@@ -318,21 +323,40 @@ pub fn attach(
 
     // Handle different attachment modes - prepare content/file once for all tasks
     let (base_content, base_file_path): (String, Option<String>) = if let Some(ref fp) = file_path {
-        // File reference mode: verify file exists
         let path = Path::new(fp);
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && !is_in_media_dir(fp, media_dir)
+        {
+            return Err(ToolError::new(
+                ErrorCode::InvalidPath,
+                "Path traversal ('..') is not allowed in attachment file paths",
+            )
+            .into());
+        }
         if !path.exists() {
             return Err(
                 ToolError::new(ErrorCode::FileNotFound, format!("File not found: {}", fp)).into(),
             );
         }
         (String::new(), Some(fp.clone()))
-    } else if store_as_file {
-        // For store_as_file with multiple tasks, we'll create per-task files
-        (content.clone().unwrap(), None)
+    } else if let Some(c) = content {
+        (c, None)
     } else {
-        // Inline content mode
-        (content.unwrap(), None)
+        return Err(ToolError::new(
+            ErrorCode::InvalidFieldValue,
+            "Either 'content' or 'file' must be provided",
+        )
+        .into());
     };
+
+    // Pre-validate that every target task exists before touching the filesystem
+    for task_id in &task_ids {
+        if db.get_task(task_id)?.is_none() {
+            return Err(ToolError::task_not_found(task_id).into());
+        }
+    }
 
     let mut results = Vec::new();
 
@@ -395,7 +419,7 @@ pub fn attach(
 
     // Return single result for single task, array for bulk
     let mut response = if results.len() == 1 {
-        results.into_iter().next().unwrap()
+        results.into_iter().next().unwrap_or(Value::Null)
     } else {
         json!({ "attachments": results })
     };

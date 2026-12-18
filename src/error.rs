@@ -29,6 +29,9 @@ pub enum ErrorCode {
     NotOwner,
     DependencyNotSatisfied,
     GatesNotSatisfied,
+    WorktreeNotActiveHolder,
+    WorktreePinned,
+    HandoffPending,
 
     // Internal errors
     DatabaseError,
@@ -151,6 +154,10 @@ pub struct ToolError {
     pub blocked_by: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directives: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_requested: Option<serde_json::Value>,
 }
 
 impl ToolError {
@@ -162,6 +169,8 @@ impl ToolError {
             details: None,
             blocked_by: None,
             suggestion: None,
+            directives: None,
+            handoff_requested: None,
         }
     }
 
@@ -182,6 +191,18 @@ impl ToolError {
 
     pub fn with_suggestion(mut self, suggestion: impl Into<String>) -> Self {
         self.suggestion = Some(suggestion.into());
+        self
+    }
+
+    pub fn with_directives(mut self, directives: Vec<serde_json::Value>) -> Self {
+        if !directives.is_empty() {
+            self.directives = Some(directives);
+        }
+        self
+    }
+
+    pub fn with_handoff_requested(mut self, handoff: serde_json::Value) -> Self {
+        self.handoff_requested = Some(handoff);
         self
     }
 
@@ -341,6 +362,47 @@ impl ToolError {
 
     pub fn unknown_tool(name: &str) -> Self {
         Self::new(ErrorCode::UnknownTool, format!("Unknown tool: {}", name))
+    }
+
+    pub fn worktree_not_active(
+        worktree_id: &str,
+        active_holder: Option<&str>,
+        lease_epoch: i64,
+    ) -> Self {
+        let holder_desc = active_holder.unwrap_or("none");
+        Self::new(
+            ErrorCode::WorktreeNotActiveHolder,
+            format!(
+                "Worktree '{}' is currently leased to '{}' (epoch {}); this seat is on standby and must not modify files or task state.",
+                worktree_id, holder_desc, lease_epoch
+            ),
+        )
+        .with_details(format!("active_holder={}, lease_epoch={}", holder_desc, lease_epoch))
+        .with_suggestion(
+            "Stop all work in this worktree immediately and park on your waiter until swapped in."
+                .to_string(),
+        )
+    }
+
+    pub fn worktree_pinned(task_id: &str, worktree_id: &str) -> Self {
+        Self::new(
+            ErrorCode::WorktreePinned,
+            format!(
+                "Task '{}' is pinned to worktree '{}' (may have uncommitted local changes); only a seat bound to that worktree can claim it without force=true.",
+                task_id, worktree_id
+            ),
+        )
+    }
+
+    pub fn handoff_pending(worktree_id: &str, to_worker: Option<&str>) -> Self {
+        Self::new(
+            ErrorCode::HandoffPending,
+            format!(
+                "Worktree '{}' has a hot-swap handoff pending to '{}'; do not claim new tasks — finish current step and report(handoff_ready=true).",
+                worktree_id,
+                to_worker.unwrap_or("standby")
+            ),
+        )
     }
 }
 

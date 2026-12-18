@@ -1,0 +1,535 @@
+//! Integration tests for V010 shared-worktree hot-hot AI swaps and pre-deploy security fixes.
+
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use task_graph_mcp::config::workflows::WorkflowsConfig;
+use task_graph_mcp::config::{
+    AppConfig, AttachmentsConfig, AutoAdvanceConfig, DependenciesConfig, FeedbackConfig, IdsConfig,
+    PhasesConfig, Prompts, ServerPaths, StatesConfig, TagsConfig,
+};
+use task_graph_mcp::db::Database;
+use task_graph_mcp::db::directives::DirectiveInput;
+use task_graph_mcp::format::OutputFormat;
+use task_graph_mcp::logging::Logger;
+use task_graph_mcp::paths::PathMapper;
+use task_graph_mcp::tools::{ToolContext, ToolHandler, worker};
+use tokio::sync::Notify;
+
+fn make_env() -> (Arc<Database>, Arc<Notify>, Arc<ToolHandler>, ToolContext) {
+    let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+    let notify = Arc::new(Notify::new());
+    let server_paths = Arc::new(ServerPaths {
+        db_path: PathBuf::from(":memory:"),
+        media_dir: PathBuf::from("test-media"),
+        log_dir: PathBuf::from("test-logs"),
+        config_path: None,
+    });
+    let config = AppConfig::new(
+        Arc::new(StatesConfig::default()),
+        Arc::new(PhasesConfig::default()),
+        Arc::new(DependenciesConfig::default()),
+        Arc::new(AutoAdvanceConfig::default()),
+        Arc::new(AttachmentsConfig::default()),
+        Arc::new(TagsConfig::default()),
+        Arc::new(IdsConfig::default()),
+        Arc::new(WorkflowsConfig::default()),
+        Arc::new(FeedbackConfig::default()),
+    );
+    let handler = Arc::new(
+        ToolHandler::new(
+            Arc::clone(&db),
+            PathBuf::from("test-media"),
+            PathBuf::from("test-skills"),
+            server_paths,
+            Arc::new(Prompts::default()),
+            config,
+            OutputFormat::Json,
+            50,
+            Arc::new(PathMapper::default()),
+        )
+        .with_event_notify(Arc::clone(&notify))
+        .with_http_mode(true),
+    );
+    (db, notify, handler, ToolContext::new(Logger::new()))
+}
+
+#[tokio::test]
+async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
+    let (db, notify, handler, ctx) = make_env();
+
+    handler
+        .call_tool(
+            "create",
+            json!({ "id": "t-hot", "title": "Implement parser", "description": "Zero-copy" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    handler
+        .call_tool("create", json!({ "id": "t-extra", "title": "Extra" }), &ctx)
+        .await
+        .unwrap();
+
+    // 1. Gemini seat binds to shared worktree first -> becomes active holder (epoch 1).
+    let r_gem = worker::call_tool(
+        &handler,
+        "my_task",
+        json!({
+            "worker_id": "neon2-linux",
+            "worktree": "vengeance:/home/dbien/dv/slot2",
+            "pool": "antigravity_gemini",
+            "task_id": "t-hot"
+        }),
+    )
+    .unwrap();
+    assert_eq!(r_gem["task"]["id"], "t-hot");
+    assert_eq!(r_gem["task"]["status"], "working");
+
+    // Gemini marks a file using its absolute host path -> normalized to repo-relative "src/parser.rs".
+    let mark_res = worker::call_tool(
+        &handler,
+        "files",
+        json!({
+            "worker_id": "neon2-linux",
+            "action": "mark",
+            "paths": ["/home/dbien/dv/slot2/src/parser.rs"],
+            "task_id": "t-hot"
+        }),
+    )
+    .unwrap();
+    assert_eq!(mark_res["marked"], json!(["src/parser.rs"]));
+
+    // 2. Claude seat binds to the SAME worktree -> automatically parked on standby.
+    let r_claude_parked = worker::call_tool(
+        &handler,
+        "my_task",
+        json!({
+            "worker_id": "opus2-linux",
+            "worktree": "vengeance:/home/dbien/dv/slot2",
+            "pool": "claude"
+        }),
+    )
+    .unwrap();
+    assert!(r_claude_parked["task"].is_null());
+    assert_eq!(r_claude_parked["worktree_status"], "standby");
+    assert_eq!(r_claude_parked["active_holder"], "neon2-linux");
+
+    // Standby Claude seat is fenced out from mutating tasks or files!
+    let fenced_err = worker::call_tool(
+        &handler,
+        "report",
+        json!({ "worker_id": "opus2-linux", "task_id": "t-hot", "thought": "sneaky" }),
+    )
+    .unwrap_err();
+    assert!(
+        fenced_err.to_string().contains("leased to 'neon2-linux'"),
+        "err={}",
+        fenced_err
+    );
+
+    // 3. Coordinator hammers hot-swap to pool="claude" (zero negotiation).
+    let start_wev = db.get_max_worker_event_id().unwrap();
+    let swap_req = handler
+        .call_tool_sync(
+            "swap_worktree",
+            json!({
+                "worktree": "vengeance:/home/dbien/dv/slot2",
+                "to_pool": "claude",
+                "reason": "antigravity_gemini WIND_DOWN"
+            }),
+        )
+        .unwrap();
+    let swap_json: Value = serde_json::from_str(&swap_req.into_string()).unwrap();
+    assert_eq!(swap_json["state"], "requested");
+    assert_eq!(swap_json["handoff"]["to_worker_id"], "opus2-linux");
+
+    // Outgoing Gemini seat immediately sees piggybacked `handoff_requested` and cannot claim new tasks.
+    let claim_blocked = worker::call_tool(
+        &handler,
+        "my_task",
+        json!({ "worker_id": "neon2-linux", "task_id": "t-extra" }),
+    )
+    .unwrap_err();
+    let err_str = format!("{:?}", claim_blocked);
+    assert!(err_str.contains("handoff"), "err={}", err_str);
+
+    // 4. Standby Claude seat waits on wait_for_events(worker_ids=["opus2-linux"]) while Gemini says "I'm ready for handoff".
+    let handler_wait = Arc::clone(&handler);
+    let wait_handle = tokio::spawn(async move {
+        let wctx = ToolContext::new(Logger::new());
+        let res = handler_wait
+            .call_tool(
+                "wait_for_events",
+                json!({
+                    "since_worker_event_id": start_wev + 1,
+                    "worker_ids": ["opus2-linux"],
+                    "timeout_s": 5
+                }),
+                &wctx,
+            )
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&res.into_string()).unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let yield_res = worker::call_tool(
+        &handler,
+        "report",
+        json!({
+            "worker_id": "neon2-linux",
+            "task_id": "t-hot",
+            "thought": "yielding cleanly",
+            "summary": "Tokenizer done, 2 tests left in src/parser.rs",
+            "commit": "cafebabe1234",
+            "handoff_ready": true,
+            "dirty_files": ["src/parser.rs"],
+            "next_step": "Finish EOF test and cargo test"
+        }),
+    )
+    .unwrap();
+    notify.notify_waiters();
+
+    assert_eq!(yield_res["handoff_completed"]["to_worker"], "opus2-linux");
+    assert_eq!(yield_res["handoff_completed"]["lease_epoch"], 2);
+
+    let wake_json = wait_handle.await.unwrap();
+    assert_eq!(wake_json["timed_out"], false, "wake={}", wake_json);
+    assert!(
+        wake_json["events"][0]
+            .as_str()
+            .unwrap()
+            .contains("handoff_ready"),
+        "events={:?}",
+        wake_json["events"]
+    );
+
+    // 5. Late zombie call from Gemini is now hard-fenced out at epoch 2!
+    let zombie = worker::call_tool(
+        &handler,
+        "files",
+        json!({ "worker_id": "neon2-linux", "action": "mark", "paths": ["src/other.rs"] }),
+    );
+    assert!(zombie.is_err());
+
+    // 6. Claude calls `my_task` -> atomically assumes the handoff, owns `t-hot` AND the file mark!
+    let assumed = worker::call_tool(&handler, "my_task", json!({ "worker_id": "opus2-linux" }))
+        .expect("claude my_task");
+    assert_eq!(assumed["task"]["id"], "t-hot");
+    assert_eq!(assumed["task"]["status"], "working");
+    assert_eq!(assumed["handoff"]["from_worker"], "neon2-linux");
+    assert_eq!(assumed["handoff"]["lease_epoch"], 2);
+    assert_eq!(assumed["handoff"]["unclean"], false);
+    assert_eq!(assumed["handoff"]["dirty_files"], json!(["src/parser.rs"]));
+    assert_eq!(
+        assumed["handoff"]["next_step"],
+        "Finish EOF test and cargo test"
+    );
+
+    let marks = db
+        .get_file_locks(None, Some("opus2-linux"), None)
+        .expect("locks");
+    assert_eq!(marks.len(), 1);
+    assert!(marks.contains_key("src/parser.rs"));
+
+    // 7. Force-swap back to Gemini when Claude hits hard quota wall (force=true -> unclean=true).
+    handler
+        .call_tool_sync(
+            "swap_worktree",
+            json!({
+                "from_worker": "opus2-linux",
+                "to_pool": "antigravity_gemini",
+                "reason": "Claude 429 quota wall",
+                "force": true
+            }),
+        )
+        .unwrap();
+
+    let gem_back = worker::call_tool(&handler, "my_task", json!({ "worker_id": "neon2-linux" }))
+        .expect("gemini back");
+    assert_eq!(gem_back["task"]["id"], "t-hot");
+    assert_eq!(gem_back["handoff"]["unclean"], true);
+    assert_eq!(gem_back["handoff"]["lease_epoch"], 3);
+    assert!(
+        gem_back["handoff"]["must_verify_disk"]
+            .as_str()
+            .unwrap()
+            .contains("UNCLEAN FORCED SWAP")
+    );
+}
+
+#[tokio::test]
+async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction() {
+    let (db, _notify, handler, ctx) = make_env();
+
+    handler
+        .call_tool(
+            "create",
+            json!({ "id": "t-pinned", "title": "Local dirty tree task" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // Seat A on vengeance claims `t-pinned`, and Seat B is standby on vengeance.
+    worker::call_tool(
+        &handler,
+        "my_task",
+        json!({
+            "worker_id": "gem-vengeance",
+            "worktree": "vengeance:/data/dv/slot1",
+            "pool": "antigravity_gemini",
+            "task_id": "t-pinned"
+        }),
+    )
+    .unwrap();
+    worker::call_tool(
+        &handler,
+        "my_task",
+        json!({
+            "worker_id": "claude-vengeance",
+            "worktree": "vengeance:/data/dv/slot1",
+            "pool": "claude"
+        }),
+    )
+    .unwrap();
+
+    // Seat A crashes and goes stale (10m ago); standby Seat B is ALSO idle for 10m.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id IN ('gem-vengeance', 'claude-vengeance')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let summary = db.cleanup_stale_workers(60, "pending").unwrap();
+    assert_eq!(summary.workers_evicted, 1);
+    assert_eq!(summary.tasks_released, 1);
+    assert!(
+        db.get_worker("claude-vengeance").unwrap().is_some(),
+        "parked standby seat must NOT be evicted when idle"
+    );
+
+    // Remote Mac worker calling claim_ready MUST NOT steal vengeance's worktree-pinned task!
+    let mac_res = worker::call_tool(
+        &handler,
+        "my_task",
+        json!({
+            "worker_id": "mac-worker",
+            "worktree": "davids-mac-studio:/Volumes/T7/dv/slot1",
+            "claim_ready": true
+        }),
+    )
+    .unwrap();
+    assert!(
+        mac_res["task"].is_null(),
+        "remote machine must not claim pinned task: {}",
+        mac_res
+    );
+
+    // Promote standby seat on the SAME worktree and verify it CAN claim `t-pinned`!
+    handler
+        .call_tool_sync(
+            "swap_worktree",
+            json!({
+                "worktree": "vengeance:/data/dv/slot1",
+                "to_worker": "claude-vengeance",
+                "force": true
+            }),
+        )
+        .unwrap();
+    let local_res = worker::call_tool(
+        &handler,
+        "my_task",
+        json!({ "worker_id": "claude-vengeance", "claim_ready": true }),
+    )
+    .unwrap();
+    assert_eq!(local_res["task"]["id"], "t-pinned");
+}
+
+#[tokio::test]
+async fn security_and_audit_regressions_covered() {
+    let (db, _notify, handler, ctx) = make_env();
+
+    // 1. Path traversal in custom task ID is rejected.
+    let bad_create = handler
+        .call_tool("create", json!({ "id": "../escape", "title": "Bad" }), &ctx)
+        .await;
+    assert!(bad_create.is_err());
+
+    // 2. attach(store_as_file=true) on non-existent traversal task_id fails BEFORE touching disk,
+    // and external host file oracle over HTTP is blocked.
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_secret = tmp.path().join("secret.txt");
+    std::fs::write(&outside_secret, "topsecret").unwrap();
+    let attach_oracle = handler.call_tool_sync(
+        "attach",
+        json!({
+            "task": "nonexistent",
+            "type": "note",
+            "file": outside_secret.to_string_lossy()
+        }),
+    );
+    assert!(attach_oracle.is_err());
+    assert!(
+        attach_oracle
+            .unwrap_err()
+            .to_string()
+            .contains("disabled over HTTP")
+    );
+
+    // 3. query blocks pragma_database_list via SQLite authorizer and handles non-ASCII invalid SQL without panicking.
+    let pragma_attempt = handler.call_tool_sync(
+        "query",
+        json!({ "sql": "SELECT * FROM pragma_database_list" }),
+    );
+    assert!(
+        pragma_attempt.is_err(),
+        "pragma_database_list must be denied"
+    );
+
+    let unicode_bad_sql =
+        handler.call_tool_sync("query", json!({ "sql": "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥 SELECT 1" }));
+    assert!(unicode_bad_sql.is_err());
+
+    // 4. Directives: escalating WIND_DOWN -> STAND_DOWN replaces WIND_DOWN, and sync_directives([]) emits CLEARED event.
+    let d_wind = db
+        .set_directive(&DirectiveInput {
+            target: "*".into(),
+            pool: "claude".into(),
+            action: "WIND_DOWN".into(),
+            reason: None,
+            until: None,
+            switch_to: None,
+        })
+        .unwrap()
+        .unwrap();
+    let _d_stand = db
+        .set_directive(&DirectiveInput {
+            target: "*".into(),
+            pool: "claude".into(),
+            action: "STAND_DOWN".into(),
+            reason: None,
+            until: None,
+            switch_to: None,
+        })
+        .unwrap()
+        .unwrap();
+    let active_claude = db.list_directives(None, Some("claude"), false).unwrap();
+    assert_eq!(active_claude.len(), 1);
+    assert_eq!(active_claude[0].action, "STAND_DOWN");
+
+    let cursor_before_clear = db.get_max_directive_id().unwrap();
+    assert!(cursor_before_clear > d_wind.id);
+    db.sync_directives(&[]).unwrap();
+
+    let clear_events = handler
+        .call_tool(
+            "wait_for_events",
+            json!({ "since_directive_id": cursor_before_clear, "timeout_s": 0 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let clear_json: Value = serde_json::from_str(&clear_events.into_string()).unwrap();
+    assert_eq!(clear_json["timed_out"], false, "clear_json={}", clear_json);
+    assert!(
+        clear_json["events"][0]
+            .as_str()
+            .unwrap()
+            .contains("directive CLEARED pool=claude")
+    );
+
+    // 5. wait_for_events(stale_timeout_s=0) clamps to >= 30s and does NOT evict live workers!
+    handler
+        .call_tool("connect", json!({ "worker_id": "live-worker" }), &ctx)
+        .await
+        .unwrap();
+    let _ = handler
+        .call_tool(
+            "wait_for_events",
+            json!({ "timeout_s": 0, "stale_timeout_s": 0 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.get_worker("live-worker").unwrap().is_some(),
+        "live worker must not be evicted by stale_timeout_s=0"
+    );
+
+    // 6. Read-only connection progress_handler aborts an unbounded recursive CTE cleanly.
+    let start = std::time::Instant::now();
+    let runaway = db.with_readonly_conn(Duration::from_millis(50), |conn| {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT COUNT(*) FROM r",
+        )?;
+        let _c: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(())
+    });
+    assert!(runaway.is_err(), "infinite CTE must be interrupted");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "progress_handler interrupt took {:?}",
+        start.elapsed()
+    );
+
+    // 7. connect(force=true) preserves worktree binding, pool, active lease, and claimed task.
+    handler
+        .call_tool(
+            "bind_worktree",
+            json!({
+                "worker_id": "neon-seat",
+                "worktree": "vengeance:/data/dv/force-test",
+                "pool": "antigravity_gemini",
+                "model_kind": "neon"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let created = handler
+        .call_tool(
+            "create",
+            json!({ "title": "Keep me across reconnect" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let created_val = match created {
+        task_graph_mcp::format::ToolResult::Json(v) => v,
+        task_graph_mcp::format::ToolResult::Raw(s) => serde_json::from_str(&s).unwrap(),
+    };
+    let tid = created_val["id"].as_str().unwrap().to_string();
+    handler
+        .call_tool(
+            "claim",
+            json!({ "worker_id": "neon-seat", "task": tid }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "neon-seat", "force": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_worker_pool("neon-seat").unwrap().as_deref(),
+        Some("antigravity_gemini")
+    );
+    let wts = db.list_worktrees(None, None).unwrap();
+    let wt = wts
+        .iter()
+        .find(|w| w.id == "vengeance:/data/dv/force-test")
+        .expect("worktree must exist");
+    assert_eq!(wt.active_worker_id.as_deref(), Some("neon-seat"));
+    let task = db.get_task(&tid).unwrap().unwrap();
+    assert_eq!(task.worker_id.as_deref(), Some("neon-seat"));
+}

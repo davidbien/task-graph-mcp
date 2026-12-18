@@ -85,16 +85,23 @@ pub struct Cli {
     pub stdio: bool,
 
     /// Start MCP server over Streamable HTTP at the given address (default: 127.0.0.1:31995).
-    /// Exposes `/mcp` (full), `/mcp/worker` (slim 4-tool), `/api/wait`, and `/health`.
+    /// Exposes `/mcp` (full), `/mcp/worker` (slim 4-tool context-saving profile sharing the same token),
+    /// `/api/wait`, `/api/directives`, and `/health`.
+    /// Non-loopback bind addresses require `--http-token` / `TASK_GRAPH_TOKEN` unless `--allow-unauthenticated-http` is set.
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = DEFAULT_HTTP_ADDR, global = true)]
     pub http: Option<String>,
 
-    /// Optional bearer token required in `Authorization: Bearer <token>` on `/mcp`, `/mcp/worker`, and `/api/wait`.
+    /// Bearer token required in `Authorization: Bearer <token>` on `/mcp`, `/mcp/worker`, `/api/wait`, and `/api/directives*`.
+    /// Required when binding `--http` to a non-loopback address unless `--allow-unauthenticated-http` is passed.
     /// Can also be supplied via the `TASK_GRAPH_TOKEN` environment variable.
     #[arg(long, value_name = "TOKEN", env = "TASK_GRAPH_TOKEN", global = true)]
     pub http_token: Option<String>,
 
-    /// Tool profile exposed over MCP: full (default) or worker (4 slim tools).
+    /// Explicitly allow binding `--http` to a non-loopback address without a bearer token (unsafe on untrusted networks).
+    #[arg(long, default_value_t = false, global = true)]
+    pub allow_unauthenticated_http: bool,
+
+    /// Tool profile exposed on `/mcp` (or stdio): full (default) or worker (4 slim tools for context savings; not an auth boundary).
     #[arg(long, value_enum, default_value_t = Profile::Full, global = true)]
     pub profile: Profile,
 

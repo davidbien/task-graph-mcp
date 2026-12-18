@@ -863,6 +863,7 @@ fn default_state_definitions() -> HashMap<String, StateDefinition> {
         StateDefinition {
             exits: vec![
                 "working".to_string(),
+                "assigned".to_string(),
                 "pending".to_string(),
                 "cancelled".to_string(),
             ],

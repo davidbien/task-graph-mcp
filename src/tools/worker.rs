@@ -1,14 +1,18 @@
 //! Slim 4-tool worker profile (`my_task`, `report`, `files`, `ask`).
 //!
-//! Designed to cut per-turn MCP tool-schema overhead from ~43 tools (~35 KB)
-//! down to 4 compact tools (~2 KB) for worker agents, while normalizing all
-//! caller-identity parameters to `worker_id` and reusing existing tool/DB logic.
+//! Designed to cut per-turn MCP tool-schema overhead from ~45 tools (~36 KB)
+//! down to 4 compact tools (<4 KB) for worker agents, while supporting shared-worktree
+//! lease fencing, atomic hot-hot AI handoffs, and directive piggybacking.
 
 use super::{
-    ToolHandler, claiming, files, get_bool, get_string, get_string_or_array, make_tool, tasks,
-    tracking,
+    ToolHandler, claiming, files, get_bool, get_string, get_string_array, get_string_or_array,
+    make_tool, tasks, tracking,
 };
+use crate::db::Database;
 use crate::db::tasks::ListTasksQuery;
+use crate::db::worktrees::{
+    BindWorktreeInput, HandoffReadyInput, WorkerLeasePosition, WorktreeHandoff,
+};
 use crate::error::ToolError;
 use crate::format::OutputFormat;
 use anyhow::Result;
@@ -17,7 +21,8 @@ use serde_json::{Map, Value, json};
 
 /// Concise server instructions sent in `InitializeResult` when `--profile worker` is active.
 pub const WORKER_INSTRUCTIONS: &str = "\
-Worker mode. Tools: my_task (get/claim assignment), report (update status/thought/commit), \
+Worker mode. Tools: my_task (bind worktree, get/claim assignment, or assume handoff), \
+report (update status/thought/commit or declare handoff_ready=true), \
 files (mark/unmark/list files), ask (attach question for coordinator).";
 
 /// Tool names exposed in the slim worker profile.
@@ -33,31 +38,36 @@ pub fn get_tools() -> Vec<Tool> {
     vec![
         make_tool(
             "my_task",
-            "Register/heartbeat and return your condensed assigned or claimed task.",
+            "Register/heartbeat (optionally binding a shared worktree & pool) and return your active task or incoming handoff.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
-                "task_id": { "type": "string", "description": "Optional specific task ID to fetch/claim." },
-                "claim_ready": { "type": "boolean", "description": "If true and no task is assigned, claim the next ready task." }
+                "task_id": { "type": "string", "description": "Optional task ID to fetch/claim." },
+                "claim_ready": { "type": "boolean", "description": "Claim next ready task if none assigned." },
+                "worktree": { "type": "string", "description": "Optional 'machine:/abs/path' worktree to bind." },
+                "pool": { "type": "string", "description": "Optional quota pool (e.g. claude, antigravity_gemini)." }
             }),
             vec!["worker_id"],
         ),
         make_tool(
             "report",
-            "Update task status/phase, send a heartbeat thought, and attach a commit hash or summary.",
+            "Update task status/phase/thought/commit, or set handoff_ready=true to yield your worktree atomically.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
-                "task_id": { "type": "string", "description": "Task ID to report on." },
-                "status": { "type": "string", "description": "New task status (e.g. working, completed, failed)." },
+                "task_id": { "type": "string", "description": "Task ID (optional when handoff_ready=true)." },
+                "status": { "type": "string", "description": "New status (e.g. working, completed, failed)." },
                 "phase": { "type": "string", "description": "Optional new phase." },
-                "thought": { "type": "string", "description": "Brief progress note (refreshes heartbeat)." },
-                "summary": { "type": "string", "description": "Transition reason or progress note attachment." },
-                "commit": { "type": "string", "description": "Optional git commit hash to attach." }
+                "thought": { "type": "string", "description": "Progress note (refreshes heartbeat)." },
+                "summary": { "type": "string", "description": "Reason, progress note, or handoff summary." },
+                "commit": { "type": "string", "description": "Optional git commit hash." },
+                "handoff_ready": { "type": "boolean", "description": "Set true when ready to hand off worktree." },
+                "dirty_files": { "type": "array", "items": { "type": "string" }, "description": "Optional dirty files for handoff." },
+                "next_step": { "type": "string", "description": "Optional next step for incoming AI." }
             }),
-            vec!["worker_id", "task_id"],
+            vec!["worker_id"],
         ),
         make_tool(
             "files",
-            "Mark, unmark, or list advisory file locks.",
+            "Mark, unmark, or list advisory/exclusive file locks.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
                 "action": { "type": "string", "enum": ["mark", "unmark", "list"], "description": "Operation to perform." },
@@ -81,63 +91,152 @@ pub fn get_tools() -> Vec<Tool> {
     ]
 }
 
-/// Dispatch one of the 4 slim worker tools, piggybacking any active directives
-/// matching the worker (omitted when none are active so normal calls cost 0 extra tokens).
+/// Collect compact piggyback directives and any pending hot-swap notice for `worker_id`.
+pub(crate) fn collect_piggyback_for_worker(
+    db: &Database,
+    worker_id: &str,
+) -> (Vec<Value>, Option<Value>) {
+    let pool = db.get_worker_pool(worker_id).ok().flatten();
+    let directives = db
+        .list_directives(Some(worker_id), pool.as_deref(), false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| {
+            let mut m = Map::new();
+            m.insert("action".into(), Value::String(d.action));
+            m.insert("pool".into(), Value::String(d.pool));
+            if let Some(r) = d.reason {
+                m.insert("reason".into(), Value::String(r));
+            }
+            if let Some(u) = d.until {
+                m.insert("until".into(), Value::String(u));
+            }
+            if let Some(to) = d.switch_to {
+                m.insert("to".into(), Value::String(to));
+            }
+            Value::Object(m)
+        })
+        .collect::<Vec<_>>();
+
+    let handoff_notice = match db.get_worker_lease_position(worker_id) {
+        Ok(WorkerLeasePosition::Active {
+            pending_handoff: Some(notice),
+            ..
+        }) => serde_json::to_value(notice).ok(),
+        _ => None,
+    };
+
+    (directives, handoff_notice)
+}
+
+/// Inject active directives and pending handoff notice onto a JSON response object (0 extra tokens when empty).
+pub(crate) fn attach_piggyback_to_json(db: &Database, worker_id: &str, out: &mut Value) {
+    let (directives, handoff_notice) = collect_piggyback_for_worker(db, worker_id);
+    if let Some(obj) = out.as_object_mut() {
+        if !directives.is_empty() {
+            obj.insert("directives".into(), Value::Array(directives));
+        }
+        if let Some(notice) = handoff_notice
+            && !obj.contains_key("handoff_completed")
+        {
+            obj.insert("handoff_requested".into(), notice);
+        }
+    }
+}
+
+fn enrich_error_with_piggyback(
+    db: &Database,
+    worker_id: Option<&str>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let Some(wid) = worker_id else {
+        return err;
+    };
+    let (directives, handoff_notice) = collect_piggyback_for_worker(db, wid);
+    if directives.is_empty() && handoff_notice.is_none() {
+        return err;
+    }
+    let mut tool_err = match err.downcast::<ToolError>() {
+        Ok(te) => te,
+        Err(other) => ToolError::internal(other),
+    };
+    tool_err = tool_err.with_directives(directives);
+    if let Some(notice) = handoff_notice {
+        tool_err = tool_err.with_handoff_requested(notice);
+    }
+    tool_err.into()
+}
+
+/// Dispatch one of the 4 slim worker tools, piggybacking active directives and
+/// hot-swap notices onto both successful and error responses.
 pub fn call_tool(handler: &ToolHandler, name: &str, args: Value) -> Result<Value> {
     let worker_id = get_string(&args, "worker_id");
-    let mut out = match name {
-        "my_task" => my_task(handler, args)?,
-        "report" => report(handler, args)?,
-        "files" => worker_files(handler, args)?,
-        "ask" => ask(handler, args)?,
+    let raw_result = match name {
+        "my_task" => my_task(handler, args),
+        "report" => report(handler, args),
+        "files" => worker_files(handler, args),
+        "ask" => ask(handler, args),
         _ => return Err(ToolError::unknown_tool(name).into()),
     };
 
-    if let Some(wid) = worker_id
-        && let Ok(dirs) = handler.db.list_directives(Some(&wid), None, false)
-        && !dirs.is_empty()
-        && let Some(obj) = out.as_object_mut()
-    {
-        let compact: Vec<Value> = dirs
-            .into_iter()
-            .map(|d| {
-                let mut m = Map::new();
-                m.insert("action".into(), Value::String(d.action));
-                m.insert("pool".into(), Value::String(d.pool));
-                if let Some(r) = d.reason {
-                    m.insert("reason".into(), Value::String(r));
-                }
-                if let Some(u) = d.until {
-                    m.insert("until".into(), Value::String(u));
-                }
-                if let Some(to) = d.switch_to {
-                    m.insert("to".into(), Value::String(to));
-                }
-                Value::Object(m)
-            })
-            .collect();
-        obj.insert("directives".into(), Value::Array(compact));
+    match raw_result {
+        Ok(mut out) => {
+            if let Some(ref wid) = worker_id {
+                attach_piggyback_to_json(&handler.db, wid, &mut out);
+            }
+            Ok(out)
+        }
+        Err(err) => Err(enrich_error_with_piggyback(
+            &handler.db,
+            worker_id.as_deref(),
+            err,
+        )),
     }
-
-    Ok(out)
 }
 
-/// Ensure `worker_id` is registered and its heartbeat is fresh.
-fn ensure_worker(handler: &ToolHandler, worker_id: &str) -> Result<()> {
-    if handler.db.get_worker(worker_id)?.is_none() {
-        handler.db.register_worker(
-            Some(worker_id.to_string()),
-            Vec::new(),
-            false,
-            &handler.config.ids,
-            None,
-            Vec::new(),
-            None,
-        )?;
-    } else {
-        let _ = handler.db.heartbeat(worker_id, &handler.config.states)?;
-    }
+/// Atomically ensure `worker_id` is registered and its heartbeat is fresh.
+fn ensure_worker(handler: &ToolHandler, worker_id: &str, pool: Option<&str>) -> Result<()> {
+    handler
+        .db
+        .ensure_worker_registered(worker_id, pool)
+        .map_err(|e| ToolError::invalid_value("worker_id", &e.to_string()))?;
     Ok(())
+}
+
+/// Format an assumed `WorktreeHandoff` into a compact takeover package for `my_task`.
+fn format_assumed_handoff(h: &WorktreeHandoff) -> Value {
+    let verify_msg = if h.unclean {
+        "UNCLEAN FORCED SWAP: Outgoing AI did not acknowledge handoff. Check for stray build/test processes in this worktree, run `git status --short` and `git diff --stat`, and re-read modified files before editing."
+    } else {
+        "Worktree changed while you were parked. Run `git status --short`, `git log -n 3 --oneline`, and re-read modified files before editing."
+    };
+    let mut m = Map::new();
+    m.insert("worktree_id".into(), json!(h.worktree_id));
+    m.insert("lease_epoch".into(), json!(h.lease_epoch));
+    m.insert("unclean".into(), json!(h.unclean));
+    if let Some(ref fw) = h.from_worker_id {
+        m.insert("from_worker".into(), json!(fw));
+    }
+    if !h.task_ids.is_empty() {
+        m.insert("transferred_tasks".into(), json!(h.task_ids));
+    }
+    if let Some(ref note) = h.note {
+        m.insert("note".into(), json!(note));
+    }
+    if let Some(ref commit) = h.head_commit {
+        m.insert("head_commit".into(), json!(commit));
+    }
+    if let Some(ref files) = h.dirty_files {
+        m.insert("dirty_files".into(), json!(files));
+    }
+    if let Some(ref next) = h.next_step {
+        m.insert("next_step".into(), json!(next));
+    }
+    if let Some(ref reason) = h.reason {
+        m.insert("reason".into(), json!(reason));
+    }
+    m.insert("must_verify_disk".into(), Value::String(verify_msg.into()));
+    Value::Object(m)
 }
 
 fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
@@ -145,14 +244,62 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
         get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
     let requested_id = get_string(&args, "task_id");
     let claim_ready = get_bool(&args, "claim_ready").unwrap_or(false);
+    let worktree_arg = get_string(&args, "worktree");
+    let pool_arg = get_string(&args, "pool");
 
-    ensure_worker(handler, &worker_id)?;
+    if let Some(wt_spec) = worktree_arg {
+        handler.db.bind_worktree(&BindWorktreeInput {
+            worker_id: worker_id.clone(),
+            worktree: Some(wt_spec),
+            machine: None,
+            path: None,
+            project: None,
+            pool: pool_arg,
+            model_kind: None,
+            make_active: None,
+        })?;
+    } else {
+        ensure_worker(handler, &worker_id, pool_arg.as_deref())?;
+    }
+
+    // Check if this seat is currently parked on standby for a shared worktree
+    if let WorkerLeasePosition::Standby {
+        worktree_id,
+        active_worker_id,
+        lease_epoch,
+    } = handler.db.get_worker_lease_position(&worker_id)?
+    {
+        if requested_id.is_some() || claim_ready {
+            return Err(ToolError::worktree_not_active(
+                &worktree_id,
+                active_worker_id.as_deref(),
+                lease_epoch,
+            )
+            .into());
+        }
+        return Ok(json!({
+            "task": Value::Null,
+            "worktree_status": "standby",
+            "worktree": worktree_id,
+            "active_holder": active_worker_id,
+            "lease_epoch": lease_epoch,
+            "message": "Seat is parked on standby for this worktree; do not edit files — arm waiter until swapped in."
+        }));
+    }
+
+    // If this seat was just swapped in as active holder, atomically mark the handoff assumed
+    let assumed_handoff = handler.db.assume_pending_handoff(&worker_id)?;
+
     let workflow = handler.get_workflow_for_worker(&worker_id);
-
     let mut chosen_id: Option<String> = None;
 
     if let Some(tid) = requested_id {
         if let Some(task) = handler.db.get_task(&tid)? {
+            if let Some(ref owner) = task.worker_id
+                && owner != &worker_id
+            {
+                return Err(ToolError::already_claimed(&tid, owner).into());
+            }
             let needs_claim = task.worker_id.is_none()
                 || (task.worker_id.as_deref() == Some(worker_id.as_str())
                     && task.status == "assigned");
@@ -169,18 +316,19 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
             return Err(ToolError::task_not_found(&tid).into());
         }
     } else {
+        // Query all tasks currently owned by `worker_id` (no 20-row cap before non-terminal filtering)
         let owned = handler.db.list_tasks(ListTasksQuery {
             status: None,
             phase: None,
             owner: Some(&worker_id),
             parent_id: None,
-            limit: Some(20),
+            limit: None,
             offset: 0,
             sort_by: Some("updated_at"),
             sort_order: Some("desc"),
         })?;
 
-        // Prefer active (non-terminal) tasks owned by this worker.
+        // Prefer active (non-terminal, non-assigned) tasks owned by this worker, then assigned.
         let active = owned
             .iter()
             .find(|t| !handler.config.states.is_terminal_state(&t.status) && t.status != "assigned")
@@ -201,150 +349,285 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
             }
             chosen_id = Some(task.id.clone());
         } else if claim_ready {
+            // Filter ready tasks qualified for `worker_id` (tags + worktree pinning) and retry across candidates on claim races
             let listed = tasks::list_tasks(
                 &handler.db,
                 &handler.config.states,
                 &handler.config.deps,
                 OutputFormat::Json,
-                json!({ "ready": true, "limit": 1, "format": "json" }),
+                json!({ "ready": true, "agent": worker_id, "limit": 20, "format": "json" }),
             )?;
             let parsed: Value = serde_json::from_str(&listed.into_string()).unwrap_or(Value::Null);
-            let next_id = parsed
+            let candidates: Vec<String> = parsed
                 .get("tasks")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|t| t.get("id"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            if let Some(tid) = next_id {
-                claiming::claim(
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut last_err: Option<anyhow::Error> = None;
+            for tid in candidates {
+                match claiming::claim(
                     &handler.db,
                     &handler.config,
                     &workflow,
                     json!({ "worker_id": worker_id, "task": tid }),
-                )?;
-                chosen_id = Some(tid);
+                ) {
+                    Ok(_) => {
+                        chosen_id = Some(tid);
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        // Continue trying next ready candidate on concurrent claim races
+                        if e.to_string().contains("already claimed") {
+                            last_err = Some(e);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if chosen_id.is_none()
+                && let Some(e) = last_err
+            {
+                return Err(e);
             }
         }
     }
 
-    let Some(tid) = chosen_id else {
-        return Ok(json!({ "task": Value::Null, "message": "No task assigned." }));
+    let mut out = if let Some(tid) = chosen_id {
+        let task = handler
+            .db
+            .get_task(&tid)?
+            .ok_or_else(|| ToolError::task_not_found(&tid))?;
+
+        let attachments: Vec<Value> = handler
+            .db
+            .get_attachments_full(&tid, true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.file_path.is_none())
+            .map(|a| {
+                json!({
+                    "type": a.attachment_type,
+                    "name": a.name,
+                    "content": a.content
+                })
+            })
+            .collect();
+
+        json!({
+            "task": {
+                "id": task.id,
+                "title": task.title,
+                "status": task.status,
+                "phase": task.phase,
+                "description": task.description,
+                "attachments": attachments
+            }
+        })
+    } else {
+        json!({ "task": Value::Null, "message": "No task assigned." })
     };
 
+    if let Some(ref h) = assumed_handoff
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("handoff".into(), format_assumed_handoff(h));
+    }
+
+    Ok(out)
+}
+
+fn verify_worker_can_mutate_task(
+    handler: &ToolHandler,
+    worker_id: &str,
+    task_id: &str,
+) -> Result<crate::types::Task> {
     let task = handler
         .db
-        .get_task(&tid)?
-        .ok_or_else(|| ToolError::task_not_found(&tid))?;
-
-    let attachments: Vec<Value> = handler
-        .db
-        .get_attachments_full(&tid, true)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| a.file_path.is_none())
-        .map(|a| {
-            json!({
-                "type": a.attachment_type,
-                "name": a.name,
-                "content": a.content
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "task": {
-            "id": task.id,
-            "title": task.title,
-            "status": task.status,
-            "phase": task.phase,
-            "description": task.description,
-            "attachments": attachments
-        }
-    }))
+        .get_task(task_id)?
+        .ok_or_else(|| ToolError::task_not_found(task_id))?;
+    if let Some(ref owner) = task.worker_id
+        && owner != worker_id
+    {
+        return Err(ToolError::not_owner(task_id, worker_id).into());
+    }
+    Ok(task)
 }
 
 fn report(handler: &ToolHandler, args: Value) -> Result<Value> {
     let worker_id =
         get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
-    let task_id =
-        get_string(&args, "task_id").ok_or_else(|| ToolError::missing_field("task_id"))?;
+    let task_id = get_string(&args, "task_id");
     let status = get_string(&args, "status");
     let phase = get_string(&args, "phase");
     let thought = get_string(&args, "thought");
     let summary = get_string(&args, "summary");
     let commit = get_string(&args, "commit");
+    let handoff_ready = get_bool(&args, "handoff_ready").unwrap_or(false);
+    let dirty_files = get_string_array(&args, "dirty_files");
+    let next_step = get_string(&args, "next_step");
 
-    ensure_worker(handler, &worker_id)?;
+    ensure_worker(handler, &worker_id, None)?;
+    // Enforce worktree write fence before touching tasks or attachments
+    let _ = handler.db.check_worker_write_fence(&worker_id)?;
+
+    if task_id.is_none() && !handoff_ready {
+        return Err(ToolError::missing_field("task_id").into());
+    }
 
     let mut attached: Vec<&str> = Vec::new();
+    let mut current_status = String::new();
 
-    if let Some(ref c) = commit {
-        handler.db.add_attachment(
-            &task_id,
-            "commit".to_string(),
-            "commit".to_string(),
-            c.clone(),
-            None,
-            None,
-        )?;
-        attached.push("commit");
+    if let Some(ref tid) = task_id {
+        // Validate task existence & ownership BEFORE writing any attachments or thoughts
+        let existing_task = verify_worker_can_mutate_task(handler, &worker_id, tid)?;
+        current_status = existing_task.status;
+
+        if let Some(ref th) = thought {
+            tracking::thinking(
+                &handler.db,
+                &handler.config.states,
+                json!({ "agent": worker_id, "thought": th, "tasks": [tid] }),
+            )?;
+        }
+
+        // Perform state/phase transition BEFORE adding commit attachment so failed gates/transitions
+        // never leave orphan duplicate attachments behind (unless an exit gate explicitly requires 'commit').
+        if status.is_some() || phase.is_some() {
+            if let Some(ref c) = commit {
+                // Validate state/transition legality before attaching commit
+                let workflow = handler.get_workflow_for_worker(&worker_id);
+                let wf_states: crate::config::StatesConfig = workflow.as_ref().into();
+                if let Some(ref s) = status {
+                    if !wf_states.is_valid_state(s) {
+                        return Err(ToolError::invalid_value(
+                            "status",
+                            &format!("Invalid status '{}'", s),
+                        )
+                        .into());
+                    }
+                    if current_status != *s && !wf_states.is_valid_transition(&current_status, s) {
+                        return Err(ToolError::invalid_value(
+                            "status",
+                            &format!("Invalid transition from '{}' to '{}'", current_status, s),
+                        )
+                        .into());
+                    }
+                }
+                if handler
+                    .db
+                    .get_latest_attachment_content(tid, "commit")?
+                    .as_deref()
+                    != Some(c.as_str())
+                {
+                    handler.db.add_attachment(
+                        tid,
+                        "commit".to_string(),
+                        "commit".to_string(),
+                        c.clone(),
+                        None,
+                        None,
+                    )?;
+                }
+                attached.push("commit");
+            }
+
+            let workflow = handler.get_workflow_for_worker(&worker_id);
+            let mut update_args = Map::new();
+            update_args.insert("worker_id".into(), Value::String(worker_id.clone()));
+            update_args.insert("task".into(), Value::String(tid.clone()));
+            if let Some(ref s) = status {
+                update_args.insert("status".into(), Value::String(s.clone()));
+            }
+            if let Some(ref p) = phase {
+                update_args.insert("phase".into(), Value::String(p.clone()));
+            }
+            if let Some(ref r) = summary {
+                update_args.insert("reason".into(), Value::String(r.clone()));
+            }
+            tasks::update(
+                tasks::UpdateOptions {
+                    db: &handler.db,
+                    config: &handler.config,
+                    workflows: &workflow,
+                },
+                Value::Object(update_args),
+            )?;
+        } else {
+            if let Some(ref c) = commit {
+                if handler
+                    .db
+                    .get_latest_attachment_content(tid, "commit")?
+                    .as_deref()
+                    != Some(c.as_str())
+                {
+                    handler.db.add_attachment(
+                        tid,
+                        "commit".to_string(),
+                        "commit".to_string(),
+                        c.clone(),
+                        None,
+                        None,
+                    )?;
+                }
+                attached.push("commit");
+            }
+            if let Some(ref sum) = summary {
+                handler.db.add_attachment(
+                    tid,
+                    "note".to_string(),
+                    if handoff_ready {
+                        "handoff".to_string()
+                    } else {
+                        "progress".to_string()
+                    },
+                    sum.clone(),
+                    None,
+                    None,
+                )?;
+                attached.push("note");
+            }
+        }
+
+        if let Some(updated) = handler.db.get_task(tid)? {
+            current_status = updated.status;
+        }
     }
 
-    if let Some(ref th) = thought {
-        tracking::thinking(
-            &handler.db,
-            &handler.config.states,
-            json!({ "agent": worker_id, "thought": th, "tasks": [task_id] }),
-        )?;
-    }
-
-    if status.is_some() || phase.is_some() {
-        let workflow = handler.get_workflow_for_worker(&worker_id);
-        let mut update_args = Map::new();
-        update_args.insert("worker_id".into(), Value::String(worker_id.clone()));
-        update_args.insert("task".into(), Value::String(task_id.clone()));
-        if let Some(ref s) = status {
-            update_args.insert("status".into(), Value::String(s.clone()));
-        }
-        if let Some(ref p) = phase {
-            update_args.insert("phase".into(), Value::String(p.clone()));
-        }
-        if let Some(ref r) = summary {
-            update_args.insert("reason".into(), Value::String(r.clone()));
-        }
-        tasks::update(
-            tasks::UpdateOptions {
-                db: &handler.db,
-                config: &handler.config,
-                workflows: &workflow,
-            },
-            Value::Object(update_args),
-        )?;
-    } else if let Some(ref sum) = summary {
-        handler.db.add_attachment(
-            &task_id,
-            "note".to_string(),
-            "progress".to_string(),
-            sum.clone(),
-            None,
-            None,
-        )?;
-        attached.push("note");
-    }
-
-    let current_status = handler
-        .db
-        .get_task(&task_id)?
-        .map(|t| t.status)
-        .unwrap_or_default();
-
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
-        "task_id": task_id,
-        "status": current_status,
         "attached": attached
-    }))
+    });
+    if let Some(tid) = task_id {
+        out["task_id"] = Value::String(tid);
+        out["status"] = Value::String(current_status);
+    }
+
+    if handoff_ready {
+        let handoff = handler.db.complete_worktree_handoff(&HandoffReadyInput {
+            worker_id: worker_id.clone(),
+            note: summary,
+            head_commit: commit,
+            dirty_files,
+            next_step,
+        })?;
+        out["handoff_completed"] = json!({
+            "handoff_id": handoff.id,
+            "worktree_id": handoff.worktree_id,
+            "to_worker": handoff.to_worker_id,
+            "lease_epoch": handoff.lease_epoch,
+            "transferred_tasks": handoff.task_ids,
+            "instruction": "Worktree lease transferred. Do not edit files; arm your waiter now."
+        });
+    }
+
+    Ok(out)
 }
 
 fn worker_files(handler: &ToolHandler, args: Value) -> Result<Value> {
@@ -355,10 +638,11 @@ fn worker_files(handler: &ToolHandler, args: Value) -> Result<Value> {
     let task_id = get_string(&args, "task_id");
     let reason = get_string(&args, "reason");
 
-    ensure_worker(handler, &worker_id)?;
+    ensure_worker(handler, &worker_id, None)?;
 
     match action.as_str() {
         "mark" => {
+            let _ = handler.db.check_worker_write_fence(&worker_id)?;
             let paths = paths.ok_or_else(|| ToolError::missing_field("paths"))?;
             let mut m = Map::new();
             m.insert("agent".into(), Value::String(worker_id));
@@ -372,6 +656,7 @@ fn worker_files(handler: &ToolHandler, args: Value) -> Result<Value> {
             files::mark_file(&handler.db, Value::Object(m))
         }
         "unmark" => {
+            let _ = handler.db.check_worker_write_fence(&worker_id)?;
             let mut m = Map::new();
             m.insert("agent".into(), Value::String(worker_id));
             m.insert(
@@ -389,11 +674,16 @@ fn worker_files(handler: &ToolHandler, args: Value) -> Result<Value> {
         "list" => {
             let mut m = Map::new();
             m.insert("format".into(), Value::String("json".into()));
+            let has_paths = paths.is_some();
+            let has_task = task_id.is_some();
             if let Some(p) = paths {
                 m.insert("files".into(), json!(p));
             }
             if let Some(t) = task_id {
                 m.insert("task".into(), Value::String(t));
+            }
+            if !has_paths && !has_task {
+                m.insert("agent".into(), Value::String(worker_id));
             }
             let res = files::list_marks(&handler.db, OutputFormat::Json, Value::Object(m))?;
             Ok(serde_json::from_str(&res.into_string()).unwrap_or(Value::Null))
@@ -411,7 +701,9 @@ fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         get_string(&args, "question").ok_or_else(|| ToolError::missing_field("question"))?;
     let target_status = get_string(&args, "status").unwrap_or_else(|| "consult".to_string());
 
-    ensure_worker(handler, &worker_id)?;
+    ensure_worker(handler, &worker_id, None)?;
+    let _ = handler.db.check_worker_write_fence(&worker_id)?;
+    let _ = verify_worker_can_mutate_task(handler, &worker_id, &task_id)?;
 
     handler.db.add_attachment(
         &task_id,
@@ -442,6 +734,10 @@ fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
             }),
         )?;
     } else {
+        // Still record a `task_sequence` question event so `wait_for_events` wakes the coordinator
+        let _ = handler
+            .db
+            .record_question_event(&task_id, &worker_id, &question);
         note = Some(format!(
             "Question attached; state '{}' is not defined in the active workflow.",
             target_status

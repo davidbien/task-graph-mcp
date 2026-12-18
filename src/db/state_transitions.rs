@@ -470,6 +470,26 @@ impl Database {
         })
     }
 
+    /// Record a question audit event in `task_sequence` when a worker calls `ask`
+    /// under a workflow that does not define a dedicated `consult` status.
+    pub fn record_question_event(
+        &self,
+        task_id: &str,
+        worker_id: &str,
+        question: &str,
+    ) -> Result<i64> {
+        let now = now_ms();
+        let reason = format!("question: {}", question);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO task_sequence (task_id, worker_id, status, phase, reason, timestamp)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
+                params![task_id, worker_id, reason, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
     /// Return the most recent non-null `worker_id` recorded for `task_id` before `before_id`.
     /// Useful when a terminal transition clears `new_owner` to `NULL` in `task_sequence`.
     pub fn get_previous_worker_for_task(
