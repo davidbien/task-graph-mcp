@@ -164,6 +164,13 @@
             background-color: var(--bg-tertiary);
         }
 
+        /* The table is wide: the page takes the window's width, and the card scrolls rather than overflows */
+        main { max-width: none; }
+        #workers-list { overflow-x: auto; }
+        #workers-list th, #workers-list td { padding: 0.6rem 0.5rem; }
+        #workers-list .worker-status, #workers-list td:nth-child(6) { white-space: nowrap; }
+        #workers-list td:nth-child(5) { min-width: 16rem; }
+
         /* Sortable headers: a click sorts by the column, a second click reverses */
         th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
         th.sortable:hover { color: var(--text-primary); }
