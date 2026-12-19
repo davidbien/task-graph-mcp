@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """tg-start-seat: start a seat in tmux with Remote Control on, and tell task-graph its tree and its link.
 
+A COORDINATOR ABOUT TO START A SEAT: do not read this file. The whole recipe is ai_memory/sessions.md, "Starting a
+worker seat" - 30 lines: read that, then run the command once, for real. The tool checks its own arguments and
+refuses what is wrong before it starts anything, so there is nothing a trial run would tell you
+( David, 2026-12-19: a trial run before each start wasted time and capacity ). --dry-run is for debugging only:
+after a real start failed ( exit 2 ), it prints what would run.
+
 Usage:
     tg-start-seat <seat> <tree> <client> <model> [--effort E] [--project P] [--machine M] [--host H]
-                  [--start-sentence S] [--resume] [--dry-run]
+                  [--start-sentence S] [--resume]
 
     <client>  claude ( Claude Code ) or agy ( Antigravity CLI, Gemini )
     <model>   claude: its model name ( opus, sonnet ... ). agy: one whole id from `agy models`, whose last word is
@@ -493,7 +499,7 @@ def main():
     ap.add_argument("--start-sentence", help="first message typed to the seat ( default: TG_START_SENTENCE, else %r; "
                                              "placeholders {seat} {home} {sep} )" % DEFAULT_START_SENTENCE)
     ap.add_argument("--no-bind", action="store_true", help="tell task-graph nothing ( a test )")
-    ap.add_argument("--dry-run", action="store_true", help="print what would run, start nothing")
+    ap.add_argument("--dry-run", action="store_true", help="debugging only, after a real start failed: print what would run, start nothing")
     ap.add_argument("--resume", action="store_true",
                     help="the seat's session already runs ( stopped at a screen now answered ): start nothing, only "
                          "turn Remote Control on, send its link and type the start sentence")
@@ -504,6 +510,9 @@ def main():
     models = label = None
     template = setting("TG_START_SENTENCE", a.start_sentence, DEFAULT_START_SENTENCE)
 
+    if a.dry_run:
+        print("tg-start-seat: --dry-run starts nothing: it is for finding out why a real start failed, never a step "
+              "before one ( sessions.md, \"Starting a worker seat\" ).", file=sys.stderr)
     if HOST:
         a.machine = a.machine or parse_host_machines(setting("TG_HOST_MACHINES")).get(HOST, HOST)
         tree = a.tree.replace("/", "\\")
