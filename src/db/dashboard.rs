@@ -1555,3 +1555,84 @@ pub struct DependencyGraphStats {
     pub follows_count: i64,
     pub contains_count: i64,
 }
+
+impl Database {
+    /// Every seat as one list ( `GET /api/seats` ): the worker, its tree's project, machine and path, the model and
+    /// effort it runs, its current task ( working before assigned ), that task's latest grade, and whether it is
+    /// down; with each registered project's coordinator. The one list a coordinator or a monitor reads seats from.
+    pub fn seats_json(&self, now_ms: i64) -> Result<serde_json::Value> {
+        use serde_json::json;
+        self.with_conn(|conn| {
+            let mut projects = Vec::new();
+            let mut coordinators: HashMap<String, String> = HashMap::new();
+            {
+                let mut stmt = conn.prepare("SELECT key, coordinator, note FROM projects ORDER BY key")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+                })?;
+                for r in rows {
+                    let (key, coordinator, note) = r?;
+                    if let Some(c) = &coordinator {
+                        coordinators.insert(c.clone(), key.clone());
+                    }
+                    projects.push(json!({ "project": key, "coordinator": coordinator, "note": note }));
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT w.id, wt.project, wt.machine, wt.path, w.model_kind, w.effort, w.pool, w.last_heartbeat,
+                        t.id, t.title, t.status, g.effort, g.class
+                 FROM workers w
+                 LEFT JOIN worktrees wt ON wt.id = w.worktree_id
+                 LEFT JOIN ( SELECT worker_id, id, title, status,
+                                    ROW_NUMBER() OVER ( PARTITION BY worker_id
+                                        ORDER BY CASE status WHEN 'working' THEN 0 ELSE 1 END, updated_at DESC ) AS rn
+                             FROM tasks
+                             WHERE worker_id IS NOT NULL AND status IN ('working', 'assigned') AND deleted_at IS NULL
+                           ) t ON t.worker_id = w.id AND t.rn = 1
+                 LEFT JOIN task_grades g ON g.id = ( SELECT MAX(id) FROM task_grades WHERE task_id = t.id )
+                 ORDER BY w.id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                ))
+            })?;
+            let mut seats = Vec::new();
+            for r in rows {
+                let (id, project, machine, tree, model, effort, pool, hb, task, title, status, wanted, class) = r?;
+                let coordinates = coordinators.get(&id).cloned();
+                let project = project.or_else(|| coordinates.clone());
+                seats.push(json!({
+                    "worker": id,
+                    "project": project,
+                    "role": if coordinates.is_some() { "coordinator" } else { "worker" },
+                    "machine": machine,
+                    "tree": tree,
+                    "model": model,
+                    "effort": effort,
+                    "pool": pool,
+                    "task": task,
+                    "task_title": title,
+                    "task_status": status,
+                    "wanted_effort": wanted,
+                    "class": class,
+                    "heartbeat_age_ms": now_ms - hb,
+                    "down": now_ms - hb > crate::types::SEAT_DOWN_AFTER_MS,
+                }));
+            }
+            Ok(json!({ "projects": projects, "seats": seats }))
+        })
+    }
+}

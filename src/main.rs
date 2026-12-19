@@ -1753,6 +1753,28 @@ async fn api_post_notice(
     }
 }
 
+/// `GET /api/seats`: every seat, its tree, model, effort, task and that task's grade, and each project's
+/// coordinator ( `Database::seats_json` ).
+async fn api_list_seats(State(server): State<TaskGraphServer>) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let res = tokio::task::spawn_blocking(move || db.seats_json(now))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r);
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct WorktreesQuery {
     machine: Option<String>,
@@ -2245,6 +2267,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
             "/api/worktrees",
             get(api_list_worktrees).post(api_bind_worktree),
         )
+        .route("/api/seats", get(api_list_seats))
         .route("/api/worktrees/swap", post(api_swap_worktree))
         .route("/api/worktrees/handoff", post(api_handoff_ready))
         .route("/api/worktrees/assume", post(api_assume_handoff))
@@ -3028,6 +3051,27 @@ mod http_tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["updated"], json!([]));
         assert_eq!(parsed["unchanged"], json!(["gem-1", "opus-1"]));
+
+        // Seats: one list - auth, each seat's tree, model and effort, a down flag.
+        let (st_unauth, _, _) = raw_http(addr, "GET", "/api/seats", &[], "").await;
+        assert_eq!(st_unauth, 401);
+        let (st, _, body) = raw_http(addr, "GET", "/api/seats", auth, "").await;
+        assert_eq!(st, 200, "seats body={}", body);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let gem = parsed["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["worker"] == "gem-1")
+            .expect("gem-1 listed")
+            .clone();
+        assert_eq!(gem["machine"], "buildbox");
+        assert_eq!(gem["tree"], "/srv/dv/slot1");
+        assert_eq!(gem["model"], "gemini-4-neon");
+        assert_eq!(gem["effort"], "high");
+        assert_eq!(gem["role"], "worker");
+        assert_eq!(gem["down"], json!(false));
+        assert!(parsed["projects"].is_array());
 
         // Notices: a known seat gets one, an unknown name none; its wait sees it, another seat's does not.
         let (st, _, body) = raw_http(addr, "GET", "/api/wait?timeout_s=0", auth, "").await;
