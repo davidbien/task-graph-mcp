@@ -32,7 +32,7 @@ const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 600;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const DEFAULT_STALE_TIMEOUT_S: i64 = 300;
+const DEFAULT_STALE_TIMEOUT_S: i64 = crate::types::SEAT_DROP_AFTER_S;
 const MIN_STALE_TIMEOUT_S: i64 = 30;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -205,7 +205,7 @@ pub fn get_tools() -> Vec<Tool> {
             },
             "stale_timeout_s": {
                 "type": "integer",
-                "description": "Heartbeat timeout in seconds for stale-worker eviction checks (default 300, min 30)."
+                "description": "Heartbeat timeout in seconds for stale-worker eviction checks (default 1800, min 30)."
             },
             "include_phases": {
                 "type": "boolean",
@@ -352,6 +352,39 @@ pub async fn wait_for_events_cancellable(
     }
 }
 
+/// A wait's seat is not registered ( V021 ): bring it back from `seat_memory` and say so, or, for a seat that once
+/// joined and is not remembered, say loudly that it must connect. A name that never joined stays silent.
+fn seat_not_registered_line(db: &Database, wid: &str) -> Option<String> {
+    use crate::db::agents::SeatRevival;
+    let hm = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+            .unwrap_or_else(|| "?".into())
+    };
+    match db.revive_seat(wid) {
+        Ok(SeatRevival::Revived {
+            last_heartbeat,
+            dropped_at,
+            held,
+        }) => Some(format!(
+            "[seat] {wid} had been dropped at {} ( no heartbeat since {} ): this wait registered it again, its tags \
+             kept; tasks it held were released, so claim again what you were working on{}",
+            hm(dropped_at),
+            hm(last_heartbeat),
+            if held > 0 {
+                format!("; {held} notice(s) held for it follow")
+            } else {
+                String::new()
+            }
+        )),
+        Ok(SeatRevival::Unknown) if db.seat_ever_joined(wid).unwrap_or(false) => Some(format!(
+            "[seat] {wid} is NOT CONNECTED and the server does not remember it: its notices are held and it is dealt \
+             nothing. connect(worker_id=\"{wid}\", force=true, tags=[...]) now"
+        )),
+        _ => None,
+    }
+}
+
 fn collect_events(
     db: &Database,
     mut cursor: i64,
@@ -360,9 +393,13 @@ fn collect_events(
     opts: &WaitOptions,
     do_stale_check: bool,
 ) -> Result<(i64, i64, i64, Vec<String>)> {
+    // Said by the wait itself about its own seat, before any event ( V021 ).
+    let mut seat_lines = Vec::new();
     if do_stale_check {
         if let Some(ref wid) = opts.heartbeat_worker {
-            let _ = db.touch_worker_heartbeat(wid);
+            if let Ok(false) = db.touch_worker_heartbeat(wid) {
+                seat_lines.extend(seat_not_registered_line(db, wid));
+            }
         }
         if opts.include_stale {
             let _ = db.cleanup_stale_workers(opts.stale_timeout_s, &opts.disconnect_state);
@@ -371,7 +408,7 @@ fn collect_events(
     }
 
     db.with_conn(|conn| {
-        let mut lines = Vec::new();
+        let mut lines = seat_lines;
         let fetch_batch = (opts.limit.max(50) as i64).min(200);
 
         loop {

@@ -503,6 +503,72 @@ impl Database {
         })
     }
 
+    /// What a wait under a seat's name found, when the seat was not registered ( V021 ): brought back from
+    /// `seat_memory` as it was when dropped, or not known there.
+    pub fn revive_seat(&self, worker_id: &str) -> Result<SeatRevival> {
+        let now = now_ms();
+        let revived = self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let live: bool = tx
+                .query_row("SELECT 1 FROM workers WHERE id = ?1", params![worker_id], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if live {
+                return Ok(None);
+            }
+            let mem: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT last_heartbeat, dropped_at FROM seat_memory WHERE id = ?1",
+                    params![worker_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((last_heartbeat, dropped_at)) = mem else {
+                return Ok(Some(None));
+            };
+            let initial_sequence: i64 = tx
+                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM claim_sequence", [], |r| r.get(0))
+                .unwrap_or(1);
+            tx.execute(
+                "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat, last_claim_sequence,
+                     workflow, overlays, pool, model_kind, effort, remote_url)
+                 SELECT id, tags, max_claims, ?2, ?2, ?3, workflow, overlays, pool, model_kind, effort, remote_url
+                 FROM seat_memory WHERE id = ?1",
+                params![worker_id, now, initial_sequence],
+            )?;
+            tx.execute("DELETE FROM seat_memory WHERE id = ?1", params![worker_id])?;
+            insert_joined_event(&tx, worker_id, now)?;
+            tx.commit()?;
+            Ok(Some(Some((last_heartbeat, dropped_at))))
+        })?;
+        match revived {
+            None => Ok(SeatRevival::Live),
+            Some(None) => Ok(SeatRevival::Unknown),
+            Some(Some((last_heartbeat, dropped_at))) => {
+                let held = self.release_absent_notices(worker_id)?;
+                Ok(SeatRevival::Revived {
+                    last_heartbeat,
+                    dropped_at,
+                    held,
+                })
+            }
+        }
+    }
+
+    /// Whether a seat of this name has ever joined ( a `joined` worker event ).
+    pub fn seat_ever_joined(&self, worker_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM worker_events WHERE worker_id = ?1 AND event_type = 'joined' LIMIT 1",
+                    params![worker_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
+    }
+
     /// Deliver the notices held for a seat while it was not registered ( task-NOTICE-DROP-1 ), as `notice` worker
     /// events, once. Cheap when there are none.
     pub fn release_absent_notices(&self, worker_id: &str) -> Result<usize> {
@@ -576,8 +642,9 @@ impl Database {
                 params![now, worker_id],
             )?;
 
-            // Remove worker
+            // Remove worker; a disconnect is meant, so the seat is not remembered for a wait to bring back ( V021 )
             tx.execute("DELETE FROM workers WHERE id = ?1", params![worker_id])?;
+            tx.execute("DELETE FROM seat_memory WHERE id = ?1", params![worker_id])?;
 
             tx.commit()?;
             Ok(DisconnectSummary {
@@ -1136,6 +1203,15 @@ impl Database {
                     params![now, &wid],
                 )?;
 
+                // Remembered, so a wait still running under its name brings it back as it was ( V021 ).
+                tx.execute(
+                    "INSERT OR REPLACE INTO seat_memory (id, tags, max_claims, workflow, overlays, pool, model_kind,
+                         effort, remote_url, last_heartbeat, dropped_at)
+                     SELECT id, tags, max_claims, workflow, overlays, pool, model_kind, effort, remote_url,
+                         last_heartbeat, ?3
+                     FROM workers WHERE id = ?1 AND last_heartbeat < ?2",
+                    params![&wid, cutoff, now],
+                )?;
                 let deleted = tx.execute(
                     "DELETE FROM workers WHERE id = ?1 AND last_heartbeat < ?2",
                     params![&wid, cutoff],
@@ -1554,6 +1630,22 @@ impl Database {
 /// Whether a seat belongs to a project: named `<project>` or ending `-<project>` ( orc-alpha is `alpha`'s ) ( P1 ).
 pub fn seat_in_project(seat: &str, project: &str) -> bool {
     seat == project || seat.ends_with(&format!("-{}", project))
+}
+
+/// What [`Database::revive_seat`] found ( V021 ).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatRevival {
+    /// The seat is registered: nothing to do.
+    Live,
+    /// Brought back from `seat_memory`: its last heartbeat and when it was dropped ( ms ), and how many held
+    /// notices went out to it.
+    Revived {
+        last_heartbeat: i64,
+        dropped_at: i64,
+        held: usize,
+    },
+    /// Not registered and not remembered.
+    Unknown,
 }
 
 /// What posting a notice did: (event id, seat) for each sent now, and the seats it is held for ( H1 ).

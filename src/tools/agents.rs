@@ -302,7 +302,7 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
 
     // Run stale worker cleanup before registering (catches orphaned workers from crashed sessions)
     let disconnect_status = states_config.disconnect_state.clone();
-    let _ = db.cleanup_stale_workers(300, &disconnect_status);
+    let _ = db.cleanup_stale_workers(crate::types::SEAT_DROP_AFTER_S, &disconnect_status);
 
     // Note: when `force=true`, let `db.register_worker` update the existing row in place
     // rather than calling `expire_worker`, so reconnects and same-name session replacements
@@ -527,8 +527,8 @@ pub fn list_agents(
     let task = get_string(&args, "task");
     let depth = get_i32(&args, "depth").unwrap_or(0).clamp(-3, 3);
 
-    // Auto-cleanup stale workers (default 5 minutes, 0 to disable)
-    let stale_timeout = get_i32(&args, "stale_timeout").unwrap_or(300);
+    // Auto-cleanup stale workers (default SEAT_DROP_AFTER_S, 0 to disable)
+    let stale_timeout = get_i32(&args, "stale_timeout").unwrap_or(crate::types::SEAT_DROP_AFTER_S as i32);
     let cleanup_summary = if stale_timeout > 0 {
         let final_status = states_config.disconnect_state.clone();
         db.cleanup_stale_workers(stale_timeout as i64, &final_status)

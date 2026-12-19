@@ -1046,7 +1046,7 @@ async fn run_server(
 
     // Cleanup stale workers from previous sessions that may have crashed
     let disconnect_status = states_config.disconnect_state.clone();
-    match db.cleanup_stale_workers(300, &disconnect_status) {
+    match db.cleanup_stale_workers(task_graph_mcp::types::SEAT_DROP_AFTER_S, &disconnect_status) {
         Ok(summary) if summary.workers_evicted > 0 => {
             info!(
                 "Startup cleanup: evicted {} stale worker(s): {} (released {} task(s), {} file(s))",
@@ -1546,6 +1546,9 @@ const NOTICE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_sec
 /// Post scheduled notices as they fall due ( N1 ), until the server shuts down.
 fn spawn_notice_scheduler(server: TaskGraphServer) {
     let shutdown = server.shutdown_token.clone();
+    let ntfy_url = std::env::var("TASK_GRAPH_NTFY_URL")
+        .ok()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(NOTICE_SCHEDULER_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1569,6 +1572,9 @@ fn spawn_notice_scheduler(server: TaskGraphServer) {
                             f.held_for.join(", "),
                             if f.late { " ( late )" } else { "" }
                         );
+                        if !f.absent.is_empty() {
+                            report_held_scheduled(&server, ntfy_url.as_deref(), f).await;
+                        }
                     }
                     server.broadcast_mutations(&[MutationKind::AgentChanged], "scheduled_notice");
                 }
@@ -1578,6 +1584,42 @@ fn spawn_notice_scheduler(server: TaskGraphServer) {
             }
         }
     });
+}
+
+/// A scheduled notice fell due while a seat it was for was not connected, so it is held for that seat's next
+/// connect ( David, 2026-12-19 ): tell whoever scheduled it, by notice, and the owner by ntfy when that seat is not
+/// connected either ( or the notice came from no seat ).
+async fn report_held_scheduled(
+    server: &TaskGraphServer,
+    ntfy_url: Option<&str>,
+    f: &task_graph_mcp::db::scheduled_notices::FiredNotice,
+) {
+    let who = f.absent.join(", ");
+    let text = format!(
+        "Scheduled notice #{} was HELD: {} not connected when it fell due; it goes out at their next connect",
+        f.id, who
+    );
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let from = f.from.clone();
+    let t = text.clone();
+    let sender_absent = tokio::task::spawn_blocking(move || {
+        if from.is_empty() || from == "server" {
+            return true;
+        }
+        match db.post_notice_held(&[from.clone()], &[], "server", &t, false) {
+            Ok((sent, _)) => sent.is_empty(),
+            Err(_) => true,
+        }
+    })
+    .await
+    .unwrap_or(true);
+    if sender_absent && let Some(url) = ntfy_url {
+        let (url, text, title) = (url.to_string(), text, format!("Held: scheduled notice #{}", f.id));
+        let _ = tokio::task::spawn_blocking(move || {
+            task_graph_mcp::remote_links::send_ntfy(&url, &title, &text, None)
+        })
+        .await;
+    }
 }
 
 /// How often the seats' screens are read for a question nobody has answered ( task-SEAT-QUESTION-1 ).

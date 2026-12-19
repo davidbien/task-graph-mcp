@@ -766,8 +766,7 @@ async fn api_worker_disconnect(
 
 /// Cleanup stale workers endpoint.
 async fn api_workers_cleanup(State(state): State<DashboardServer>) -> Html<String> {
-    // Default timeout: 5 minutes (300 seconds)
-    let timeout_seconds = 300;
+    let timeout_seconds = crate::types::SEAT_DROP_AFTER_S;
     let final_status = "pending";
 
     match state

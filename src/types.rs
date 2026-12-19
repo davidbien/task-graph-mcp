@@ -149,6 +149,11 @@ pub struct Worker {
 /// stale-eviction default ).
 pub const SEAT_DOWN_AFTER_MS: i64 = 300_000;
 
+/// A seat with no heartbeat for this long is dropped by the sweeps ( connect, list_agents, a wait, the dashboard, the
+/// server's start ): its tasks and files released, its row remembered in `seat_memory` ( 30 minutes, David,
+/// 2026-12-19: a seat reading a long wake without its wait armed lost a night at 5 ).
+pub const SEAT_DROP_AFTER_S: i64 = 1800;
+
 /// Worker info with additional runtime details for list_workers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInfo {

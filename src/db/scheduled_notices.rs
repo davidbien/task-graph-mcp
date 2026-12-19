@@ -48,6 +48,9 @@ pub struct FiredNotice {
     pub sent_to: Vec<String>,
     pub held_for: Vec<String>,
     pub late: bool,
+    /// Who scheduled it, and the seats it was held for because they were not connected ( not those busy ).
+    pub from: String,
+    pub absent: Vec<String>,
 }
 
 /// The local wall-clock form of a time, `YYYY-MM-DD HH:MM`.
@@ -329,11 +332,18 @@ impl Database {
                 )?;
                 Ok(())
             })?;
+            let suffix = " ( not connected )";
+            let absent = held
+                .iter()
+                .filter_map(|h| h.strip_suffix(suffix).map(str::to_string))
+                .collect();
             fired.push(FiredNotice {
                 id: n.id,
                 sent_to,
                 held_for: held,
                 late,
+                from: n.from.clone(),
+                absent,
             });
         }
         Ok(fired)

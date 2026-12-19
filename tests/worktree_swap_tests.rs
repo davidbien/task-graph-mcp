@@ -1813,6 +1813,74 @@ async fn notice_to_unregistered_seat_is_held_until_it_registers() {
     assert!(held.is_empty());
 }
 
+/// V021 ( David, 2026-12-19 ): a seat dropped for want of a heartbeat is remembered; a wait still running under its
+/// name registers it again with its tags, says so, and gets the notices held for it. A disconnect forgets it, and its
+/// wait then says loudly that it is not connected; a name that never joined stays silent.
+#[tokio::test]
+async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
+    use task_graph_mcp::db::agents::SeatRevival;
+    let (db, _notify, handler, ctx) = make_env();
+    handler
+        .call_tool(
+            "connect",
+            json!({ "worker_id": "orc8-mem", "tags": ["coordinator"] }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let summary = db.cleanup_stale_workers(0, "pending").unwrap();
+    assert!(summary.evicted_worker_ids.contains(&"orc8-mem".to_string()));
+    assert!(db.get_worker("orc8-mem").unwrap().is_none());
+    let (_, held) = db
+        .post_notice_held(&["orc8-mem".to_string()], &[], "orc8", "night run", false)
+        .unwrap();
+    assert_eq!(held, vec!["orc8-mem ( not connected )"]);
+
+    let w = jv(handler
+        .call_tool(
+            "wait_for_events",
+            json!({ "timeout_s": 1, "heartbeat_worker": "orc8-mem", "since_worker_event_id": 0 }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    let lines = w["events"].to_string();
+    assert!(lines.contains("[seat] orc8-mem had been dropped"), "{}", w);
+    assert!(lines.contains("1 notice(s) held"), "{}", w);
+    let back = db.get_worker("orc8-mem").unwrap().expect("registered again");
+    assert_eq!(back.tags, vec!["coordinator".to_string()]);
+    assert_eq!(notices_for(&db, "orc8-mem"), vec!["night run"]);
+    assert_eq!(db.revive_seat("orc8-mem").unwrap(), SeatRevival::Live);
+
+    // A disconnect is meant: forgotten, and the wait says it must connect.
+    handler
+        .call_tool("disconnect", json!({ "worker_id": "orc8-mem" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(db.revive_seat("orc8-mem").unwrap(), SeatRevival::Unknown);
+    let w = jv(handler
+        .call_tool(
+            "wait_for_events",
+            json!({ "timeout_s": 1, "heartbeat_worker": "orc8-mem" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(w["events"].to_string().contains("orc8-mem is NOT CONNECTED"), "{}", w);
+
+    // A name that never joined: nothing said.
+    let w = jv(handler
+        .call_tool(
+            "wait_for_events",
+            json!({ "timeout_s": 1, "heartbeat_worker": "never8-seat" }),
+            &ctx,
+        )
+        .await
+        .unwrap());
+    assert!(!w["events"].to_string().contains("[seat]"), "{}", w);
+}
+
 /// task-SEAT-QUESTION-1: a question on a seat's screen goes to its project's coordinators by notice and to the owner's
 /// phone, with its link, once a question; again only when it shows another, or asks again after an answer.
 #[tokio::test]
