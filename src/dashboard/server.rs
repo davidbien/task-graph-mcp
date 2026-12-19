@@ -469,17 +469,23 @@ fn effort_rank(effort: Option<&str>) -> u8 {
 fn worker_sort_attrs(w: &crate::types::WorkerInfo, task: &str) -> String {
     let attr = html_escape;
     format!(
-        r#"data-k-id="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-tags="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
+        r#"data-k-id="{}" data-k-co="{}" data-k-project="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
         attr(&w.id.to_lowercase()),
+        u8::from(worker_is_coordinator(w)),
+        attr(&seat_project(&w.id).to_lowercase()),
         attr(&task.to_lowercase()),
         attr(&w.model_kind.as_deref().unwrap_or("").to_lowercase()),
         effort_rank(w.effort.as_deref()),
         attr(&w.worktree_id.as_deref().unwrap_or("").to_lowercase()),
-        attr(&w.tags.join(" ").to_lowercase()),
         w.registered_at,
         w.last_heartbeat,
         w.claim_count,
     )
+}
+
+/// A coordinator seat: one tagged `coordinator`, as the team view knows it.
+fn worker_is_coordinator(w: &crate::types::WorkerInfo) -> bool {
+    w.tags.iter().any(|t| t == "coordinator")
 }
 
 /// A worker's task in hand as the team view words it: "working ID: title", "assigned ID", or "idle".
@@ -520,11 +526,12 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             <tr>
                 <th></th>
                 <th class="sortable" data-sort="id">Worker ID</th>
+                <th class="sortable" data-sort="co" data-num="1" title="Coordinator">Co</th>
+                <th class="sortable" data-sort="project">Project</th>
                 <th class="sortable" data-sort="task">Task</th>
                 <th class="sortable" data-sort="model">Model</th>
                 <th class="sortable" data-sort="effort" data-num="1">Effort</th>
                 <th class="sortable" data-sort="workspace">Workspace</th>
-                <th class="sortable" data-sort="tags">Tags</th>
                 <th class="sortable" data-sort="registered" data-num="1">Registered</th>
                 <th class="sortable" data-sort="heartbeat" data-num="1">Last Heartbeat</th>
                 <th class="sortable" data-sort="claims" data-num="1">Claims</th>
@@ -550,13 +557,6 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         // Format registered time
         let registered_age = now - worker.registered_at;
         let (registered_text, _) = format_time_ago(registered_age);
-
-        // Format tags
-        let tags_html: String = worker
-            .tags
-            .iter()
-            .map(|t| format!(r#"<span class="tag">{}</span>"#, html_escape(t)))
-            .collect();
 
         // Model, effort and workspace, apart from tags
         let dash = || r#"<span class="time-ago">-</span>"#.to_string();
@@ -593,17 +593,18 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             r#"<tr class="expandable-row" {sort_attrs} onclick="toggleWorkerDetail('{worker_id_attr}')">
                 <td><span id="expand-icon-{worker_id_attr}" class="expand-icon">&#9654;</span></td>
                 <td><div class="worker-status"><span class="status-dot {status_class}"></span>{worker_id_escaped}</div></td>
+                <td style="text-align:center">{co_html}</td>
+                <td>{project_html}</td>
                 <td>{task_html}</td>
                 <td>{model_html}</td>
                 <td>{effort_html}</td>
                 <td>{workspace_html}</td>
-                <td>{tags_html}</td>
                 <td><span class="time-ago">{registered_text}</span></td>
                 <td><span class="time-ago {heartbeat_class}">{heartbeat_text}</span></td>
                 <td>{claim_count}</td>
             </tr>
             <tr id="worker-detail-{worker_id_attr}" class="detail-row">
-                <td colspan="10">
+                <td colspan="11">
                     <div class="detail-content"
                          hx-get="/api/workers/{worker_id_attr}/details"
                          hx-trigger="load-details"
@@ -620,7 +621,8 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             effort_html = effort_html,
             workspace_html = workspace_html,
             status_class = status_class,
-            tags_html = if tags_html.is_empty() { "<span class=\"tag\">none</span>".to_string() } else { tags_html },
+            co_html = if worker_is_coordinator(worker) { "&#10005;" } else { "" },
+            project_html = html_escape(seat_project(&worker.id)),
             registered_text = registered_text,
             heartbeat_text = heartbeat_text,
             heartbeat_class = heartbeat_class,
@@ -3444,8 +3446,12 @@ mod tests {
         let a = worker_sort_attrs(&w, "Working T-1: Fix");
         assert_eq!(
             a,
-            r#"data-k-id="neon1-linux-task" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-tags="worker a&quot;b" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+            r#"data-k-id="neon1-linux-task" data-k-co="0" data-k-project="task" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
         );
+        let mut c = w.clone();
+        c.id = "orc-linux-task".into();
+        c.tags = vec!["coordinator".into(), "project:task".into()];
+        assert!(worker_sort_attrs(&c, "idle").contains(r#"data-k-co="1" data-k-project="task""#));
         assert!(effort_rank(None) < effort_rank(Some("low")));
         let t = |id: &str, title: Option<&str>, st: &str| (id.to_string(), title.map(String::from), st.to_string());
         assert_eq!(worker_task_text(None), "idle");
