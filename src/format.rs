@@ -226,6 +226,16 @@ pub fn format_workers_markdown(workers: &[WorkerInfo]) -> String {
             md.push_str(&format!("- **workflow**: {}\n", workflow));
         }
 
+        // What the seat runs, as the quota poller last read it from the client's own records ( every 2 minutes ),
+        // else as it was started: not the client's status bar, which agy does not redraw after a switch.
+        if worker.model_kind.is_some() || worker.effort.is_some() {
+            md.push_str(&format!(
+                "- **runs**: {} · {}\n",
+                worker.model_kind.as_deref().unwrap_or("?"),
+                worker.effort.as_deref().unwrap_or("?")
+            ));
+        }
+
         md.push_str(&format!(
             "- **claims**: {}/{}\n",
             worker.claim_count, worker.max_claims

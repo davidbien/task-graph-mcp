@@ -157,7 +157,7 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
                 },
                 "stale_timeout": {
                     "type": "integer",
-                    "description": "Seconds without heartbeat before a worker is considered stale and evicted. Set to 0 to disable auto-cleanup. Default: 300 (5 minutes)."
+                    "description": "Seconds without heartbeat before a worker is considered stale and evicted. Set to 0 to disable auto-cleanup. Default: 1800 (30 minutes)."
                 }
             }),
             vec![],
