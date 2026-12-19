@@ -1836,6 +1836,15 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
         .post_notice_held(&["orc8-mem".to_string()], &[], "orc8", "night run", false)
         .unwrap();
     assert_eq!(held, vec!["orc8-mem ( not connected )"]);
+    // Held ten minutes: it still goes out, said late.
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE held_notices SET created_at = created_at - 600000 WHERE worker_id = 'orc8-mem'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
 
     let w = jv(handler
         .call_tool(
@@ -1850,7 +1859,13 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
     assert!(lines.contains("1 notice(s) held"), "{}", w);
     let back = db.get_worker("orc8-mem").unwrap().expect("registered again");
     assert_eq!(back.tags, vec!["coordinator".to_string()]);
-    assert_eq!(notices_for(&db, "orc8-mem"), vec!["night run"]);
+    let got = notices_for(&db, "orc8-mem");
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].starts_with("night run ( sent ") && got[0].contains("held 10 min: you were not connected"),
+        "{:?}",
+        got
+    );
     assert_eq!(db.revive_seat("orc8-mem").unwrap(), SeatRevival::Live);
 
     // A disconnect is meant: forgotten, and the wait says it must connect.

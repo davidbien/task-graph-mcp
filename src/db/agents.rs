@@ -575,15 +575,29 @@ impl Database {
         let now = now_ms();
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let rows: Vec<(i64, String, String)> = {
+            let rows: Vec<(i64, String, String, i64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, from_id, text FROM held_notices
+                    "SELECT id, from_id, text, created_at FROM held_notices
                      WHERE worker_id = ?1 AND delivered_at IS NULL AND absent = 1 ORDER BY id",
                 )?;
-                stmt.query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                stmt.query_map(params![worker_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
             };
-            for (id, from, text) in &rows {
+            for (id, from, text, created_at) in &rows {
+                // Never dropped, however late: said late, so the seat decides whether it still acts on it
+                // ( David, 2026-12-19 ).
+                let text = if now - created_at >= HELD_LATE_AFTER_MS {
+                    format!(
+                        "{} ( sent {}, held {} min: you were not connected )",
+                        text,
+                        crate::db::scheduled_notices::local_label(*created_at),
+                        (now - created_at) / 60_000
+                    )
+                } else {
+                    text.clone()
+                };
                 tx.execute(
                     "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
                      VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
@@ -1631,6 +1645,9 @@ impl Database {
 pub fn seat_in_project(seat: &str, project: &str) -> bool {
     seat == project || seat.ends_with(&format!("-{}", project))
 }
+
+/// A notice held this long for a seat that was not connected arrives marked late, with when it was sent.
+const HELD_LATE_AFTER_MS: i64 = 60_000;
 
 /// What [`Database::revive_seat`] found ( V021 ).
 #[derive(Debug, Clone, PartialEq, Eq)]
