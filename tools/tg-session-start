@@ -106,6 +106,13 @@ def fetch_seat(seat, cwd):
         return None
 
 
+# A fresh context remembers nothing of its role's page: only working-model.md is loaded by itself. A coordinator which
+#  carried on from its hand-off note alone did not know how to coordinate ( David, 2026-12-19 ).
+ROLE = (" Before any work, read your role's page whole, in ai_memory: coordinator.md if you are a coordinator "
+        "( your name begins orc-, or projects.md names you ), worker.md otherwise. This context has not read it, "
+        "whatever the note says.")
+
+
 def build_output(seat, source, info):
     connect = f'connect(worker_id="{seat}", force=true) with your usual tags, model and effort'
     pending = info.get("pending")
@@ -115,7 +122,7 @@ def build_output(seat, source, info):
             f"or a restart of the editor ). Its processes did not survive: any background tg-wait you started "
             f"before is gone, whatever your transcript says. First thing: {connect}, then re-arm your background "
             f"wait ( tg-wait ) at once. Then list the tasks dealt to you ( assigned or working ) and carry on with "
-            f"them; with none, wait."
+            f"them; with none, wait." + ROLE
         )
         if pending:
             note = pending.get("note") or ""
@@ -127,7 +134,7 @@ def build_output(seat, source, info):
     if not pending:
         context = (
             f"You are the task-graph seat {seat}. First thing: {connect}, then "
-            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs. No hand-off note waits for you: look for a task HANDOFF-{seat} before anything else."
+            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs. No hand-off note waits for you: look for a task HANDOFF-{seat} before anything else." + ROLE
         )
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
@@ -137,13 +144,14 @@ def build_output(seat, source, info):
         f"You are the task-graph seat {seat}. Your previous context handed off to you "
         f"( written {pending.get('written_at', '?')} ). First thing: {connect}: it returns this note whole "
         f"and marks it taken. Then "
-        f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, and carry on from the note.\n\nHAND-OFF NOTE:\n{note}"
+        f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, and carry on from the note." + ROLE + f"\n\nHAND-OFF NOTE:\n{note}"
     )
     out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
     if source in ("startup", "clear"):
         out["hookSpecificOutput"]["initialUserMessage"] = (
             f"Start: you are {seat}, just after a fresh context. Take in the hand-off your previous context "
-            f"left ( in your context above ): connect first, then carry on from it."
+            f"left ( in your context above ): connect first, read your role's page ( coordinator.md or worker.md ), "
+            f"then carry on from it."
         )
     return out
 
@@ -193,7 +201,7 @@ def rewake(data):
             return 0  # it reconnected since the resume: a turn is already on it
         sys.stderr.write(
             f"Start: you are {seat}, and this session was just reopened: its old tg-wait is gone. Connect "
-            f"( force=true ), re-arm tg-wait, then take any task dealt to you.\n"
+            f"( force=true ), re-arm tg-wait, read your role's page ( coordinator.md or worker.md ), then take any task dealt to you.\n"
         )
         return 2
     time.sleep(REWAKE_DELAY)
@@ -208,12 +216,13 @@ def rewake(data):
         sys.stderr.write(
             f"Start: you are {seat}, just after /clear, with no hand-off note: nothing from before is needed. Connect "
             f"( force=true ), "
-            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, then take any task dealt to you.\n"
+            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, read your role's page ( coordinator.md or worker.md ), then take any task dealt to you.\n"
         )
         return 2
     sys.stderr.write(
         f"Start: you are {seat}, just after a fresh context. Take in the hand-off your previous context left "
-        f"( in your context above ): connect first, then carry on from it.\n"
+        f"( in your context above ): connect first, read your role's page ( coordinator.md or worker.md ), then "
+        f"carry on from it.\n"
     )
     return 2
 
