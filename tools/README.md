@@ -141,19 +141,28 @@ every file registered or ignored; 1 one was refused ( its error is printed ); 2 
 ## tg-start-seat
 
 ```sh
-tg-start-seat <seat> <tree> <client> <model> [--effort medium] [--project P] [--machine M]
-              [--start-sentence S] [--host H] [--dry-run] [--no-bind] [--no-start]
+tg-start-seat <seat> <tree> <client> <model> [--effort E] [--project P] [--machine M]
+              [--start-sentence S] [--host H] [--resume] [--dry-run] [--no-bind] [--no-start]
 ```
 
 `<client>` is `claude` or `agy`. In order it: binds the seat in task-graph ( `bind_worktree`: `<machine>:<tree>`,
 pool `claude` or `antigravity_gemini`, model, effort, project ); starts `tmux new-session -d -s <seat> -c <tree>`
-with the client; answers a first run's screens ( `agy`'s colour scheme and terms - the data-use opt-in is left
-unticked - and the trust-this-folder prompt ); types `/remote-control` and reads the link; sends it with
+with the client; answers a first run's screens ( Claude Code's security notes; `agy`'s colour scheme and terms - the
+data-use opt-in is left unticked; the trust-this-folder prompt ); types `/remote-control` and reads the link; sends it with
 `set_remote_url`; types the start sentence. Watch it with `tmux attach -t <seat>`.
+
+**`<model>`.** For `claude`, its model name ( `opus`, `sonnet` ). For `agy`, one whole id as `agy models` prints
+it, whose last word is its level: `gemini-4-carbon-high`, not `carbon`. `agy` does not refuse an id it does not
+know: it starts its default model and says nothing. So the tool runs `agy models` where the seat starts and refuses
+an id that is not listed, and an `--effort` that disagrees with the id's level ( in `--dry-run` too, except with
+`--host`, where a dry run makes no ssh call ). After the start it reads the seat's status bar: it prints
+`<seat> runs <label>` when the bar names the model asked for, and stops, typing no start sentence, when it names
+another.
 
 | Flag / setting | Meaning | Default |
 |---|---|---|
-| `--effort` | effort level ( Claude Code `--effort`; recorded for both ) | `medium` |
+| `--effort` | Claude Code's effort level. Give `agy` none: its level is the model id's last word | `medium` |
+| `--resume` | the session already runs, stopped at a first-run screen now answered ( Claude Code's Bypass Permissions question, which the tool leaves to the machine's owner ): only turn Remote Control on, send the link, type the start sentence | |
 | `--project` | task-graph project | the seat's last word ( `worker1-alpha` -> `alpha` ) |
 | `--machine` / `TG_MACHINE` | task-graph's name for this machine | the short host name, lower case |
 | `--start-sentence` / `TG_START_SENTENCE` | the first message typed to the seat; placeholders `{seat}`, `{home}` ( home folder where the seat runs ), `{sep}` ( its path separator ) | `You are {seat}; connect to task-graph and start.` |
@@ -162,7 +171,8 @@ unticked - and the trust-this-folder prompt ); types `/remote-control` and reads
 | `--dry-run` | print the bind, the tmux command and the sentence; start nothing | |
 | `--no-bind`, `--no-start` | tell task-graph nothing / type no start sentence ( tests ) | |
 
-A flag wins over the environment, the environment over `~/.config/task-graph-mcp.env`. For example, to have every
+A flag wins over the environment, the environment over `~/.config/task-graph-mcp.env`, and that over a `tg-site.env`
+beside the script ( `NAME=value` lines ): for settings shared by every machine that uses one copy of the tools. For example, to have every
 seat read a shared instructions file first:
 
 ```sh

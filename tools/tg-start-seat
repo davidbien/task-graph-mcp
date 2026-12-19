@@ -2,11 +2,14 @@
 """tg-start-seat: start a seat in tmux with Remote Control on, and tell task-graph its tree and its link.
 
 Usage:
-    tg-start-seat <seat> <tree> <client> <model> [--effort medium] [--project P] [--machine M] [--host H]
-                  [--start-sentence S] [--dry-run]
+    tg-start-seat <seat> <tree> <client> <model> [--effort E] [--project P] [--machine M] [--host H]
+                  [--start-sentence S] [--resume] [--dry-run]
 
     <client>  claude ( Claude Code ) or agy ( Antigravity CLI, Gemini )
-    <model>   the client's model name: opus, sonnet ...; a Gemini model name for agy
+    <model>   claude: its model name ( opus, sonnet ... ). agy: one whole id from `agy models`, whose last word is
+              its level ( gemini-4-carbon-high, gemini-4-neon-medium ): never a short name ( carbon ) - agy does not
+              refuse an id it does not know, it starts its default model. The tool checks the id against
+              `agy models` and refuses another; give agy no --effort.
 
 What it does, in order:
   1. bind_worktree in task-graph: the seat is registered, bound to <machine>:<tree>, with its pool, model and effort.
@@ -17,7 +20,8 @@ What it does, in order:
   4. set_remote_url in task-graph: the dashboard shows the seat's link at once.
   5. Types the start sentence ( default: "You are <seat>; connect to task-graph and start." ).
 
-Configuration ( a flag wins over the environment, the environment over ~/.config/task-graph-mcp.env ):
+Configuration ( a flag wins over the environment, the environment over ~/.config/task-graph-mcp.env, and that over
+tg-site.env beside this script: NAME=value lines, for settings every machine sharing this folder has in common ):
   --start-sentence / TG_START_SENTENCE   the first message typed to the seat. Placeholders: {seat}; {home}, the
                                          home folder on the machine the seat runs on; {sep}, its path separator.
   --machine / TG_MACHINE                 task-graph's name for this machine ( default: the short host name, lower
@@ -33,6 +37,9 @@ the MCP configs ). tg-wait must sit beside this script or be on PATH.
 session is started by a scheduled task run "only when the user is logged on", so its panes run in the user's desktop
 logon: a process started straight from an ssh key login sees none of the user's sign-ins, and agy comes up logged
 out. The desktop logon must stay signed in.
+
+--resume: the seat's session already runs, stopped at a first-run screen now answered: nothing is started, only
+Remote Control is turned on, its link sent and the start sentence typed.
 
 Exits 0 when the seat is up with its link sent, 3 when it is up but no link was found ( the seat runs; its link must
 be typed by hand ), 2 on a usage or start failure.
@@ -57,6 +64,71 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_START_SENTENCE = "You are {seat}; connect to task-graph and start."
 LINK_RE = re.compile(r"https://(?:antigravity\.google\.com/r/|claude\.ai/code/session_)[^\s\"'<>`)\]]+")
 POOLS = {"claude": "claude", "agy": "antigravity_gemini"}
+
+
+AGY_LEVELS = ("low", "medium", "high", "xhigh")
+
+
+def parse_agy_models(text):
+    """`agy models` prints one model a line, "<id><tab><label>": { id: label }."""
+    out = {}
+    for line in (text or "").splitlines():
+        if "\t" in line:
+            mid, label = line.split("\t", 1)
+            if mid.strip() and " " not in mid.strip():
+                out[mid.strip()] = label.strip()
+    return out
+
+
+def agy_models(home=None):
+    """The models agy offers on the machine the seat starts on ( `agy models` there ): { id: label }."""
+    if HOST:
+        r = ssh('"%s\\.gemini\\bin\\agy.exe" models' % home, check=False)
+    else:
+        exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
+        try:
+            r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise SystemExit("tg-start-seat: could not run `%s models` to check the model: %s" % (exe, e))
+    models = parse_agy_models(r.stdout)
+    if not models:
+        raise SystemExit("tg-start-seat: `agy models` listed no model%s, so the model cannot be checked: %s"
+                         % (" on %s" % HOST if HOST else "", (r.stderr or r.stdout).strip()[-300:]))
+    return models
+
+
+def check_agy_model(model, effort, models):
+    """agy does not refuse a model id it does not know: it starts its default, silently ( `--model carbon` came up
+    as Gemini Neon High, 2026-12-19 ). So the id must be one `agy models` lists, whole. Its level is the id's last
+    word ( gemini-4-carbon-high ); agy takes no --effort, so an --effort that disagrees with the id is refused too.
+    Returns ( the effort the seat runs at, the model's label )."""
+    if model not in models:
+        parts = lambda mid: mid.split("-")
+        near = [m for m in models if model in parts(m)]
+        want = [m for m in near if effort and parts(m)[-1] == effort] or near
+        raise SystemExit(
+            "tg-start-seat: agy has no model %r. It would not refuse it: it would start its default model instead. "
+            "Give the whole id%s. agy's models: %s"
+            % (model, " ( did you mean %s? )" % " or ".join(want) if want else "", ", ".join(sorted(models))))
+    level = model.rsplit("-", 1)[-1]
+    if level not in AGY_LEVELS:
+        return effort or "medium", models[model]
+    if effort and effort != level:
+        raise SystemExit(
+            "tg-start-seat: --effort %s disagrees with the model: %s runs at %s ( agy's level is in the model's id ). "
+            "Drop --effort, or name the model of the level you want." % (effort, model, level))
+    return level, models[model]
+
+
+def agy_model_shown(seat, label, models):
+    """agy's status bar names the model it runs ( "Gemini Carbon · high" ). True when it names this one, False when
+    it names another of agy's models, None when it names none ( not drawn yet, or drawn another way )."""
+    text = pane(seat)
+    name = label.split(" (")[0]
+    if name + " ·" in text:
+        return True
+    others = {lb.split(" (")[0] for lb in models.values()} - {name}
+    return False if any(o + " ·" in text for o in others) else None
 
 
 def find_link(text):
@@ -86,14 +158,19 @@ def load_tg_wait():
     raise SystemExit("tg-start-seat: tg-wait not found beside this script or on PATH")
 
 
+SITE_ENV = os.path.join(HERE, "tg-site.env")
+
+
 def setting(name, flag_value=None, default=None):
-    """A setting: the flag, else the environment, else ~/.config/task-graph-mcp.env, else the default."""
+    """A setting: the flag, else the environment, else ~/.config/task-graph-mcp.env ( this machine's ), else
+    tg-site.env beside this script ( the same for every machine that shares the folder ), else the default."""
     if flag_value:
         return flag_value
     if os.environ.get(name):
         return os.environ[name]
     tg = load_tg_wait()
-    return tg.parse_env_file(tg.ENV_FILE).get(name) or default
+    return (tg.parse_env_file(tg.ENV_FILE).get(name)
+            or (tg.parse_env_file(SITE_ENV).get(name) if os.path.isfile(SITE_ENV) else None) or default)
 
 
 def parse_host_machines(raw):
@@ -220,6 +297,29 @@ def answer_trust_prompt(seat):
 
 TERMS_SCREEN = "Terms of Service & Data Use"
 COLOR_SCREEN = "Choose your color scheme"
+
+
+SECURITY_NOTES = "Press Enter to continue"
+BYPASS_SCREEN = "Bypass Permissions mode"
+BYPASS_YES = "Yes, I accept"
+
+
+def claude_first_run(seat):
+    """Claude Code's first run on a machine shows its security notes ( Enter passes them ), and the first seat
+    started in Bypass Permissions mode there is asked to accept that mode. Unanswered, either screen swallows
+    /remote-control and the start sentence ( no link, no start ). The notes are passed here; accepting the mode on a
+    new machine is the owner's, so the tool stops and says how to go on. True when the notes were passed."""
+    text = pane(seat)
+    if BYPASS_SCREEN in text and BYPASS_YES in text:
+        raise SystemExit("tg-start-seat: %s asks, once for this machine, to accept Bypass Permissions mode. That is "
+                         "the machine's owner's to accept: ask them, answer it ( tmux send-keys -t %s Down, then "
+                         "Enter ), then run this command again with --resume for the Remote Control link and the "
+                         "start sentence." % (seat, seat))
+    if SECURITY_NOTES in text:
+        tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+        time.sleep(2)
+        return True
+    return False
 
 
 def answer_terms(seat):
@@ -384,7 +484,8 @@ def main():
     ap.add_argument("tree")
     ap.add_argument("client", choices=["claude", "agy"])
     ap.add_argument("model")
-    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--effort", help="claude: its effort ( default medium ). agy: leave it out - the level is the "
+                                     "last word of the model's id; one that disagrees with the id is refused")
     ap.add_argument("--project")
     ap.add_argument("--machine", help="task-graph's machine name ( default: TG_MACHINE, else the short host name; "
                                       "with --host: TG_HOST_MACHINES, else the ssh name )")
@@ -393,10 +494,14 @@ def main():
                                              "placeholders {seat} {home} {sep} )" % DEFAULT_START_SENTENCE)
     ap.add_argument("--no-bind", action="store_true", help="tell task-graph nothing ( a test )")
     ap.add_argument("--dry-run", action="store_true", help="print what would run, start nothing")
+    ap.add_argument("--resume", action="store_true",
+                    help="the seat's session already runs ( stopped at a screen now answered ): start nothing, only "
+                         "turn Remote Control on, send its link and type the start sentence")
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()
     global HOST
     HOST = a.host
+    models = label = None
     template = setting("TG_START_SENTENCE", a.start_sentence, DEFAULT_START_SENTENCE)
 
     if HOST:
@@ -409,6 +514,14 @@ def main():
             if ssh('if exist "%s\\*" (exit 0) else (exit 1)' % tree, check=False).returncode != 0:
                 print("tg-start-seat: %s is not a directory on %s" % (tree, HOST), file=sys.stderr)
                 return 2
+        if a.client == "agy" and a.dry_run:
+            print("tg-start-seat: the model is NOT checked in a dry run on a --host ( no ssh ): the real run checks it",
+                  file=sys.stderr)
+            a.effort = a.effort or "medium"
+        elif a.client == "agy" and not a.resume:
+            models = agy_models(home)
+            a.effort, label = check_agy_model(a.model, a.effort, models)
+        a.effort = a.effort or "medium"
         cmd = remote_client_command(a.client, a.model, a.effort, home)
         start_sentence = render_start_sentence(template, a.seat, home, "\\")
     else:
@@ -417,6 +530,10 @@ def main():
         if not os.path.isdir(tree):
             print("tg-start-seat: %s is not a directory" % tree, file=sys.stderr)
             return 2
+        if a.client == "agy" and not a.resume:
+            models = agy_models()
+            a.effort, label = check_agy_model(a.model, a.effort, models)
+        a.effort = a.effort or "medium"
         cmd = client_command(a.client, a.seat, a.model, a.effort)
         start_sentence = render_start_sentence(template, a.seat, os.path.expanduser("~"), os.sep)
     project = a.project or project_of(a.seat)
@@ -427,7 +544,10 @@ def main():
         print("tmux new-session -d -s %s -c %s %s" % (a.seat, tree, " ".join(cmd)))
         print("type: /remote-control ; then: " + start_sentence)
         return 0
-    if has_session(a.seat):
+    if a.resume and not has_session(a.seat):
+        print("tg-start-seat: --resume, but no tmux session %s runs" % a.seat, file=sys.stderr)
+        return 2
+    if has_session(a.seat) and not a.resume:
         print("tg-start-seat: a tmux session %s already runs; stop it first" % a.seat, file=sys.stderr)
         return 2
 
@@ -437,14 +557,19 @@ def main():
         mcp.tool("bind_worktree", bind)
         print("bound %s to %s" % (a.seat, bind["worktree"]))
 
-    if HOST:
+    if a.resume:
+        pass
+    elif HOST:
         start_in_desktop(a.seat, tree, cmd, home)
     else:
         tmux("new-session", "-d", "-s", a.seat, "-x", "200", "-y", "50", "-c", tree, *cmd)
     if not wait_settled(a.seat):
         print("tg-start-seat: %s's screen did not settle in 90 s; going on" % a.seat, file=sys.stderr)
-    for _ in range(6):      # agy's first run on a machine: colour scheme, then terms - each answered, in any order
-        if COLOR_SCREEN in pane(a.seat):
+    for _ in range(8):      # a client's first run on a machine: each screen answered, in any order
+        if claude_first_run(a.seat):
+            print("passed Claude Code's first-run security notes")
+            wait_settled(a.seat, timeout=30)
+        elif COLOR_SCREEN in pane(a.seat):
             tmux("send-keys", "-t", "=%s:" % a.seat, "Enter")   # the default, "terminal"
             print("chose agy's default colour scheme")
             time.sleep(2)
@@ -457,6 +582,18 @@ def main():
     if answer_trust_prompt(a.seat):
         print("trusted %s for Claude Code" % tree)
         wait_settled(a.seat, timeout=30)
+    if label:
+        shown = agy_model_shown(a.seat, label, models)
+        if shown is False:
+            raise SystemExit("tg-start-seat: %s was started as %s ( %s ) but its status bar names another model. It "
+                             "is left running, with no start sentence typed: read its screen ( tmux attach -t %s ), "
+                             "then stop it ( tmux kill-session -t %s ) and start it again."
+                             % (a.seat, a.model, label, a.seat, a.seat))
+        if shown is None:
+            print("tg-start-seat: %s's status bar does not name its model yet: read it and see that it says %s "
+                  "before you report the seat started" % (a.seat, label.split(" (")[0]), file=sys.stderr)
+        else:
+            print("%s runs %s" % (a.seat, label))
     link = turn_on_remote_control(a.seat, a.client)
     if link:
         if mcp:

@@ -7,6 +7,7 @@ Run: python3 tools/test_tg_seat_tools.py   ( Windows: py tools\\test_tg_seat_too
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -152,6 +153,59 @@ def run_checks():
         p = run(START_SEAT, ["neon1-beta", "C:/w", "agy", "gm", "--host", "winbox", "--dry-run"], home, no_cfg)
         check("start-seat --host with no mapping names the machine by its ssh name",
               dry_run_lines(p).get("bind", {}).get("machine") == "winbox", p.stdout + p.stderr)
+
+        # tg-start-seat: an agy model must be a whole id of `agy models` ( a fake agy on PATH lists two and a
+        # level-less one ); its level is the id's last word, and an --effort that disagrees is refused
+        fake_bin = os.path.join(home, "fakebin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_agy = os.path.join(fake_bin, "agy")
+        with open(fake_agy, "w") as f:
+            f.write("#!/bin/sh\necho 'Fetching available models...'\n"
+                    "printf 'gm-4-carbon-high\\tGm Carbon (High)\\n'\n"
+                    "printf 'gm-4-neon-medium\\tGm Neon (Medium)\\n'\n"
+                    "printf 'gm-orchestrator\\tOrchestrator\\n'\n")
+        os.chmod(fake_agy, 0o755)
+        with_agy = dict(no_cfg, PATH=fake_bin + os.pathsep + os.environ.get("PATH", ""))
+        p = run(START_SEAT, ["carbon1-alpha", tree, "agy", "gm-4-carbon-high", "--dry-run"], home, with_agy)
+        b = dry_run_lines(p).get("bind", {})
+        check("start-seat agy: a listed id is taken, its effort read from the id",
+              p.returncode == 0 and b.get("model_kind") == "gm-4-carbon-high" and b.get("effort") == "high",
+              p.stdout + p.stderr)
+        p = run(START_SEAT, ["carbon1-alpha", tree, "agy", "carbon", "--effort", "high", "--dry-run"], home, with_agy)
+        check("start-seat agy: a short name is refused, the whole id offered",
+              p.returncode != 0 and "agy has no model 'carbon'" in p.stderr
+              and "did you mean gm-4-carbon-high?" in p.stderr and "bind_worktree" not in p.stdout,
+              p.stdout + p.stderr)
+        p = run(START_SEAT, ["carbon1-alpha", tree, "agy", "gm-4-carbon-high", "--effort", "medium", "--dry-run"],
+                home, with_agy)
+        check("start-seat agy: an --effort that disagrees with the id is refused",
+              p.returncode != 0 and "--effort medium disagrees" in p.stderr, p.stdout + p.stderr)
+        p = run(START_SEAT, ["carbon1-alpha", tree, "agy", "gm-4-carbon-high", "--effort", "high", "--dry-run"],
+                home, with_agy)
+        check("start-seat agy: an --effort that agrees is accepted", p.returncode == 0, p.stdout + p.stderr)
+        p = run(START_SEAT, ["orc1-alpha", tree, "agy", "gm-orchestrator", "--dry-run"], home, with_agy)
+        check("start-seat agy: an id with no level keeps the default effort",
+              p.returncode == 0 and dry_run_lines(p).get("bind", {}).get("effort") == "medium", p.stdout + p.stderr)
+        p = run(START_SEAT, ["w1-alpha", tree, "claude", "opus", "--dry-run"], home, with_agy)
+        check("start-seat claude: effort defaults to medium",
+              dry_run_lines(p).get("bind", {}).get("effort") == "medium", p.stdout + p.stderr)
+
+        # tg-start-seat: tg-site.env beside the script gives what the machine's own settings do not
+        site_dir = os.path.join(home, "site")
+        os.makedirs(site_dir, exist_ok=True)
+        for name in ("tg-start-seat", "tg-wait"):
+            shutil.copy(os.path.join(os.path.dirname(START_SEAT), name), os.path.join(site_dir, name))
+        with open(os.path.join(site_dir, "tg-site.env"), "w") as f:
+            f.write("TG_START_SENTENCE=Site says hello {seat}\nTG_MACHINE=sitebox\n")
+        site_tool = os.path.join(site_dir, "tg-start-seat")
+        p = run(site_tool, ["w1-alpha", tree, "claude", "opus", "--dry-run"], home, no_cfg)
+        d = dry_run_lines(p)
+        check("start-seat reads tg-site.env beside it",
+              d.get("sentence") == "Site says hello w1-alpha" and d.get("bind", {}).get("machine") == "sitebox",
+              p.stdout + p.stderr)
+        p = run(site_tool, ["w1-alpha", tree, "claude", "opus", "--dry-run"], home, dict(no_cfg, TG_MACHINE="envbox"))
+        check("start-seat: the environment wins over tg-site.env",
+              dry_run_lines(p).get("bind", {}).get("machine") == "envbox", p.stdout + p.stderr)
 
         # tg-start-seat: errors
         p = run(START_SEAT, ["w1-alpha", tree, "claude", "opus", "--dry-run", "--start-sentence", "Hi {nope}"],
