@@ -22,6 +22,78 @@ pub struct WorktreeSeat {
     pub last_heartbeat: i64,
 }
 
+/// A registered machine with a canonical lowercase name and optional aliases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub retired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Input payload for `register_machine`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterMachineInput {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Option<Vec<String>>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub retired: Option<bool>,
+}
+
+/// A registered project key and its coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Input payload for `register_project`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterProjectInput {
+    pub key: String,
+    #[serde(default)]
+    pub coordinator: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Input payload for `register_tree` (registers or updates a tree without a seat).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterTreeInput {
+    pub machine: String,
+    pub path: String,
+    pub project: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub builds_in: Option<String>,
+    #[serde(default)]
+    pub can_push: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Filter options for `list_worktrees_filtered`.
+#[derive(Debug, Clone, Default)]
+pub struct ListWorktreesFilter<'a> {
+    pub machine: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub free: bool,
+    pub include_retired: bool,
+}
+
 /// Stored worktree designation and current lease state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
@@ -30,6 +102,16 @@ pub struct Worktree {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builds_in: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_push: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub retired: bool,
     pub active_worker_id: Option<String>,
     pub pending_worker_id: Option<String>,
     pub lease_state: String,
@@ -265,30 +347,134 @@ fn row_to_handoff(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeHandoff> 
     })
 }
 
+fn row_to_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Machine> {
+    let aliases_json: String = row.get(1)?;
+    Ok(Machine {
+        name: row.get(0)?,
+        aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+        retired: row.get::<_, i64>(2)? != 0,
+        note: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        key: row.get(0)?,
+        coordinator: row.get(1)?,
+        note: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+/// Resolve `raw` against registered machines (case-insensitive match on canonical `name` or
+/// `aliases`). When no machine is registered at all, returns `raw.trim()` unchanged so installs
+/// that do not use the registry keep working as before.
+fn resolve_machine_in_tx(conn: &Connection, raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::missing_field(field).into());
+    }
+    let mut stmt = conn.prepare("SELECT name, aliases, retired FROM machines ORDER BY name ASC")?;
+    let rows: Vec<(String, Vec<String>, bool)> = stmt
+        .query_map([], |row| {
+            let name: String = row.get(0)?;
+            let aliases_json: String = row.get(1)?;
+            let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+            let retired = row.get::<_, i64>(2)? != 0;
+            Ok((name, aliases, retired))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if rows.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+
+    for (name, aliases, _retired) in &rows {
+        if name.eq_ignore_ascii_case(trimmed)
+            || aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(name.clone());
+        }
+    }
+
+    let known: Vec<&str> = rows.iter().map(|(name, _, _)| name.as_str()).collect();
+    Err(ToolError::invalid_value(
+        field,
+        &format!(
+            "Unknown machine '{}'. Known machines: {}",
+            trimmed,
+            known.join(", ")
+        ),
+    )
+    .into())
+}
+
+/// Resolve `raw` against registered projects (case-insensitive match on `key`).
+/// When no project is registered at all, returns `raw.trim()` unchanged.
+fn resolve_project_in_tx(conn: &Connection, raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::missing_field(field).into());
+    }
+    let mut stmt = conn.prepare("SELECT key FROM projects ORDER BY key ASC")?;
+    let keys: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if keys.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+
+    for key in &keys {
+        if key.eq_ignore_ascii_case(trimmed) {
+            return Ok(key.clone());
+        }
+    }
+
+    Err(ToolError::invalid_value(
+        field,
+        &format!(
+            "Unknown project '{}'. Known projects: {}",
+            trimmed,
+            keys.join(", ")
+        ),
+    )
+    .into())
+}
+
 fn load_worktree_in_tx(conn: &Connection, worktree_id: &str) -> Result<Option<Worktree>> {
     let wt_opt = conn
         .query_row(
-            "SELECT id, machine, path, project, active_worker_id, pending_worker_id,
-                    lease_state, lease_epoch, handoff_reason, handoff_requested_at,
-                    handoff_timeout_s, created_at, updated_at
+            "SELECT id, machine, path, project, branch, builds_in, can_push, note, retired,
+                    active_worker_id, pending_worker_id, lease_state, lease_epoch,
+                    handoff_reason, handoff_requested_at, handoff_timeout_s, created_at, updated_at
              FROM worktrees WHERE id = ?1",
             params![worktree_id],
             |row| {
+                let can_push_int: Option<i64> = row.get(6)?;
                 Ok(Worktree {
                     id: row.get(0)?,
                     machine: row.get(1)?,
                     path: row.get(2)?,
                     project: row.get(3)?,
-                    active_worker_id: row.get(4)?,
-                    pending_worker_id: row.get(5)?,
-                    lease_state: row.get(6)?,
-                    lease_epoch: row.get(7)?,
-                    handoff_reason: row.get(8)?,
-                    handoff_requested_at: row.get(9)?,
-                    handoff_timeout_s: row.get(10)?,
+                    branch: row.get(4)?,
+                    builds_in: row.get(5)?,
+                    can_push: can_push_int.map(|v| v != 0),
+                    note: row.get(7)?,
+                    retired: row.get::<_, i64>(8)? != 0,
+                    active_worker_id: row.get(9)?,
+                    pending_worker_id: row.get(10)?,
+                    lease_state: row.get(11)?,
+                    lease_epoch: row.get(12)?,
+                    handoff_reason: row.get(13)?,
+                    handoff_requested_at: row.get(14)?,
+                    handoff_timeout_s: row.get(15)?,
                     seats: Vec::new(),
-                    created_at: row.get(11)?,
-                    updated_at: row.get(12)?,
+                    created_at: row.get(16)?,
+                    updated_at: row.get(17)?,
                 })
             },
         )
@@ -545,6 +731,410 @@ fn complete_handoff_in_tx(
 }
 
 impl Database {
+    /// Register or update a canonical machine name and its aliases (V022).
+    pub fn register_machine(&self, input: &RegisterMachineInput) -> Result<Machine> {
+        let name = input.name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(ToolError::missing_field("name").into());
+        }
+
+        let normalized_aliases: Option<Vec<String>> = input.aliases.as_ref().map(|list| {
+            let mut out = Vec::new();
+            for raw in list {
+                let a = raw.trim().to_ascii_lowercase();
+                if !a.is_empty() && a != name && !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+            out
+        });
+
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            // Check that none of the new aliases collide with another machine's canonical name or aliases.
+            if let Some(ref aliases) = normalized_aliases
+                && !aliases.is_empty()
+            {
+                let mut stmt = tx.prepare("SELECT name, aliases FROM machines WHERE name != ?1")?;
+                let others: Vec<(String, Vec<String>)> = stmt
+                    .query_map(params![&name], |r| {
+                        let oname: String = r.get(0)?;
+                        let ajson: String = r.get(1)?;
+                        let oaliases: Vec<String> =
+                            serde_json::from_str(&ajson).unwrap_or_default();
+                        Ok((oname, oaliases))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for a in aliases {
+                    for (oname, oaliases) in &others {
+                        if oname.eq_ignore_ascii_case(a)
+                            || oaliases.iter().any(|oa| oa.eq_ignore_ascii_case(a))
+                        {
+                            return Err(ToolError::invalid_value(
+                                "aliases",
+                                &format!("Alias '{}' is already used by machine '{}'", a, oname),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+
+            let existing: Option<Machine> = tx
+                .query_row(
+                    "SELECT name, aliases, retired, note, created_at, updated_at
+                     FROM machines WHERE name = ?1",
+                    params![&name],
+                    row_to_machine,
+                )
+                .optional()?;
+
+            if let Some(prev) = existing {
+                let aliases_vec = normalized_aliases.unwrap_or(prev.aliases);
+                let aliases_json = serde_json::to_string(&aliases_vec)?;
+                let retired = input.retired.unwrap_or(prev.retired);
+                let note = match input.note.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.note,
+                };
+                tx.execute(
+                    "UPDATE machines
+                     SET aliases = ?1, retired = ?2, note = ?3, updated_at = ?4
+                     WHERE name = ?5",
+                    params![aliases_json, i64::from(retired), note, now, &name],
+                )?;
+            } else {
+                let aliases_vec = normalized_aliases.unwrap_or_default();
+                let aliases_json = serde_json::to_string(&aliases_vec)?;
+                let retired = input.retired.unwrap_or(false);
+                let note = input
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                tx.execute(
+                    "INSERT INTO machines (name, aliases, retired, note, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![&name, aliases_json, i64::from(retired), note, now],
+                )?;
+            }
+
+            let machine = tx.query_row(
+                "SELECT name, aliases, retired, note, created_at, updated_at
+                 FROM machines WHERE name = ?1",
+                params![&name],
+                row_to_machine,
+            )?;
+            tx.commit()?;
+            Ok(machine)
+        })
+    }
+
+    /// List registered machines (excluding retired machines unless `include_retired` is true).
+    pub fn list_machines(&self, include_retired: bool) -> Result<Vec<Machine>> {
+        self.with_conn(|conn| {
+            let sql = if include_retired {
+                "SELECT name, aliases, retired, note, created_at, updated_at
+                 FROM machines ORDER BY name ASC"
+            } else {
+                "SELECT name, aliases, retired, note, created_at, updated_at
+                 FROM machines WHERE retired = 0 ORDER BY name ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let list = stmt
+                .query_map([], row_to_machine)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(list)
+        })
+    }
+
+    /// Register or update a project key and its coordinator (V022).
+    pub fn register_project(&self, input: &RegisterProjectInput) -> Result<Project> {
+        let key = input.key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(ToolError::missing_field("key").into());
+        }
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<Project> = tx
+                .query_row(
+                    "SELECT key, coordinator, note, created_at, updated_at
+                     FROM projects WHERE key = ?1",
+                    params![&key],
+                    row_to_project,
+                )
+                .optional()?;
+
+            if let Some(prev) = existing {
+                let coordinator = match input.coordinator.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.coordinator,
+                };
+                let note = match input.note.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.note,
+                };
+                tx.execute(
+                    "UPDATE projects SET coordinator = ?1, note = ?2, updated_at = ?3
+                     WHERE key = ?4",
+                    params![coordinator, note, now, &key],
+                )?;
+            } else {
+                let coordinator = input
+                    .coordinator
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let note = input
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                tx.execute(
+                    "INSERT INTO projects (key, coordinator, note, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![&key, coordinator, note, now],
+                )?;
+            }
+
+            let project = tx.query_row(
+                "SELECT key, coordinator, note, created_at, updated_at
+                 FROM projects WHERE key = ?1",
+                params![&key],
+                row_to_project,
+            )?;
+            tx.commit()?;
+            Ok(project)
+        })
+    }
+
+    /// List all registered projects ordered by key.
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, coordinator, note, created_at, updated_at
+                 FROM projects ORDER BY key ASC",
+            )?;
+            let list = stmt
+                .query_map([], row_to_project)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(list)
+        })
+    }
+
+    /// Register a tree without binding any seat, or update its facts if `(machine, path)` already
+    /// exists (V022). Validates `machine` and `project` against their registries once populated.
+    pub fn register_tree(&self, input: &RegisterTreeInput) -> Result<Worktree> {
+        let path = input.path.trim();
+        if path.is_empty() {
+            return Err(ToolError::missing_field("path").into());
+        }
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = resolve_machine_in_tx(&tx, &input.machine, "machine")?;
+            let project = resolve_project_in_tx(&tx, &input.project, "project")?;
+            let default_id = format!("{}:{}", machine, path);
+
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM worktrees WHERE id = ?1 OR (machine = ?2 AND path = ?3) LIMIT 1",
+                    params![&default_id, &machine, path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let final_id = if let Some(eid) = existing_id {
+                let prev = load_worktree_in_tx(&tx, &eid)?
+                    .ok_or_else(|| anyhow!("Worktree '{}' disappeared during update", eid))?;
+                let branch = match input.branch.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.branch,
+                };
+                let builds_in = match input.builds_in.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.builds_in,
+                };
+                let can_push = input.can_push.or(prev.can_push);
+                let note = match input.note.as_deref() {
+                    Some(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => prev.note,
+                };
+                tx.execute(
+                    "UPDATE worktrees
+                     SET project = ?1, branch = ?2, builds_in = ?3, can_push = ?4,
+                         note = ?5, retired = 0, updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        &project,
+                        branch,
+                        builds_in,
+                        can_push.map(i64::from),
+                        note,
+                        now,
+                        &eid
+                    ],
+                )?;
+                eid
+            } else {
+                let branch = input
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let builds_in = input
+                    .builds_in
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let note = input
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                tx.execute(
+                    "INSERT INTO worktrees (
+                        id, machine, path, project, branch, builds_in, can_push, note, retired,
+                        active_worker_id, lease_state, lease_epoch, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, 'idle', 1, ?9, ?9)",
+                    params![
+                        &default_id,
+                        &machine,
+                        path,
+                        &project,
+                        branch,
+                        builds_in,
+                        input.can_push.map(i64::from),
+                        note,
+                        now
+                    ],
+                )?;
+                default_id
+            };
+
+            let wt = load_worktree_in_tx(&tx, &final_id)?
+                .ok_or_else(|| anyhow!("Worktree disappeared after register_tree"))?;
+            tx.commit()?;
+            Ok(wt)
+        })
+    }
+
+    /// Take a tree out of service (`retired = 1`). Refused while any seat holds its lease
+    /// (active or pending).
+    pub fn retire_tree(&self, worktree: &str) -> Result<Worktree> {
+        let spec = worktree.trim();
+        if spec.is_empty() {
+            return Err(ToolError::missing_field("worktree").into());
+        }
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let mut row: Option<(String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, active_worker_id, pending_worker_id FROM worktrees WHERE id = ?1",
+                    params![spec],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            if row.is_none()
+                && let Ok((_, raw_machine, path)) = parse_worktree_spec(Some(spec), None, None)
+            {
+                let canonical = resolve_machine_in_tx(&tx, &raw_machine, "machine")?;
+                let canonical_id = format!("{}:{}", canonical, path);
+                row = tx
+                    .query_row(
+                        "SELECT id, active_worker_id, pending_worker_id FROM worktrees
+                         WHERE id = ?1 OR (machine = ?2 AND path = ?3) LIMIT 1",
+                        params![&canonical_id, &canonical, &path],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+            }
+
+            let Some((wt_id, active, pending)) = row else {
+                return Err(ToolError::invalid_value(
+                    "worktree",
+                    &format!("Worktree '{}' not found", spec),
+                )
+                .into());
+            };
+
+            if let Some(holder) = active.as_deref().or(pending.as_deref()) {
+                return Err(ToolError::invalid_value(
+                    "worktree",
+                    &format!(
+                        "Cannot retire worktree '{}': lease is currently held by '{}'",
+                        wt_id, holder
+                    ),
+                )
+                .into());
+            }
+
+            tx.execute(
+                "UPDATE worktrees SET retired = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, &wt_id],
+            )?;
+
+            let wt = load_worktree_in_tx(&tx, &wt_id)?
+                .ok_or_else(|| anyhow!("Worktree disappeared after retire_tree"))?;
+            tx.commit()?;
+            Ok(wt)
+        })
+    }
+
     /// Bind a worker seat to a shared worktree (auto-registering the worker and worktree if needed).
     /// If the worktree currently has no `active_worker_id` (and `make_active` is not `Some(false)`),
     /// this worker becomes the initial active holder; otherwise it joins as a parked standby seat.
@@ -553,7 +1143,7 @@ impl Database {
         if wid.is_empty() {
             return Err(ToolError::missing_field("worker_id").into());
         }
-        let (wt_id, machine, path) = parse_worktree_spec(
+        let (parsed_wt_id, raw_machine, path) = parse_worktree_spec(
             input.worktree.as_deref(),
             input.machine.as_deref(),
             input.path.as_deref(),
@@ -575,7 +1165,7 @@ impl Database {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let project = input
+        let raw_project = input
             .project
             .as_deref()
             .map(str::trim)
@@ -584,6 +1174,17 @@ impl Database {
 
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let machine = resolve_machine_in_tx(&tx, &raw_machine, "machine")?;
+            let project: Option<String> = match raw_project {
+                Some(p) => Some(resolve_project_in_tx(&tx, p, "project")?),
+                None => None,
+            };
+            let wt_id = if parsed_wt_id == format!("{}:{}", raw_machine, path) {
+                format!("{}:{}", machine, path)
+            } else {
+                parsed_wt_id
+            };
 
             let initial_seq: i64 = tx
                 .query_row(
@@ -663,22 +1264,46 @@ impl Database {
         })
     }
 
-    /// List all registered worktrees (optionally filtered by `machine` or `project`).
+    /// List registered worktrees (optionally filtered by `machine` or `project`; excludes retired).
     pub fn list_worktrees(
         &self,
         machine: Option<&str>,
         project: Option<&str>,
     ) -> Result<Vec<Worktree>> {
+        self.list_worktrees_filtered(&ListWorktreesFilter {
+            machine,
+            project,
+            free: false,
+            include_retired: false,
+        })
+    }
+
+    /// List registered worktrees with full registry filtering (`machine`, `project`, `free`,
+    /// `include_retired`). Validates `machine` and `project` filters against the registries when
+    /// populated.
+    pub fn list_worktrees_filtered(
+        &self,
+        filter: &ListWorktreesFilter<'_>,
+    ) -> Result<Vec<Worktree>> {
         self.with_conn(|conn| {
             let mut sql = String::from("SELECT id FROM worktrees WHERE 1=1");
             let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            if let Some(m) = machine {
+            if let Some(m) = filter.machine.map(str::trim).filter(|s| !s.is_empty()) {
+                let canonical = resolve_machine_in_tx(conn, m, "machine")?;
                 sql.push_str(" AND machine = ?");
-                values.push(Box::new(m.to_string()));
+                values.push(Box::new(canonical));
             }
-            if let Some(p) = project {
+            if let Some(p) = filter.project.map(str::trim).filter(|s| !s.is_empty()) {
+                let canonical = resolve_project_in_tx(conn, p, "project")?;
                 sql.push_str(" AND project = ?");
-                values.push(Box::new(p.to_string()));
+                values.push(Box::new(canonical));
+            }
+            if filter.free {
+                sql.push_str(
+                    " AND retired = 0 AND active_worker_id IS NULL AND pending_worker_id IS NULL",
+                );
+            } else if !filter.include_retired {
+                sql.push_str(" AND retired = 0");
             }
             sql.push_str(" ORDER BY id ASC");
 

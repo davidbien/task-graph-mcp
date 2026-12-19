@@ -35,7 +35,7 @@ another client would mostly mean a seat-starting script and its quota reading.
 | **Notices** | `/api/notices`: a one-line message to a seat or to a project's coordinators; held until a seat is idle when asked; scheduled notices ( once or daily, local time ) |
 | **Hand-offs** | `handoff_self`: a session leaves a note for its own next context; `tools/tg-session-start` gives it back after `/clear` ( a Claude Code SessionStart hook ) |
 | **Findings** | Any task can be graded as a finding: project, class ( release, soon, nit, later ), who it suits, effort, estimate, what it waits on; regraded, never deleted; `findings` is the chart; test gates for findings in testing |
-| **Seats and trees** | Seats bound to worktrees ( `machine:/path` ), one active lease per tree; model and effort per seat; a seat that is down is marked and not dealt to |
+| **Seats and trees** | Canonical machine and project registries (`register_machine`, `list_machines`, `register_project`, `list_projects`); trees registered without a seat (`register_tree`, `retire_tree`) and queried with `list_worktrees(project=..., free=true)`; seats bound to worktrees (`bind_worktree`, `machine:/path`), one active lease per tree; model and effort per seat; a seat that is down is marked and not dealt to |
 | **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down / switch directives that reach every seat on its next call |
 | **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
 | **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |
@@ -95,8 +95,8 @@ Forked from Oortonaut/task-graph-mcp at `75f71d6` ( March 2026 ). Besides the ad
 
 - Fixes: worker details on the dashboard that never loaded; reconnects that lost a seat's claim or tags; hardened
   HTTP, SQL and path handling; sessions revived across a server restart.
-- New migrations V009 to V019 ( directives, shared worktrees, held and scheduled notices, grades and pins, remote
-  links ). An upstream database upgrades in place.
+- New migrations V009 to V022 ( directives, shared worktrees, held and scheduled notices, grades and pins, remote
+  links, registered overlays, seat memory, machine/project/tree registry ). An upstream database upgrades in place.
 - Upstream's published crate and release binaries are the original server, not this fork: build from source.
 
 The full list is in `git log 75f71d6..`.

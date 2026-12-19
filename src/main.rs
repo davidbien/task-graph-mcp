@@ -541,7 +541,8 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "mark_file" | "unmark_file" => vec![MutationKind::FileMarkChanged],
         // Agent lifecycle & worktree hot-swap
         "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive"
-        | "add_overlay" | "remove_overlay" | "bind_worktree" | "schedule_notice"
+        | "add_overlay" | "remove_overlay" | "bind_worktree" | "register_machine"
+        | "register_project" | "register_tree" | "retire_tree" | "schedule_notice"
         | "scheduled_notices" => {
             vec![MutationKind::AgentChanged]
         }
@@ -570,7 +571,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
         | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives"
-        | "list_worktrees" => {
+        | "list_worktrees" | "list_machines" | "list_projects" => {
             vec![]
         }
         // Skills tools are read-only
@@ -1614,7 +1615,11 @@ async fn report_held_scheduled(
     .await
     .unwrap_or(true);
     if sender_absent && let Some(url) = ntfy_url {
-        let (url, text, title) = (url.to_string(), text, format!("Held: scheduled notice #{}", f.id));
+        let (url, text, title) = (
+            url.to_string(),
+            text,
+            format!("Held: scheduled notice #{}", f.id),
+        );
         let _ = tokio::task::spawn_blocking(move || {
             task_graph_mcp::remote_links::send_ntfy(&url, &title, &text, None)
         })
@@ -1752,6 +1757,8 @@ async fn api_post_notice(
 struct WorktreesQuery {
     machine: Option<String>,
     project: Option<String>,
+    free: Option<bool>,
+    include_retired: Option<bool>,
 }
 
 async fn api_list_worktrees(
@@ -1760,7 +1767,12 @@ async fn api_list_worktrees(
 ) -> Response {
     let db = Arc::clone(&server.tool_handler.load().db);
     let res = tokio::task::spawn_blocking(move || {
-        db.list_worktrees(q.machine.as_deref(), q.project.as_deref())
+        db.list_worktrees_filtered(&task_graph_mcp::db::worktrees::ListWorktreesFilter {
+            machine: q.machine.as_deref(),
+            project: q.project.as_deref(),
+            free: q.free.unwrap_or(false),
+            include_retired: q.include_retired.unwrap_or(false),
+        })
     })
     .await
     .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
@@ -1768,7 +1780,7 @@ async fn api_list_worktrees(
     match res {
         Ok(list) => Json(json!({ "worktrees": list })).into_response(),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),

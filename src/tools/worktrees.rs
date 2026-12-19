@@ -2,7 +2,10 @@
 
 use super::{get_bool, get_i64, get_string, get_string_array, make_tool};
 use crate::db::Database;
-use crate::db::worktrees::{BindWorktreeInput, HandoffReadyInput, SwapWorktreeInput};
+use crate::db::worktrees::{
+    BindWorktreeInput, HandoffReadyInput, ListWorktreesFilter, RegisterMachineInput,
+    RegisterProjectInput, RegisterTreeInput, SwapWorktreeInput,
+};
 use crate::error::ToolError;
 use anyhow::Result;
 use rmcp::model::Tool;
@@ -29,12 +32,71 @@ pub fn get_tools() -> Vec<Tool> {
         ),
         make_tool(
             "list_worktrees",
-            "List registered worktrees, their active/pending AI seats, lease epochs, and bound standby seats.",
+            "List registered worktrees, their active/pending AI seats, lease epochs, tree metadata, and bound standby seats. Retired trees are omitted unless include_retired=true.",
             json!({
-                "machine": { "type": "string", "description": "Optional filter by machine name." },
-                "project": { "type": "string", "description": "Optional filter by project key." }
+                "machine": { "type": "string", "description": "Optional filter by machine name or alias." },
+                "project": { "type": "string", "description": "Optional filter by project key." },
+                "free": { "type": "boolean", "description": "When true, return only registered, non-retired trees with no active or pending seat." },
+                "include_retired": { "type": "boolean", "description": "Include retired trees (default false; ignored when free=true)." }
             }),
             vec![],
+        ),
+        make_tool(
+            "register_machine",
+            "Register or update a canonical machine name (lowercase) and its optional aliases, note, and retired flag. Once any machine is registered, machine names in bind_worktree, register_tree, and list_worktrees are validated against this registry.",
+            json!({
+                "name": { "type": "string", "description": "Canonical lowercase machine name." },
+                "aliases": { "type": "array", "items": { "type": "string" }, "description": "Optional alternative spellings that resolve to this canonical name." },
+                "note": { "type": "string", "description": "Optional note about the machine (empty string clears)." },
+                "retired": { "type": "boolean", "description": "Optional retired flag (default false)." }
+            }),
+            vec!["name"],
+        ),
+        make_tool(
+            "list_machines",
+            "List registered canonical machines and their aliases (retired machines omitted unless include_retired=true).",
+            json!({
+                "include_retired": { "type": "boolean", "description": "Include retired machines (default false)." }
+            }),
+            vec![],
+        ),
+        make_tool(
+            "register_project",
+            "Register or update a project key, its coordinator seat, and note. Once any project is registered, tree projects in register_tree, bind_worktree, and list_worktrees are validated against this registry.",
+            json!({
+                "key": { "type": "string", "description": "Canonical project key (e.g. task, invalid, pente)." },
+                "coordinator": { "type": "string", "description": "Optional coordinator seat name (empty string clears)." },
+                "note": { "type": "string", "description": "Optional note about the project (empty string clears)." }
+            }),
+            vec!["key"],
+        ),
+        make_tool(
+            "list_projects",
+            "List registered projects and their coordinators.",
+            json!({}),
+            vec![],
+        ),
+        make_tool(
+            "register_tree",
+            "Register a physical repo tree without binding a seat, or update its facts if (machine, path) already exists.",
+            json!({
+                "machine": { "type": "string", "description": "Machine name or alias." },
+                "path": { "type": "string", "description": "Filesystem path to the repo clone on that machine." },
+                "project": { "type": "string", "description": "Project key this tree belongs to." },
+                "branch": { "type": "string", "description": "Optional default branch name (e.g. main, master, deploy)." },
+                "builds_in": { "type": "string", "description": "Optional build directory or directories." },
+                "can_push": { "type": "boolean", "description": "Optional flag indicating whether seats on this tree can git push." },
+                "note": { "type": "string", "description": "Optional note about the tree." }
+            }),
+            vec!["machine", "path", "project"],
+        ),
+        make_tool(
+            "retire_tree",
+            "Take a registered tree out of service. Refused while any seat holds its lease; retired trees are omitted from list_worktrees unless include_retired=true.",
+            json!({
+                "worktree": { "type": "string", "description": "Worktree ID or 'machine:/path' spec to retire." }
+            }),
+            vec!["worktree"],
         ),
         make_tool(
             "swap_worktree",
@@ -96,8 +158,81 @@ pub fn bind_worktree(db: &Database, args: Value) -> Result<Value> {
 pub fn list_worktrees(db: &Database, args: Value) -> Result<Value> {
     let machine = get_string(&args, "machine");
     let project = get_string(&args, "project");
-    let list = db.list_worktrees(machine.as_deref(), project.as_deref())?;
+    let free = get_bool(&args, "free").unwrap_or(false);
+    let include_retired = get_bool(&args, "include_retired").unwrap_or(false);
+    let list = db.list_worktrees_filtered(&ListWorktreesFilter {
+        machine: machine.as_deref(),
+        project: project.as_deref(),
+        free,
+        include_retired,
+    })?;
     Ok(json!({ "worktrees": list }))
+}
+
+/// Handle `register_machine`.
+pub fn register_machine(db: &Database, args: Value) -> Result<Value> {
+    let name = get_string(&args, "name").ok_or_else(|| ToolError::missing_field("name"))?;
+    let input = RegisterMachineInput {
+        name,
+        aliases: get_string_array(&args, "aliases"),
+        note: get_string(&args, "note"),
+        retired: get_bool(&args, "retired"),
+    };
+    let machine = db.register_machine(&input)?;
+    Ok(json!({ "ok": true, "machine": machine }))
+}
+
+/// Handle `list_machines`.
+pub fn list_machines(db: &Database, args: Value) -> Result<Value> {
+    let include_retired = get_bool(&args, "include_retired").unwrap_or(false);
+    let list = db.list_machines(include_retired)?;
+    Ok(json!({ "machines": list }))
+}
+
+/// Handle `register_project`.
+pub fn register_project(db: &Database, args: Value) -> Result<Value> {
+    let key = get_string(&args, "key").ok_or_else(|| ToolError::missing_field("key"))?;
+    let input = RegisterProjectInput {
+        key,
+        coordinator: get_string(&args, "coordinator"),
+        note: get_string(&args, "note"),
+    };
+    let project = db.register_project(&input)?;
+    Ok(json!({ "ok": true, "project": project }))
+}
+
+/// Handle `list_projects`.
+pub fn list_projects(db: &Database, _args: Value) -> Result<Value> {
+    let list = db.list_projects()?;
+    Ok(json!({ "projects": list }))
+}
+
+/// Handle `register_tree`.
+pub fn register_tree(db: &Database, args: Value) -> Result<Value> {
+    let machine =
+        get_string(&args, "machine").ok_or_else(|| ToolError::missing_field("machine"))?;
+    let path = get_string(&args, "path").ok_or_else(|| ToolError::missing_field("path"))?;
+    let project =
+        get_string(&args, "project").ok_or_else(|| ToolError::missing_field("project"))?;
+    let input = RegisterTreeInput {
+        machine,
+        path,
+        project,
+        branch: get_string(&args, "branch"),
+        builds_in: get_string(&args, "builds_in"),
+        can_push: get_bool(&args, "can_push"),
+        note: get_string(&args, "note"),
+    };
+    let wt = db.register_tree(&input)?;
+    Ok(json!({ "ok": true, "worktree": wt }))
+}
+
+/// Handle `retire_tree`.
+pub fn retire_tree(db: &Database, args: Value) -> Result<Value> {
+    let worktree =
+        get_string(&args, "worktree").ok_or_else(|| ToolError::missing_field("worktree"))?;
+    let wt = db.retire_tree(&worktree)?;
+    Ok(json!({ "ok": true, "worktree": wt }))
 }
 
 /// Handle `swap_worktree`.

@@ -559,9 +559,15 @@ impl ToolHandler {
             "set_directive" => json(directives::set_directive(&self.db, arguments)),
             "list_directives" => json(directives::list_directives(&self.db, arguments)),
 
-            // Worktree & hot-hot AI swap tools
+            // Worktree & hot-hot AI swap tools (plus machine/project/tree registry)
             "bind_worktree" => json(worktrees::bind_worktree(&self.db, arguments)),
             "list_worktrees" => json(worktrees::list_worktrees(&self.db, arguments)),
+            "register_machine" => json(worktrees::register_machine(&self.db, arguments)),
+            "list_machines" => json(worktrees::list_machines(&self.db, arguments)),
+            "register_project" => json(worktrees::register_project(&self.db, arguments)),
+            "list_projects" => json(worktrees::list_projects(&self.db, arguments)),
+            "register_tree" => json(worktrees::register_tree(&self.db, arguments)),
+            "retire_tree" => json(worktrees::retire_tree(&self.db, arguments)),
             "swap_worktree" => json(worktrees::swap_worktree(&self.db, arguments)),
             "handoff_ready" => json(worktrees::handoff_ready(&self.db, arguments)),
             "assume_handoff" => json(worktrees::assume_handoff(&self.db, arguments)),
