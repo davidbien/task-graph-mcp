@@ -42,12 +42,15 @@ A pool's state is that of its worse window; on a tie the weekly window's reason 
 not give ( Claude Code gives no 5-hour window on some plans ) is neutral. The numbers can be wrong ( Antigravity has
 shown 20 % left while refusing with "Baseline model quota reached" ): an agent's quota error beats any percentage.
 
-Directives, per pool, to every seat ( `*` ), a machine, or a seat by name:
+Directives, per pool, for every seat ( `*` ), a machine, or a seat by name. **task-graph delivers them to the
+coordinators only** ( V023 ): a seat tagged `coordinator`, or a registered project's coordinator, hears them on its
+tool calls and its wait. A coordinator passes a directive on to its workers with `set_directive( target, pool,
+action )` - or overrides it by passing nothing on. A worker never hears the poller directly.
 
 - `WIND_DOWN` / `STAND_DOWN`, with `until`: the reset of the window that caused it.
 - `STAND_UP`: the pool is OK again; listed for an hour after it recovers.
 - **The worker reserve** ( Settings page, `worker_reserve_pct`; Claude's default 25 % ): at or under it, each seat
-  of the pool that is not a coordinator gets its own `STAND_DOWN`, by name, so the
+  of the pool that is not a coordinator is named in a `STAND_DOWN` ( delivered to the coordinators ), so the
   coordinators keep the rest.
 
 Work does not move by itself: when a pool stands down, its coordinators stand its seats down and start seats on
@@ -67,8 +70,10 @@ another pool in the same trees, as gradually as they choose.
    It draws one line ( model, folder, % left of each window, context used, the pool's state when not OK ) and
    writes `~/.claude/quota-now.json`. Only the terminal app runs a status line, not the VS Code extension: where
    every session is in VS Code, set `claude_refresh_minutes` ( below ).
-3. **The hook** ( optional ): tells a Claude session when its pool is not OK, once, then again only on a change or
-   after 20 minutes. Beside any hooks already there:
+3. **The hook** ( optional; leave it out where workers run Claude sessions ): tells a Claude session when its pool
+   is not OK, once, then again only on a change or after 20 minutes. It reads the poller's status directly, so it
+   bypasses the coordinators: it suits a machine where the only Claude session is the one the owner works in.
+   Beside any hooks already there:
 
    ```json
    "hooks": {
@@ -161,8 +166,9 @@ the SSH the probe used, so the token never leaves that machine and the server ma
 
 - `POST /api/workers/profiles`: each named session's model and effort. The server updates the seats it knows by
   name and never creates one, so the dashboard's Model and Effort columns show what each session really runs.
-- `POST /api/directives/sync`: the poll's directives, whole; the server clears what is gone. Every seat's next
-  tool call and `tg-wait` carry the ones for it.
+- `POST /api/directives/sync`: the poll's directives, whole; the server clears what is gone ( its own, never a
+  coordinator's ). Every coordinator's next tool call and `tg-wait` carry them; workers get what a coordinator
+  passes on.
 
 A failure is logged and never stops a poll.
 

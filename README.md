@@ -22,7 +22,8 @@ another client would mostly mean a seat-starting script and its quota reading.
 - **Every seat waits on the server** with `tools/tg-wait` in the background: a long poll that wakes it when a task is
   dealt to it, a notice arrives, or ( for a coordinator ) a seat of its project changes. No polling, no idle tokens.
 - **The quota poller** ( `quota/` ) reads each subscription pool every 2 minutes, judges whether it lasts to its
-  reset at the rate it is being spent, and tells the seats to wind down, stand down, or switch pools.
+  reset at the rate it is being spent, and tells the coordinators when to wind down or stand down; each
+  coordinator passes that on to its seats, or overrides it.
 - **The dashboard** ( `--ui web` ) shows the team: who works on what, in which project and tree, the tasks, the
   findings, the notices, the quota and its settings.
 
@@ -37,7 +38,7 @@ another client would mostly mean a seat-starting script and its quota reading.
 | **Hand-offs** | `handoff_self`: a session leaves a note for its own next context; `tools/tg-session-start` gives it back after `/clear` ( a Claude Code SessionStart hook ) |
 | **Findings** | Any task can be graded as a finding: project, class ( release, soon, nit, later ), who it suits, effort, estimate, what it waits on; regraded, never deleted; `findings` is the chart; test gates for findings in testing |
 | **Seats and trees** | Canonical machine and project registries (`register_machine`, `list_machines`, `register_project`, `list_projects`); trees registered without a seat (`register_tree`, `retire_tree`) and queried with `list_worktrees(project=..., free=true)`; seats bound to worktrees (`bind_worktree`, `machine:/path`), one active lease per tree; model and effort per seat; a seat that is down is marked and not dealt to |
-| **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down / switch directives that reach every seat on its next call |
+| **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down directives that reach the coordinators on their next call; a coordinator passes them on to its seats ( `set_directive` ) or not |
 | **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
 | **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |
 | **Dashboard** | Team view by coordinator, a sortable Workers table ( task, project, coordinator, model, effort, workspace ), Tasks, Findings, Notices, Quota, Settings; works on a phone |
