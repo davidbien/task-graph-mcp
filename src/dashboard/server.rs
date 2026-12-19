@@ -1894,6 +1894,22 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// The narrow-window and phone rules every page links ( templates/responsive.css ).
+async fn responsive_css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        super::templates::RESPONSIVE_CSS,
+    )
+}
+
+/// The script every page links, which labels table cells for the phone layout ( templates/responsive.js ).
+async fn responsive_js() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        super::templates::RESPONSIVE_JS,
+    )
+}
+
 /// Health check endpoint.
 async fn health() -> impl IntoResponse {
     Json(HealthResponse {
@@ -3161,6 +3177,8 @@ fn build_router(state: DashboardServer) -> Router {
         // Page routes
         .route("/", get(root))
         .route("/workers", get(workers_page))
+        .route("/static/responsive.css", get(responsive_css))
+        .route("/static/responsive.js", get(responsive_js))
         .route("/tasks", get(tasks_page))
         .route(
             "/tasks/{task_id}",
@@ -3421,6 +3439,31 @@ pub fn start_server_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_page_links_the_shared_phone_rules() {
+        use super::super::templates as t;
+        for (name, page) in [
+            ("base", t::BASE_TEMPLATE),
+            ("index", t::INDEX_TEMPLATE),
+            ("workers", t::WORKERS_TEMPLATE),
+            ("tasks", t::TASKS_TEMPLATE),
+            ("task_detail", t::TASK_DETAIL_TEMPLATE),
+            ("activity", t::ACTIVITY_TEMPLATE),
+            ("findings", t::FINDINGS_TEMPLATE),
+            ("notices", t::NOTICES_TEMPLATE),
+            ("file_marks", t::FILE_MARKS_TEMPLATE),
+            ("metrics", t::METRICS_TEMPLATE),
+            ("dep_graph", t::DEP_GRAPH_TEMPLATE),
+            ("sql_query", t::SQL_QUERY_TEMPLATE),
+            ("quota", t::QUOTA_TEMPLATE),
+            ("settings", t::SETTINGS_TEMPLATE),
+        ] {
+            assert!(page.contains(r#"href="/static/responsive.css""#), "{name} lacks responsive.css");
+            assert!(page.contains(r#"src="/static/responsive.js""#), "{name} lacks responsive.js");
+            assert!(page.contains(r#"name="viewport""#), "{name} lacks the viewport meta");
+        }
+    }
 
     #[test]
     fn worker_rows_carry_sort_keys_for_every_sortable_column() {

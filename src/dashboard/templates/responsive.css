@@ -1,0 +1,59 @@
+/* Shared by every dashboard page ( linked last in each page's head, so it wins over the page's own rules ).
+   Any width: the menu wraps rather than pushing the page wide, and a card grows to hold its table, so the frame
+   always encloses it and the window's own scroll bar - always in view - pans across a table too wide to fit.
+   Phone width: each table row is a stacked block, every value beside its column's name ( responsive.js copies
+   the names from the table's head into each cell's data-label ). */
+
+nav { flex-wrap: wrap; row-gap: 0.5rem; }
+nav .nav-links { flex-wrap: wrap; row-gap: 0.25rem; }
+.card:has(table) { min-width: min-content; }
+
+@media (max-width: 700px) {
+    nav { padding: 0.5rem 0.75rem; gap: 0.5rem 1rem; }
+    nav .nav-links { gap: 0.15rem; }
+    nav a { padding: 0.3rem 0.55rem; font-size: 0.9rem; }
+    main { padding: 1rem 0.6rem; }
+    h1 { font-size: 1.5rem; margin-bottom: 1rem; }
+    .card { padding: 0.9rem 0.75rem; }
+    .card-header { flex-wrap: wrap; gap: 0.5rem; }
+    .refresh-indicator { display: none; }
+    /* Two- and three-column card grids take one column, and a card never forces its column wider. */
+    .grid-2, .grid-3 { grid-template-columns: minmax(0, 1fr); }
+    .grid > * { min-width: 0; }
+    /* Ids and titles shown in full on a phone, not cut to "...". */
+    table.stackable .task-id, table.stackable .task-title { max-width: none; white-space: normal; overflow: visible; }
+
+    /* A table on a phone: each row a block, each value with its column's name pinned at its left. */
+    table.stackable, table.stackable tbody { display: block; width: 100%; }
+    table.stackable thead { display: none; }
+    table.stackable tr { display: block; }
+    table.stackable tr.detail-row:not(.show) { display: none; }
+    table.stackable td {
+        display: block;
+        position: relative;
+        min-height: 1.6rem;
+        padding: 0.2rem 0.25rem 0.2rem 7.25rem;
+        border-bottom: none;
+        overflow-wrap: anywhere;
+        text-align: left;
+    }
+    table.stackable td::before {
+        content: attr(data-label);
+        position: absolute;
+        left: 0.25rem;
+        top: 0.3rem;
+        width: 6.5rem;
+        color: var(--text-secondary, #6c6878);
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        overflow-wrap: normal;
+    }
+    /* A cell with no column name ( a row-wide detail, an expander ) spans the row; an empty cell is not shown. */
+    table.stackable td[data-label=""] { padding-left: 0.25rem; }
+    table.stackable td[data-label=""]::before { display: none; }
+    table.stackable td:empty { display: none; }
+    table.stackable td .tag, table.stackable td .badge { white-space: nowrap; overflow-wrap: normal; }
+    table.stackable tr > td:first-of-type { padding-top: 0.6rem; }
+    table.stackable tr > td:last-of-type { padding-bottom: 0.6rem; border-bottom: 1px solid var(--bg-tertiary, #2b2452); }
+    table.stackable input, table.stackable select, table.stackable textarea { max-width: 100%; }
+}

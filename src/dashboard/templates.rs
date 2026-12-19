@@ -44,3 +44,7 @@ pub const QUOTA_TEMPLATE: &str = include_str!("templates/quota.html");
 
 /// The quota settings page: when each pool winds down, stands down and hands over ( settings.json ).
 pub const SETTINGS_TEMPLATE: &str = include_str!("templates/settings.html");
+
+/// Shared by every page: the narrow-window and phone rules, and the script that labels table cells for them.
+pub const RESPONSIVE_CSS: &str = include_str!("templates/responsive.css");
+pub const RESPONSIVE_JS: &str = include_str!("templates/responsive.js");

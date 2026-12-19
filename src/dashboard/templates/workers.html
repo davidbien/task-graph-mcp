@@ -164,12 +164,18 @@
             background-color: var(--bg-tertiary);
         }
 
-        /* The table is wide: the page takes the window's width, and the card scrolls rather than overflows */
+        /* The table is wide: the page takes the window's width; narrower, the card grows and the window pans ( responsive.css ) */
         main { max-width: none; }
-        #workers-list { overflow-x: auto; }
-        #workers-list th, #workers-list td { padding: 0.6rem 0.5rem; }
-        #workers-list .worker-status, #workers-list td:nth-child(6) { white-space: nowrap; }
-        #workers-list td:nth-child(5) { min-width: 16rem; }
+        #workers-list .worker-status { white-space: nowrap; }
+        @media (max-width: 700px) {
+            /* The whole row opens its details: the expander column is not needed on a phone. */
+            #workers-list tr.expandable-row td:first-child { display: none; }
+        }
+        @media (min-width: 701px) {
+            #workers-list th, #workers-list td { padding: 0.6rem 0.5rem; }
+            #workers-list td:nth-child(6) { white-space: nowrap; }
+            #workers-list td:nth-child(5) { min-width: 16rem; }
+        }
 
         /* Sortable headers: a click sorts by the column, a second click reverses */
         th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
@@ -442,6 +448,8 @@
             to { transform: translateX(0); opacity: 1; }
         }
     </style>
+    <link rel="stylesheet" href="/static/responsive.css">
+    <script src="/static/responsive.js"></script>
 </head>
 <body>
     <nav>
