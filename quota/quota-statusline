@@ -63,7 +63,7 @@ def main():
             left = 100 - float(w["used_percentage"])
             when = hhmm(w.get("resets_at")) if key == "five_hour" else time.strftime(
                 "%a %H:%M", time.localtime(w["resets_at"])) if w.get("resets_at") else "?"
-            parts.append("%s %.0f%% left (%s)" % (label, left, when))
+            parts.append("%s %.2f%% left (%s)" % (label, left, when))
     ctx = (d.get("context_window") or {}).get("used_percentage")
     if ctx is not None:
         parts.append("ctx %.0f%%" % float(ctx))

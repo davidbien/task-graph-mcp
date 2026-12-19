@@ -247,7 +247,7 @@
                 if (!ws) continue;
                 const st = ws.state || (pools[pool] || {}).state || "";
                 rows.push(`<tr><td>${esc(pool)}</td><td>${esc(wname)}</td>
-                    <td class="num">${ws.remaining_pct != null ? ws.remaining_pct.toFixed(0) + "%" : "-"}</td>
+                    <td class="num">${ws.remaining_pct != null ? ws.remaining_pct.toFixed(2) + "%" : "-"}</td>
                     <td class="num">${ws.rate_pct_per_hour != null ? ws.rate_pct_per_hour.toFixed(2) + " %/h" : "-"}</td>
                     <td class="num">${ws.empties_at ? esc(fmtTime(ws.empties_at)) : "-"}</td>
                     <td class="num">${ws.resets_at ? esc(fmtTime(ws.resets_at)) : "-"}</td>
@@ -279,7 +279,7 @@
                 const box = document.createElement("div");
                 box.className = "window";
                 box.innerHTML = `<h3>${esc(wname)}</h3><div class="label">Remaining ( % of the window )</div>`;
-                box.appendChild(chart(segs, x0, x1, 100, v => v.toFixed(0) + "%", v => v.toFixed(1) + "% left"));
+                box.appendChild(chart(segs, x0, x1, 100, v => v.toFixed(0) + "%", v => v.toFixed(2) + "% left"));
                 const lab = document.createElement("div");
                 lab.className = "label";
                 lab.textContent = "Burn rate ( %/h, the drop over the last 30 minutes; a reset breaks the line )";

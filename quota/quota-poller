@@ -367,7 +367,7 @@ def meaningful_change(new, old, cfg):
 
 
 def pct(w):
-    return "-" if not w else "%.0f%%" % w["remaining_pct"]
+    return "-" if not w else "%.2f%%" % w["remaining_pct"]
 
 
 def summary(status):

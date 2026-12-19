@@ -385,32 +385,32 @@ def judge_window(r, now, policy, history=None):
     if sd is None:
         sd = policy.get("stand_down_pct_credits" if policy.get("allow_credits") else "stand_down_pct_no_credits")
     if sd and rem <= sd:
-        return "STAND_DOWN", "%.0f%% left: at the stand-down mark of %s%%" % (rem, sd), facts
+        return "STAND_DOWN", "%.2f%% left: at the stand-down mark of %s%%" % (rem, sd), facts
     if policy.get("wind_down_pct") is not None and rem <= policy["wind_down_pct"]:
-        return "WIND_DOWN", "%.0f%% left: at the wind-down mark of %s%%" % (rem, policy["wind_down_pct"]), facts
+        return "WIND_DOWN", "%.2f%% left: at the wind-down mark of %s%%" % (rem, policy["wind_down_pct"]), facts
     if policy.get("time_limit") is False:
-        return "OK", "%.0f%% left; the time limit is off" % rem, facts
+        return "OK", "%.2f%% left; the time limit is off" % rem, facts
     if rate is None:
         if rem < policy["no_rate_stand_down_pct"]:
-            return "STAND_DOWN", "%.0f%% left, no rate yet" % rem, facts
+            return "STAND_DOWN", "%.2f%% left, no rate yet" % rem, facts
         if rem < policy["no_rate_wind_down_pct"]:
-            return "WIND_DOWN", "%.0f%% left, no rate yet" % rem, facts
-        return "OK", "%.0f%% left, no rate yet" % rem, facts
+            return "WIND_DOWN", "%.2f%% left, no rate yet" % rem, facts
+        return "OK", "%.2f%% left, no rate yet" % rem, facts
     if rate <= 0 or rem / rate > 24 * 365:
         # Not being used, or so slowly that it would outlast a year ( and its date the calendar ).
         facts["lasts_to_reset"] = True
-        return "OK", "%.0f%% left, not being used" % rem, facts
+        return "OK", "%.2f%% left, not being used" % rem, facts
     empties = now + int(rem / rate * 3600)
     facts["empties_at"] = empties
     facts["empties_at_iso"] = iso(empties)
     resets = r.get("resets_at")
     if resets and empties >= resets:
         facts["lasts_to_reset"] = True
-        return "OK", "%.0f%% left at %.1f%%/h: lasts to the reset ( %s of use left, reset in %s )" % (
+        return "OK", "%.2f%% left at %.1f%%/h: lasts to the reset ( %s of use left, reset in %s )" % (
             rem, rate, hm(empties - now), hm(resets - now)), facts
     facts["lasts_to_reset"] = False
     left = empties - now
-    why = "%.0f%% left at %.1f%%/h ( %s ): empty in %s, %s before the reset" % (
+    why = "%.2f%% left at %.1f%%/h ( %s ): empty in %s, %s before the reset" % (
         rem, rate, basis, hm(left), hm(resets - empties) if resets else "?")
     if left <= policy["stand_down_minutes"] * 60:
         return "STAND_DOWN", why, facts
@@ -475,7 +475,7 @@ def directives(pools, previous_pools, now, policy, settings=None, workers=None):
         left = least_left(st)
         if (st["state"] not in ("WIND_DOWN", "STAND_DOWN") and reserve is not None and left is not None
                 and left <= reserve):
-            why = "%s at %.0f%% left, at its reserve for coordinators of %s%%: workers stand down" % (p, left, reserve)
+            why = "%s at %.2f%% left, at its reserve for coordinators of %s%%: workers stand down" % (p, left, reserve)
             low = [st[w] for w in WINDOWS if st.get(w) and st[w].get("remaining_pct") is not None
                    and st[w]["remaining_pct"] <= reserve]
             until = max((w.get("resets_at_iso") for w in low if w.get("resets_at_iso")), default=None)

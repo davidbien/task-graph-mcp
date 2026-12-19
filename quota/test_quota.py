@@ -365,7 +365,7 @@ class Scripts(unittest.TestCase):
             out = subprocess.run([sys.executable, os.path.join(HERE, "quota-statusline")], input=json.dumps(inp),
                                  env=dict(os.environ, QUOTA_NOW_FILE=qn, QUOTA_STATUS_FILE=os.path.join(d, "none.json")), stdout=subprocess.PIPE,
                                  universal_newlines=True).stdout
-            self.assertIn("wk 68% left", out)
+            self.assertIn("wk 68.00% left", out)
             self.assertEqual(json.load(open(qn))["rate_limits"]["seven_day"]["used_percentage"], 32)
             # No rate limits ( an API-key session, or before the first answer ): no file written.
             os.remove(qn)

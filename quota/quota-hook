@@ -70,7 +70,7 @@ def note(status, local, now, policy, me=None):
     for w, label in (("five_hour", "5-hour"), ("weekly", "weekly")):
         r = pool.get(w) if pool else None
         if r:
-            nums.append("%s window %.0f%% left, resets %s" % (label, r["remaining_pct"], local_time(r.get("resets_at"))))
+            nums.append("%s window %.2f%% left, resets %s" % (label, r["remaining_pct"], local_time(r.get("resets_at"))))
     action = "STAND_UP" if state not in ("WIND_DOWN", "STAND_DOWN") else state
     text = "Claude subscription quota: %s. Quota state %s ( %s, by %s ). %s asks: %s." % (
         "; ".join(nums) or "no numbers", action, pool.get("reason", ""), pool.get("source", "the coordinator"),

@@ -35,7 +35,7 @@ foreach ($k in @(@('five_hour', '5h', 'HH:mm'), @('seven_day', 'wk', 'ddd HH:mm'
     if ($w -and $null -ne $w.used_percentage) {
         $left = 100 - [double]$w.used_percentage
         $when = if ($w.resets_at) { [DateTimeOffset]::FromUnixTimeSeconds([int64]$w.resets_at).LocalDateTime.ToString($k[2]) } else { '?' }
-        $parts += ('{0} {1:N0}% left ({2})' -f $k[1], $left, $when)
+        $parts += ('{0} {1:N2}% left ({2})' -f $k[1], $left, $when)
     }
 }
 if ($null -ne $d.context_window.used_percentage) { $parts += ('ctx {0:N0}%' -f [double]$d.context_window.used_percentage) }
