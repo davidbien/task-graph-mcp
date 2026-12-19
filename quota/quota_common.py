@@ -679,7 +679,16 @@ def parse_sessions(text, machine):
             continue
         s["machine"] = machine
         k = (s.get("tool") or "claude", s.get("name"))
-        if k not in out or (s.get("last_s") or 0) > (out[k].get("last_s") or 0):
+        old = out.get(k)
+        if old and old.get("id") and old.get("id") == s.get("id"):
+            # One conversation listed twice: agy keeps a summary in ~/.gemini/antigravity and in antigravity-cli, but
+            # its generations ( the model ) in one only; the copy that has the model wins ( 2026-12-19: "?" won ).
+            known = lambda x: (x.get("model") or "?") != "?"
+            if known(old) != known(s):
+                keep = old if known(old) else s
+                out[k] = dict(keep, last_s=max(s.get("last_s") or 0, old.get("last_s") or 0))
+                continue
+        if old is None or (s.get("last_s") or 0) > (old.get("last_s") or 0):
             out[k] = s
     return sorted(out.values(), key=lambda s: -(s.get("last_s") or 0))
 

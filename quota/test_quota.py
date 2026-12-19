@@ -243,6 +243,16 @@ class Sessions(unittest.TestCase):
         self.assertIsNone(qc.model_flag(dict(ss[1], machine="m2"), self.ALLOWED))
         self.assertEqual(qc.model_short("claude-opus-5-5"), "opus 5.5")
 
+    def test_agy_conversation_listed_twice_keeps_its_model(self):
+        # agy lists a conversation in two summary databases, its generations ( the model ) in one only.
+        text = "\n".join([
+            'S {"tool": "agy", "name": "c1", "model": "gemini-4-carbon", "effort": "high", "last_s": 100, "id": "d6"}',
+            'S {"tool": "agy", "name": "c1", "model": "?", "effort": null, "last_s": 170, "id": "d6"}'])
+        ss = qc.parse_sessions(text, "m")
+        self.assertEqual((ss[0]["model"], ss[0]["effort"], ss[0]["last_s"]), ("gemini-4-carbon", "high", 170))
+        ss = qc.parse_sessions("\n".join(reversed(text.splitlines())), "m")
+        self.assertEqual((ss[0]["model"], ss[0]["last_s"]), ("gemini-4-carbon", 170), "in either order")
+
     def test_the_reader_reads_a_transcript(self):
         with tempfile.TemporaryDirectory() as home:
             d = os.path.join(home, ".claude", "projects", "-x-proj")
