@@ -435,9 +435,16 @@ fn collect_events(
         if opts.include_directives {
             // A worker's wait never hears the quota poller's directives: its coordinator passes them on, or not
             // ( David, 2026-12-19 ). A wait with no seat named ( a dashboard ) hears them all.
+            // A wait that names no seat but watches given seats ( `worker_ids`, e.g. a worker's wait run with
+            // --no-heartbeat ) counts as a coordinator's only if every seat it watches is one.
             let waiter = opts.seat.as_deref().or(opts.heartbeat_worker.as_deref());
-            let waiter_is_coordinator =
-                waiter.is_none_or(|w| crate::db::directives::seat_is_coordinator(conn, w));
+            let waiter_is_coordinator = match (waiter, opts.worker_ids.as_ref()) {
+                (Some(w), _) => crate::db::directives::seat_is_coordinator(conn, w),
+                (None, Some(ids)) => ids
+                    .iter()
+                    .all(|w| crate::db::directives::seat_is_coordinator(conn, w)),
+                (None, None) => true,
+            };
             for d in query_directive_events_since(conn, directive_cursor)? {
                 directive_cursor = d.id;
                 if !crate::db::directives::directive_reaches(&d, waiter_is_coordinator) {
@@ -450,7 +457,21 @@ fn collect_events(
                         .is_none_or(|allowed| allowed.contains(&d.target))
                         && in_project(opts, Some(&d.target)));
                 if target_matches {
-                    lines.push(format_directive(&d));
+                    let mut line = format_directive(&d);
+                    // The pool is well again: say which directives coordinators passed on are still in force,
+                    // since nothing lifts those but the coordinator ( V023 ).
+                    if d.source == crate::db::directives::SOURCE_POLLER
+                        && (d.action == "STAND_UP" || d.action == "CLEARED")
+                    {
+                        let left = passed_on_still_active(conn, &d.pool);
+                        if !left.is_empty() {
+                            line.push_str(&format!(
+                                " | still passed on by a coordinator: {} - lift with set_directive( target, pool, action=\"CLEAR\" )",
+                                left.join(", ")
+                            ));
+                        }
+                    }
+                    lines.push(line);
                     if lines.len() >= opts.limit {
                         return Ok((cursor, directive_cursor, worker_event_cursor, lines));
                     }
@@ -513,6 +534,25 @@ fn query_sequence_events_since(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(events)
+}
+
+/// The active directives coordinators set for `pool` ( or for every pool ), as `ACTION target`: what a coordinator
+/// must lift itself once the poller says the pool is well again.
+fn passed_on_still_active(conn: &Connection, pool: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT action, target FROM directives
+         WHERE active = 1 AND source = 'coordinator' AND action IN ('WIND_DOWN', 'STAND_DOWN', 'WAIT')
+           AND ( pool = ?1 OR pool = '*' OR ?1 = '*' )
+         ORDER BY id",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![pool], |r| {
+            Ok(format!("{} {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
 }
 
 fn query_directive_events_since(conn: &Connection, since_id: i64) -> Result<Vec<Directive>> {

@@ -577,7 +577,7 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
     """Sends each task-graph machine its sessions' model and effort: a machine whose entry has
     `"task_graph": true` gets, over the SSH the probe used ( or locally ), a POST to its own task-graph server's
     /api/workers/profiles ( the server updates the seats it knows; the rest it reports, never creates ). With the
-    poll's directives ( not None ) it gets them too, whole, at /api/directives/sync - so every seat's next tool call
+    poll's directives ( not None ) it gets them too, whole, at /api/directives/sync - so every coordinator's next tool call
     and tg-wait carry WIND_DOWN / STAND_DOWN / STAND_UP. Never raises; logs a failure, a poll that changed a seat
     and the directives changed. Returns { machine: answer }."""
     runner = runner or run

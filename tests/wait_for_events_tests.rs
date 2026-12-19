@@ -1199,6 +1199,11 @@ async fn a_workers_wait_never_hears_the_pollers_directives() {
         c
     );
 
+    // A wait that names no seat but watches a worker is a worker's wait too.
+    let by_ids = json!({ "since_directive_id": 0, "timeout_s": 0, "worker_ids": ["w1"] });
+    let w0 = call_json(&handler, &ctx, "wait_for_events", by_ids).await;
+    assert!(w0["events"].as_array().unwrap().is_empty(), "w0={}", w0);
+
     db.set_directive(&stand_down("w1")).unwrap();
     let w2 = call_json(&handler, &ctx, "wait_for_events", wait("w1")).await;
     assert!(
@@ -1208,5 +1213,26 @@ async fn a_workers_wait_never_hears_the_pollers_directives() {
             .contains("directive STAND_DOWN"),
         "w2={}",
         w2
+    );
+
+    // The pool recovers: the poller's sync lifts its own directive, never the coordinator's, and the coordinator
+    // is told what it passed on is still in force. The worker hears nothing of the poller's clear.
+    let before = db.get_max_directive_id().unwrap();
+    db.sync_directives(&[]).unwrap();
+    let since =
+        |seat: &'static str| json!({ "since_directive_id": before, "timeout_s": 0, "seat": seat });
+    let c2 = call_json(&handler, &ctx, "wait_for_events", since("orc-x")).await;
+    let line = c2["events"][0].as_str().unwrap();
+    assert!(line.contains("directive CLEARED"), "c2={}", c2);
+    assert!(
+        line.contains("still passed on by a coordinator: STAND_DOWN w1"),
+        "c2={}",
+        c2
+    );
+    let w3 = call_json(&handler, &ctx, "wait_for_events", since("w1")).await;
+    assert!(w3["events"].as_array().unwrap().is_empty(), "w3={}", w3);
+    assert_eq!(
+        db.list_directives(Some("w1"), None, false).unwrap().len(),
+        1
     );
 }
