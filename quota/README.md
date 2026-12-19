@@ -31,8 +31,11 @@ what is left it projects when the window empties, and compares that with the res
 | State | When | What it asks |
 |---|---|---|
 | `OK` | the window lasts to its reset at its rate, or empties more than 30 minutes from now | nothing |
-| `WIND_DOWN` | projected empty within 30 minutes, before the reset; with no rate yet, under 10 %; at the Settings page's wind-down % | finish the step in hand, start no new large task, commit what is done |
-| `STAND_DOWN` | projected empty within 10 minutes, before the reset; 1 % or less; with no rate yet, under 3 %; at the Settings page's stand-down %; an agent's quota error ( `quota-signal` ); a manual override | commit ( partial work too ), write a handoff note, report, stop work - with `tg-wait` still armed |
+| `WIND_DOWN` | the time limit: projected empty within 30 minutes, before the reset ( with no rate yet, under 10 % ); at the Settings page's wind-down % | finish the step in hand, start no new large task, commit what is done |
+| `STAND_DOWN` | the hard stop: at the Settings page's stand-down % ( empty: 1 % where credit use is allowed, else 2 %; 0: none, the pool runs into its credits ); the time limit: projected empty within 10 minutes ( with no rate yet, under 3 % ); an agent's quota error ( `quota-signal` ); a manual override | commit ( partial work too ), write a handoff note, report, stop work - with `tg-wait` still armed |
+
+Per pool on the Settings page: **Allow credit usage** ( the hard stop's default, 1 % rather than 2 %: a hand-off
+that runs past it goes on credits ) and the **Time limit** ( on by default; off, only the % marks count ).
 | `STALE` / `UNKNOWN` | the newest reading is older than 30 minutes, or its window has reset since, or there is none | nothing is known: never treated as healthy, never a reason to stop |
 
 A pool's state is that of its worse window; on a tie the weekly window's reason is given. A window the source does
@@ -42,15 +45,13 @@ shown 20 % left while refusing with "Baseline model quota reached" ): an agent's
 Directives, per pool, to every seat ( `*` ), a machine, or a seat by name:
 
 - `WIND_DOWN` / `STAND_DOWN`, with `until`: the reset of the window that caused it.
-- `WAIT`, with `until`: the stopped pool is back within two hours. Leave the work where it is and resume at the
-  reset; nobody takes it over.
-- `SWITCH_POOL`, with `to`: the stopped pool is back later than that, and this pool is OK ( order: `switch_to` ).
-  Where a machine's entry has `"task_graph_swap": true`, each worktree whose active seat is of the stopped pool
-  and which has a standby seat of `to` heard from in the last 5 minutes is handed to it, gracefully.
 - `STAND_UP`: the pool is OK again; listed for an hour after it recovers.
 - **The worker reserve** ( Settings page, `worker_reserve_pct`; Claude's default 25 % ): at or under it, each seat
-  of the pool that is not a coordinator gets its own `STAND_DOWN` ( and `SWITCH_POOL` ), by name, so the
+  of the pool that is not a coordinator gets its own `STAND_DOWN`, by name, so the
   coordinators keep the rest.
+
+Work does not move by itself: when a pool stands down, its coordinators stand its seats down and start seats on
+another pool in the same trees, as gradually as they choose.
 
 ## Install
 
@@ -118,7 +119,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 
 | Key | Default | What |
 |---|---|---|
-| `machines` | this machine alone, `"targets": ["local"]`, `"task_graph": true` | `[ { name, targets, task_graph?, task_graph_swap?, enabled? } ]`. `targets` are `local` or `user@host` for SSH, tried in order ( a dual-boot machine may list one a system ). `task_graph`: post this machine's sessions and the directives to the task-graph server on it. `task_graph_swap`: let a `SWITCH_POOL` hand worktrees over |
+| `machines` | this machine alone, `"targets": ["local"]`, `"task_graph": true` | `[ { name, targets, task_graph?, enabled? } ]`. `targets` are `local` or `user@host` for SSH, tried in order ( a dual-boot machine may list one a system ). `task_graph`: post this machine's sessions and the directives to the task-graph server on it. |
 | `ssh` | | `identity`, `config_file`, `connect_timeout_s` ( 8 ), `probe_timeout_s` ( 60 ) |
 | `seats` | `[]` | `[ { name, role, pool?, model?, effort?, machine? } ]`: `role` is `coordinator` or `worker`. A worker seat with a `pool` gets the reserve's directives even when not running. `effort` and `model` are what the seat should run: the Sessions table marks a session `BELOW` or `above` its effort, and flags another model |
 | `seats_command` | | as `--seats-command` |
@@ -126,11 +127,10 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `expected_model` | none | the model family every Claude session should run ( `"opus"` ); others are flagged. None flags nothing |
 | `models_allowed` | | `{ family: [ "machine/seat" fnmatch patterns ] }` allowed another family |
 | `policy` | see `quota_common.DEFAULT_POLICY` | the minutes and floors of the states table |
-| `switch_to` | each pool to the other two | `{ pool: [ pools ] }`, the order a stopped pool's work moves in |
 | `claude_refresh_minutes` | `0` ( never ) | when the newest Claude reading is older than this and a `claude` process runs, take a fresh one with `quota-claude-reading`: one Haiku turn of the terminal app in a folder of its own, without your settings or hooks |
 | `sessions_active_minutes` | `30` | a session with a reply this recent is listed |
 | `commit_on_move_pts`, `heartbeat_hours` | `10`, `12` | with `--git-repo`: a reading moving this much commits; a commit at least this often |
-| `ntfy_topic`, `ntfy_server` | none, `https://ntfy.sh` | a phone notification when a pool winds down, stands down or comes back from a stand-down, and when worktrees are swapped |
+| `ntfy_topic`, `ntfy_server` | none, `https://ntfy.sh` | a phone notification when a pool winds down, stands down or comes back from a stand-down |
 | `after_poll` | `[]` | after-poll commands, as `--after-poll` |
 | `git_repo`, `git_subdir` | | as the flags |
 | `hook_timeout_s` | `60` | for the seats command and each after-poll command |
@@ -142,7 +142,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `history.jsonl` | each poll: one reading a line ( `pool`, `window`, `remaining_pct`, `resets_at`, `observed_at`, `host`, `source` ), eight days | the dashboard's Quota page ( `/api/quota/series` ), the burn rate |
 | `last.json` | each poll: the whole status | the dashboard's Quota page ( `pools`, `updated_at` ) |
 | `status.json`, `status.md` | each poll: the same status, and as a page | the hook, the status line, people |
-| `settings.json` | the dashboard's Settings page ( `/api/settings` ) | each poll: per pool the wind-down and stand-down % and minutes, the worker reserve, the hot switch on or off and its pools, a manual override with its end |
+| `settings.json` | the dashboard's Settings page ( `/api/settings` ) | each poll: per pool the wind-down and stand-down % and minutes, credit use allowed, the time limit on or off, the worker reserve, a manual override with its end |
 | `override.json` | you, by hand: `{ "<pool>" or "*": { "state", "until"?, "reason"? } }` | each poll; the Settings page's override wins |
 | `config.json` | you | each poll, the hook |
 | `quota-alerts.json` | with `ntfy_topic`: the last known state of each pool | the alerts |
@@ -150,8 +150,8 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 
 `status.json` ( schema 1 ): `pools` ( each its `state`, `reason`, `until`, `forced`, and its `five_hour` and
 `weekly` windows with `remaining_pct`, `resets_at`, `rate_pct_per_hour`, `rate_basis`, `empties_at`,
-`lasts_to_reset` ), `directives`, `machines`, `sessions`, `seats`, `signals`, `settings`, and `policy` and
-`switch_to` as this poll used them ( what the Settings page's empty boxes mean ). A field may be added; none will
+`lasts_to_reset` ), `directives`, `machines`, `sessions`, `seats`, `signals`, `settings`, and `policy` as this
+poll used it ( what the Settings page's empty boxes mean ). A field may be added; none will
 change its meaning without a new `schema`.
 
 ## Into task-graph
@@ -163,8 +163,6 @@ the SSH the probe used, so the token never leaves that machine and the server ma
   name and never creates one, so the dashboard's Model and Effort columns show what each session really runs.
 - `POST /api/directives/sync`: the poll's directives, whole; the server clears what is gone. Every seat's next
   tool call and `tg-wait` carry the ones for it.
-- With `"task_graph_swap": true`: `GET /api/worktrees`, then `POST /api/worktrees/swap` for each worktree a
-  `SWITCH_POOL` moves ( `force: false`: the outgoing seat is told, commits, and reports `handoff_ready` ).
 
 A failure is logged and never stops a poll.
 

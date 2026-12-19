@@ -269,7 +269,6 @@ def load_seats(cfg, command=None, sdir=None, runner=None):
 def build_status(cfg, reports, readings, signals, overrides, previous, now, history=None, settings=None,
                  seats=None):
     policy = qc.effective_policy(cfg)
-    switch_to = cfg.get("switch_to") or qc.DEFAULT_SWITCH_TO
     seats = seats if seats is not None else qc.clean_seats(cfg.get("seats"))
     patterns = cfg.get("coordinator_patterns") or []
     best = qc.newest(readings)
@@ -286,7 +285,7 @@ def build_status(cfg, reports, readings, signals, overrides, previous, now, hist
     prev_pools = (previous or {}).get("pools") or {}
     reports = [dict(r) for r in reports]
     sessions = sessions_of(cfg, reports, seats)
-    dirs = qc.directives(pools, prev_pools, now, policy, switch_to, settings,
+    dirs = qc.directives(pools, prev_pools, now, policy, settings,
                          qc.workers_by_pool(sessions, seats, patterns))
     return {
         "schema": 1,
@@ -298,9 +297,9 @@ def build_status(cfg, reports, readings, signals, overrides, previous, now, hist
         "sessions": sessions,
         "seats": seats,
         "settings": settings or qc.clean_settings({}),
-        # What the settings page's empty boxes mean: the config's policy and switch order, as this poll used them.
-        "policy": {k: policy[k] for k in ("empty_pct", "wind_down_minutes", "stand_down_minutes")},
-        "switch_to": switch_to,
+        # What the settings page's empty boxes mean: the config's policy, as this poll used it.
+        "policy": {k: policy[k] for k in ("stand_down_pct_credits", "stand_down_pct_no_credits", "wind_down_minutes",
+                                          "stand_down_minutes")},
         "signals": [s for s in signals if (s.get("until") or 0) > now],
         "directives": dirs,
     }
@@ -579,10 +578,8 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
     `"task_graph": true` gets, over the SSH the probe used ( or locally ), a POST to its own task-graph server's
     /api/workers/profiles ( the server updates the seats it knows; the rest it reports, never creates ). With the
     poll's directives ( not None ) it gets them too, whole, at /api/directives/sync - so every seat's next tool call
-    and tg-wait carry WIND_DOWN / STAND_DOWN / WAIT / SWITCH_POOL / STAND_UP; and where its entry says
-    `"task_graph_swap": true`, each worktree a SWITCH_POOL moves goes to its standby seat of the other pool ( the
-    hot switch, graceful: qc.task_graph_swap_plan ). Never raises; logs a failure, a poll that changed a seat, the
-    directives changed and every swap. Returns { machine: answer }."""
+    and tg-wait carry WIND_DOWN / STAND_DOWN / STAND_UP. Never raises; logs a failure, a poll that changed a seat
+    and the directives changed. Returns { machine: answer }."""
     runner = runner or run
     vias = {r.get("name"): r for r in reports}
     timeout = (cfg.get("ssh") or {}).get("connect_timeout_s", 8) + 20
@@ -596,7 +593,6 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
         payload = qc.task_graph_profiles(sessions, m["name"])
         if directives is not None:
             payload["directives"] = qc.task_graph_directives(directives)
-            payload["swap"] = bool(m.get("task_graph_swap"))
         elif not payload["profiles"]:
             continue
         cmd = qc.task_graph_sender_command("python3")
@@ -617,10 +613,6 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
                 log("task-graph sync to %s: updated %s" % (m["name"], ", ".join(got["updated"])))
             if (got.get("directives") or {}).get("changed"):
                 log("task-graph sync to %s: directives changed ( %s )" % (m["name"], got["directives"]["changed"]))
-            for sw in got.get("swaps") or []:
-                a, ans = sw.get("asked") or {}, sw.get("answer") or {}
-                log("task-graph swap on %s: %s %s -> %s: %s" % (m["name"], a.get("worktree"), a.get("from_worker"),
-                    a.get("to_worker"), ans.get("error") or ans.get("state") or "asked"))
     return out
 
 
@@ -644,8 +636,7 @@ def quota_alerts(cfg, status, previous, sync_results=None, send=None, state_dir=
     """Sends an ntfy alert when a pool's last KNOWN state ( OK, WIND_DOWN or STAND_DOWN ) turns into WIND_DOWN or
     STAND_DOWN, or from STAND_DOWN back to OK ( WIND_DOWN -> OK is silent ). STALE and UNKNOWN polls send nothing
     and keep the last known state in `<state_dir>/quota-alerts.json` ( seeded from `previous` on the first run,
-    skipping STALE / UNKNOWN; no alert when a pool has no known state yet ). Also one message a poll listing the
-    worktree swaps the server accepted. Never raises."""
+    skipping STALE / UNKNOWN; no alert when a pool has no known state yet ). Never raises."""
     send = send or (lambda title, message: ntfy_send(cfg, title, message))
     state_path = os.path.join(state_dir, "quota-alerts.json") if state_dir else None
     if state_path and os.path.exists(state_path):
@@ -678,38 +669,6 @@ def quota_alerts(cfg, status, previous, sync_results=None, send=None, state_dir=
             messages.append((p, cur_state, "%s: working again" % p, cur.get("reason") or "working again"))
         else:
             known[p] = cur_state
-
-    switched_lines = []
-    requested_lines = []
-    for machine in sorted(sync_results or {}):
-        got = (sync_results or {}).get(machine) or {}
-        if got.get("error"):
-            continue
-        for sw in got.get("swaps") or []:
-            asked = sw.get("asked") or {}
-            ans = sw.get("answer") or {}
-            if sw.get("error") or ans.get("error"):
-                continue
-            reason = asked.get("reason") or ans.get("reason") or ""
-            line = "%s: %s -> %s" % (asked.get("worktree"), asked.get("from_worker"), asked.get("to_worker"))
-            if reason:
-                line += " ( %s )" % reason
-            state = ans.get("state")
-            is_switched = state in ("completed", "assumed") or (not state and bool(asked.get("force")))
-            if is_switched:
-                switched_lines.append(line)
-            else:
-                requested_lines.append(line)
-    if switched_lines and requested_lines:
-        title = "task-graph: switched %d, switching %d requested" % (len(switched_lines), len(requested_lines))
-        body_lines = [l + " [switched]" for l in switched_lines] + [l + " [requested]" for l in requested_lines]
-        messages.append((None, None, title, "\n".join(body_lines)))
-    elif switched_lines:
-        noun = "tree" if len(switched_lines) == 1 else "trees"
-        messages.append((None, None, "task-graph: switched %d %s" % (len(switched_lines), noun), "\n".join(switched_lines)))
-    elif requested_lines:
-        noun = "tree" if len(requested_lines) == 1 else "trees"
-        messages.append((None, None, "task-graph: switching %d %s requested" % (len(requested_lines), noun), "\n".join(requested_lines)))
 
     sent = []
     for pool, new_state, title, message in messages:

@@ -120,7 +120,7 @@
 
     <main>
         <h1>Settings</h1>
-        <div class="sub">When each pool's seats wind down, stand down and hand over. Read by the quota poller every 2 minutes
+        <div class="sub">When each pool's seats wind down and stand down, and whether its credits may be used. Read by the quota poller every 2 minutes
             ( <code id="path">…</code> ); the same file as the phone monitor's /settings. An empty box means the default, shown faint.
             Claude runs the coordinators: its workers stop at the reserve, so Claude does not run down.</div>
         <form id="form"><div id="pools"><div class="card empty">Loading…</div></div>
@@ -136,7 +136,8 @@
         ["worker_reserve_pct", "Workers stand down at % left ( the rest is the coordinators' )",
          "workers ( every seat but the coordinators ) stand down at or under this % left, so the coordinators keep the rest ( empty: none )", null],
         ["wind_down_pct", "Everyone winds down at % left", "WIND_DOWN at or under this % left, whatever the rate ( empty: none )", null],
-        ["stand_down_pct", "Everyone stands down at % left", "STAND_DOWN at or under this % left, whatever the rate ( empty: none )", "empty_pct"],
+        ["stand_down_pct", "Everyone stands down at % left ( the hard stop )",
+         "STAND_DOWN at or under this % left, whatever the rate. Empty: 1 with credit use allowed, else 2. 0: no stop - the pool runs into its credits", "stand_down"],
         ["wind_down_minutes", "Wind down when the burn rate empties it within ( minutes )",
          "WIND_DOWN when the burn rate empties the pool within this many minutes, before its reset", "wind_down_minutes"],
         ["stand_down_minutes", "Stand down when it empties within ( minutes )", "STAND_DOWN when it empties within this many minutes", "stand_down_minutes"],
@@ -170,25 +171,25 @@
         POOLS = [...view.pools].sort(byOrder);
         const shut = folded();
         document.getElementById("path").textContent = view.path;
-        const st = view.settings || {}, policy = view.policy || {}, cfgSwitch = view.switch_to || {};
+        const st = view.settings || {}, policy = view.policy || {};
         document.getElementById("pools").innerHTML = POOLS.map(p => {
             const ps = (st.pools || {})[p] || {}, ov = (st.overrides || {})[p] || {};
-            const alts = ps.switch_to != null ? ps.switch_to : (cfgSwitch[p] || []);
             const nums = NUMBERS.map(([k, label, help, dk]) => {
-                const dflt = dk && policy[dk] != null ? policy[dk] : "none";
+                const pk = dk === "stand_down" ? (ps.allow_credits ? "stand_down_pct_credits" : "stand_down_pct_no_credits") : dk;
+                const dflt = pk && policy[pk] != null ? policy[pk] : "none";
                 return `<div><label>${esc(label)}<small>${esc(help)}</small></label>
                     <input name="${p}.${k}" inputmode="decimal" value="${esc(ps[k])}" placeholder="${esc(dflt)}"></div>`;
             }).join("");
             const opts = STATES.map(([v, t]) => `<option value="${v}"${(ov.state || "") === v ? " selected" : ""}>${esc(t)}</option>`).join("");
             const brief = [ps.worker_reserve_pct != null ? `workers stop at ${ps.worker_reserve_pct}%` : "",
-                           ps.swap === false ? "hot switch off" : "hot switch on", ov.state ? `override ${ov.state}` : ""]
+                           ps.allow_credits ? "credits allowed" : "", ps.time_limit === false ? "time limit off" : "",
+                           ov.state ? `override ${ov.state}` : ""]
                 .filter(Boolean).join(" · ");
             return `<details class="card" data-pool="${p}"${shut.includes(p) ? "" : " open"}>
                 <summary><h2>${esc(LABELS[p] || p)} <span class="hint">${esc(brief)}</span></h2></summary>
+                <label class="check"><input type="checkbox" name="${p}.allow_credits"${ps.allow_credits ? " checked" : ""}>Allow credit usage on this service: the hard stop is 1 % by default ( else 2 % ), and a hand-off that runs past it goes on credits</label>
+                <label class="check"><input type="checkbox" name="${p}.time_limit"${ps.time_limit === false ? "" : " checked"}>Time limit: wind down and stand down when the burn rate empties the pool within the minutes below</label>
                 <div class="grid">${nums}</div>
-                <label class="check"><input type="checkbox" name="${p}.swap"${ps.swap === false ? "" : " checked"}>Hot switch: hand each tree to its standby seat of another pool when this pool stands down</label>
-                <label>Hand trees to, in order<small>pool names, the first that is OK is used: ${esc(POOLS.filter(x => x !== p).join(", "))}</small></label>
-                <input class="wide" name="${p}.switch_to" value="${esc(alts.join(" "))}">
                 <h3>Manual override</h3>
                 <div class="row">
                     <div><label>State</label><select name="${p}.override_state" style="width: 14em">${opts}</select></div>
@@ -207,8 +208,8 @@
         for (const p of POOLS) {
             const ps = {};
             for (const [k] of NUMBERS) ps[k] = get(`${p}.${k}`);
-            ps.swap = form.elements[`${p}.swap`].checked;
-            if (get(`${p}.switch_to`)) ps.switch_to = get(`${p}.switch_to`);  // empty: the config's list
+            ps.allow_credits = form.elements[`${p}.allow_credits`].checked;
+            ps.time_limit = form.elements[`${p}.time_limit`].checked;
             raw.pools[p] = ps;
             const state = get(`${p}.override_state`);
             if (state) {

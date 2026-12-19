@@ -35,7 +35,7 @@ another client would mostly mean a seat-starting script and its quota reading.
 | **Notices** | `/api/notices`: a one-line message to a seat or to a project's coordinators; held until a seat is idle when asked; scheduled notices ( once or daily, local time ) |
 | **Hand-offs** | `handoff_self`: a session leaves a note for its own next context; `tools/tg-session-start` gives it back after `/clear` ( a Claude Code SessionStart hook ) |
 | **Findings** | Any task can be graded as a finding: project, class ( release, soon, nit, later ), who it suits, effort, estimate, what it waits on; regraded, never deleted; `findings` is the chart; test gates for findings in testing |
-| **Seats and trees** | Seats bound to worktrees ( `machine:/path` ), one active lease per tree, hot swaps between pools; model and effort per seat; a seat that is down is marked and not dealt to |
+| **Seats and trees** | Seats bound to worktrees ( `machine:/path` ), one active lease per tree; model and effort per seat; a seat that is down is marked and not dealt to |
 | **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down / switch directives that reach every seat on its next call |
 | **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
 | **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |

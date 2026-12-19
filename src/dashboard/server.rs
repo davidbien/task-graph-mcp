@@ -2098,7 +2098,8 @@ fn quota_dir() -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
-/// Settings page - when each pool's seats wind down, stand down and hand over ( the quota poller's settings.json ).
+/// Settings page - when each pool's seats wind down and stand down, and whether its credits may be used ( the quota
+/// poller's settings.json ).
 async fn settings_page() -> Html<&'static str> {
     Html(templates::SETTINGS_TEMPLATE)
 }
@@ -2111,14 +2112,19 @@ fn settings_view(dir: &std::path::Path, settings: serde_json::Value) -> serde_js
         std::fs::read_to_string(dir.join(name))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .filter(|v| v.get("policy").is_some() || v.get("switch_to").is_some())
+            .filter(|v| v.get("policy").is_some())
     };
     let cfg = read("last.json")
         .or_else(|| read("config.json"))
         .unwrap_or(serde_json::Value::Null);
-    let mut policy =
-        serde_json::json!({"empty_pct": 1, "wind_down_minutes": 30, "stand_down_minutes": 10});
-    for k in ["empty_pct", "wind_down_minutes", "stand_down_minutes"] {
+    let mut policy = serde_json::json!({"stand_down_pct_credits": 1, "stand_down_pct_no_credits": 2,
+                                        "wind_down_minutes": 30, "stand_down_minutes": 10});
+    for k in [
+        "stand_down_pct_credits",
+        "stand_down_pct_no_credits",
+        "wind_down_minutes",
+        "stand_down_minutes",
+    ] {
         if let Some(v) = cfg
             .get("policy")
             .and_then(|p| p.get(k))
@@ -2132,7 +2138,6 @@ fn settings_view(dir: &std::path::Path, settings: serde_json::Value) -> serde_js
         "pools": quota_settings::POOLS,
         "settings": settings,
         "policy": policy,
-        "switch_to": cfg.get("switch_to").cloned().unwrap_or(serde_json::json!({})),
     })
 }
 

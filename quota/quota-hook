@@ -52,7 +52,8 @@ def note(status, local, now, policy, me=None):
     local_r = {r["window"]: r for r in qc.claude_readings(local, qc.short_host())} if local else {}
     coord_at = (status or {}).get("updated_at_s") or 0
     if local_r and (not pool or max(r["observed_at"] or 0 for r in local_r.values()) > coord_at):
-        mine = qc.judge_pool("claude", local_r, [], None, now, policy)
+        mine = qc.judge_pool("claude", local_r, [], None, now,
+                             qc.pool_policy(policy, (status or {}).get("settings"), "claude"))
         if not pool or (qc.SEVERITY[mine["state"]] > qc.SEVERITY.get(pool["state"], 0) and not pool.get("forced")):
             pool = dict(mine, source="this machine's reading")
     dirs = [d for d in (status or {}).get("directives") or []

@@ -38,23 +38,15 @@ DEFAULT_POLICY = {
     "rate_min_elapsed_minutes": 30,  # the window's average is used only once this much of the window has passed
     "wind_down_minutes": 30,         # projected empty within this, before the reset: WIND_DOWN
     "stand_down_minutes": 10,        # projected empty within this, before the reset: STAND_DOWN
-    "empty_pct": 1,                  # at or under this: STAND_DOWN, whatever the rate ( the numbers are coarse )
+    "stand_down_pct_credits": 1,     # the stand-down mark a pool gets when the settings page gives none: 1 % where
+    "stand_down_pct_no_credits": 2,  # credit use is allowed ( a hand-off that overruns goes on credits ), else 2 %
     "no_rate_wind_down_pct": 10,     # with no rate to judge by: WIND_DOWN under this
     "no_rate_stand_down_pct": 3,     # ... and STAND_DOWN under this
-    "wait_if_back_within_minutes": 120,  # a stopped pool back within this: WAIT, keep the work where it is
     "stale_minutes": 30,             # a reading older than this is STALE
     "stand_up_hold_minutes": 60,     # a STAND_UP directive stays listed this long after the pool recovers
     "signal_default_hours": 5,       # a reported quota error counts this long unless it says until when
     "history_days": 8,               # the poller keeps its readings this long ( history.jsonl )
 }
-
-# The default order in which a stopped pool's work moves to another pool ( config.json's `switch_to` overrides it ).
-DEFAULT_SWITCH_TO = {
-    "claude": ["antigravity_claude_gpt", "antigravity_gemini"],
-    "antigravity_claude_gpt": ["antigravity_gemini", "claude"],
-    "antigravity_gemini": ["antigravity_claude_gpt", "claude"],
-}
-
 
 def state_dir(given=None):
     """The poller's state directory: `given` ( the --dir flag ), else $TASK_GRAPH_QUOTA_DIR, else
@@ -87,21 +79,23 @@ def effective_policy(cfg):
     return policy
 
 
-# The settings page's: when each pool's seats wind down and stand down, whether a stand-down hands their trees to
-#  another pool, a manual override, and a pool's reserve for coordinators. Kept in the poller's state directory
+# The settings page's: when each pool's seats wind down and stand down, whether its credits may be used, whether
+#  the burn rate's time limit applies, a manual override, and a pool's reserve for coordinators. Kept in the poller's state directory
 #  ( settings.json ), written by the task-graph dashboard's Settings page, read each poll, and copied into
 #  status.json so a status shows what was in force. The dashboard's port ( src/dashboard/quota_settings.rs ) checks
 #  the file field for field as clean_settings does: change both together.
 SETTINGS_FILE = "settings.json"
 POOL_SETTING_KEYS = {
     "wind_down_pct": "WIND_DOWN at or under this %% left, whatever the rate ( empty: none )",
-    "stand_down_pct": "STAND_DOWN at or under this %% left, whatever the rate ( empty: none )",
+    "stand_down_pct": "STAND_DOWN at or under this %% left, whatever the rate ( empty: 1 with credits allowed, else "
+                      "2; 0: none, run into credits )",
     "wind_down_minutes": "WIND_DOWN when the burn rate empties the pool within this many minutes, before its reset",
     "stand_down_minutes": "STAND_DOWN when it empties within this many minutes",
     "worker_reserve_pct": "workers ( every seat but the coordinators ) stand down at or under this %% left, so the "
                           "coordinators keep the rest ( empty: none )",
-    "swap": "a stand-down hands each tree to its standby seat of another pool ( the hot switch )",
-    "switch_to": "the pools to hand trees to, the first which is OK first",
+    "allow_credits": "credit use is allowed on this pool: its stand-down mark is 1 %% by default, else 2 %%",
+    "time_limit": "the burn rate's time limit: wind down and stand down when it empties the pool within the "
+                  "minutes below ( default on )",
 }
 DEFAULT_SETTINGS = {
     "schema": 1,
@@ -133,13 +127,9 @@ def clean_settings(raw):
                 continue
             if v >= 0:
                 c[k] = int(v) if v == int(v) else v
-        if "swap" in ps:
-            c["swap"] = bool(ps["swap"]) and ps["swap"] not in ("0", "false", "off", "")
-        if ps.get("switch_to") is not None:
-            alts = ps["switch_to"]
-            if isinstance(alts, str):
-                alts = [a.strip() for a in alts.replace(",", " ").split()]
-            c["switch_to"] = [a for a in alts if a in POOLS and a != p]
+        for k in ("allow_credits", "time_limit"):
+            if k in ps:
+                c[k] = bool(ps[k]) and ps[k] not in ("0", "false", "off", "")
         if c:
             out["pools"][p] = c
     for p, ov in ((raw or {}).get("overrides") or {}).items():
@@ -164,20 +154,18 @@ def save_settings(path, raw):
 
 
 def pool_policy(policy, settings, pool):
-    """The policy of one pool: the config's, with the settings page's numbers of that pool over it."""
+    """The policy of one pool: the config's, with the settings page's numbers of that pool over it. Its stand-down
+    mark, when the page gives none, is the config's for a pool whose credits may be used, or for one whose may not."""
     out = dict(policy)
-    for k, v in (((settings or {}).get("pools") or {}).get(pool) or {}).items():
-        if k in ("wind_down_pct", "stand_down_pct", "wind_down_minutes", "stand_down_minutes", "worker_reserve_pct"):
-            out[k] = v
-    return out
-
-
-def pool_switch_to(settings, switch_to, pool):
-    """Where a pool's trees go when it stops: none where its swap is off, else the page's list or the config's."""
     ps = ((settings or {}).get("pools") or {}).get(pool) or {}
-    if ps.get("swap") is False:
-        return []
-    return ps.get("switch_to") if ps.get("switch_to") is not None else (switch_to or {}).get(pool, [])
+    for k, v in ps.items():
+        if k in ("wind_down_pct", "stand_down_pct", "wind_down_minutes", "stand_down_minutes", "worker_reserve_pct",
+                 "allow_credits", "time_limit"):
+            out[k] = v
+    if out.get("stand_down_pct") is None:
+        out["stand_down_pct"] = policy["stand_down_pct_credits" if ps.get("allow_credits") else
+                                       "stand_down_pct_no_credits"]
+    return out
 
 
 def least_left(pool_status):
@@ -392,12 +380,16 @@ def judge_window(r, now, policy, history=None):
     rate, basis = burn_rate(r, history, now, policy)
     facts = {"rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis,
              "rates": shown_rates(r, history, now, policy)}
-    if rem <= policy["empty_pct"]:
-        return "STAND_DOWN", "%.0f%% left: empty" % rem, facts
-    if policy.get("stand_down_pct") is not None and rem <= policy["stand_down_pct"]:
-        return "STAND_DOWN", "%.0f%% left: at the stand-down mark of %s%%" % (rem, policy["stand_down_pct"]), facts
+    # The stand-down mark ( pool_policy's; 0: none - the pool runs into its credits ).
+    sd = policy.get("stand_down_pct")
+    if sd is None:
+        sd = policy.get("stand_down_pct_credits" if policy.get("allow_credits") else "stand_down_pct_no_credits")
+    if sd and rem <= sd:
+        return "STAND_DOWN", "%.0f%% left: at the stand-down mark of %s%%" % (rem, sd), facts
     if policy.get("wind_down_pct") is not None and rem <= policy["wind_down_pct"]:
         return "WIND_DOWN", "%.0f%% left: at the wind-down mark of %s%%" % (rem, policy["wind_down_pct"]), facts
+    if policy.get("time_limit") is False:
+        return "OK", "%.0f%% left; the time limit is off" % rem, facts
     if rate is None:
         if rem < policy["no_rate_stand_down_pct"]:
             return "STAND_DOWN", "%.0f%% left, no rate yet" % rem, facts
@@ -470,47 +462,28 @@ def judge_pool(pool, windows, signals, override, now, policy, history=None):
     return out
 
 
-def directives(pools, previous_pools, now, policy, switch_to, settings=None, workers=None):
+def directives(pools, previous_pools, now, policy, settings=None, workers=None):
     """The directives of this poll; STAND_UP is carried while the hold lasts ( its start in pools[p]['stand_up_since'] ).
-    settings: the settings page's ( switch_to and swap by pool, the worker reserve ). workers: { pool: [ the names of
-    that pool's seats which are not coordinators ] } - a pool at its worker reserve stands each of them down by name
-    ( and switches its trees ), the coordinators not."""
+    settings: the settings page's ( the worker reserve ). workers: { pool: [ the names of that pool's seats which are
+    not coordinators ] } - a pool at its worker reserve stands each of them down by name, the coordinators not. Work
+    does not move by itself: the coordinators stand a pool's seats down and start seats on another in the same trees."""
     out = []
     for p in POOLS:
         st = pools[p]
         prev = (previous_pools or {}).get(p) or {}
-        alts = pool_switch_to(settings, switch_to, p) if settings is not None else switch_to.get(p, [])
         reserve = pool_policy(policy, settings, p).get("worker_reserve_pct")
         left = least_left(st)
         if (st["state"] not in ("WIND_DOWN", "STAND_DOWN") and reserve is not None and left is not None
                 and left <= reserve):
             why = "%s at %.0f%% left, at its reserve for coordinators of %s%%: workers stand down" % (p, left, reserve)
-            alt = next((a for a in alts if pools.get(a, {}).get("state") == "OK"), None)
             low = [st[w] for w in WINDOWS if st.get(w) and st[w].get("remaining_pct") is not None
                    and st[w]["remaining_pct"] <= reserve]
             until = max((w.get("resets_at_iso") for w in low if w.get("resets_at_iso")), default=None)
             for name in sorted((workers or {}).get(p) or []):
                 out.append({"target": name, "pool": p, "action": "STAND_DOWN", "reason": why, "until": until})
-                if alt:
-                    out.append({"target": name, "pool": p, "action": "SWITCH_POOL", "to": alt,
-                                "reason": why + "; %s is OK: its standby takes the tree" % alt})
             continue
         if st["state"] in ("WIND_DOWN", "STAND_DOWN"):
             out.append({"target": "*", "pool": p, "action": st["state"], "reason": st["reason"], "until": st["until_iso"]})
-            back = st.get("until")
-            if back and back - now <= policy["wait_if_back_within_minutes"] * 60:
-                # Back soon: leave the work where it is, partial commits and all, and resume at the reset.
-                out.append({"target": "*", "pool": p, "action": "WAIT", "until": st["until_iso"],
-                            "reason": "%s is back in %s: keep the work where it is and resume then; no hand-over"
-                                      % (p, hm(back - now))})
-                continue
-            for alt in alts:
-                if pools.get(alt, {}).get("state") == "OK":
-                    out.append({"target": "*", "pool": p, "action": "SWITCH_POOL", "to": alt,
-                                "reason": "%s is %s%s; %s is OK: a session on it may take over the stopped agent's tree "
-                                          "and its partial commits" % (p, st["state"],
-                                          (" until " + iso(back)) if back else "", alt)})
-                    break
         elif st["state"] == "OK":
             since = None
             if prev.get("state") in ("WIND_DOWN", "STAND_DOWN"):
@@ -858,47 +831,12 @@ def task_graph_notice(text, to, sender="quota-poller"):
     return task_graph_post("/api/notices", {"to": list(to), "from": sender, "text": text}).get("sent_to") or []
 
 
-# Which worktrees to hand to another pool's seat ( the hot switch ): of each SWITCH_POOL directive ( pool p -> to ),
-#  each worktree whose lease is active and held by a seat of p ( the directive's target, or any ), and which has a
-#  standby seat of `to` heard from within fresh_s, goes gracefully ( force false ) to the one heard from last. A
-#  worktree already in hand-over, or with no such standby, is left. Kept as source, so the sender which runs on the
-#  task-graph machine and the tests run the same lines.
-SWAP_PLAN_SRC = r'''
-def task_graph_swap_plan(worktrees, directives, now_ms, fresh_s=300):
-    out = []
-    for d in directives or []:
-        if (d.get("action") or "").upper() != "SWITCH_POOL" or not d.get("to"):
-            continue
-        p, to, target = d.get("pool") or "*", d["to"], d.get("target") or "*"
-        for w in worktrees or []:
-            if w.get("lease_state") != "active" or not w.get("active_worker_id"):
-                continue
-            if any(x["worktree"] == w["id"] for x in out):
-                continue
-            seats = {s.get("worker_id"): s for s in w.get("seats") or []}
-            act = seats.get(w["active_worker_id"]) or {}
-            if p != "*" and act.get("pool") != p:
-                continue
-            if target != "*" and target != w["active_worker_id"]:
-                continue
-            ready = [s for s in seats.values() if s.get("pool") == to and s.get("worker_id") != w["active_worker_id"]
-                     and now_ms - (s.get("last_heartbeat") or 0) <= fresh_s * 1000]
-            if not ready:
-                continue
-            best = max(ready, key=lambda s: s.get("last_heartbeat") or 0)
-            out.append({"worktree": w["id"], "from_worker": w["active_worker_id"], "to_worker": best["worker_id"],
-                        "force": False, "reason": d.get("reason") or ("%s -> %s" % (p, to))})
-    return out
-'''
-exec(SWAP_PLAN_SRC)
-
 # Run on the machine with the task-graph server ( python3 -c, the payload on stdin ), so its token never leaves that
 #  machine and the server may stay bound to localhost. The server's address and token: $TASK_GRAPH_URL or
 #  $TASK_GRAPH_HTTP_ADDR and $TASK_GRAPH_TOKEN, else ~/.config/task-graph-mcp.env there, else 127.0.0.1:31995 and
 #  no token. The payload: { "profiles": [...] } to /api/workers/profiles, "directives" ( the poll's, whole: the
-#  server clears what is gone ) to /api/directives/sync, and with "swap" true the plan above of /api/worktrees, each
-#  to /api/worktrees/swap. One JSON answer: the profiles' answer's keys, "directives", "swaps" ( each the swap asked
-#  and the server's answer ), "error" where a step failed.
+#  server clears what is gone ) to /api/directives/sync. One JSON answer: the profiles' answer's keys, "directives", "error"
+#  where a step failed.
 TASK_GRAPH_SENDER = r'''
 import json, os, sys, time, urllib.request
 env = {}
@@ -926,21 +864,10 @@ try:
         out.update(call("/api/workers/profiles", {"profiles": payload["profiles"]}))
     if "directives" in payload:
         out["directives"] = call("/api/directives/sync", {"directives": payload["directives"]})
-    if payload.get("swap"):
-        SWAP_PLAN
-        plan = task_graph_swap_plan(call("/api/worktrees").get("worktrees") or [], payload.get("directives") or [],
-                                    int(time.time() * 1000))
-        out["swaps"] = []
-        for x in plan:
-            try:
-                got = call("/api/worktrees/swap", x)
-            except Exception as e:
-                got = {"error": "%s: %s" % (type(e).__name__, e)}
-            out["swaps"].append({"asked": x, "answer": got})
 except Exception as e:
     out["error"] = "%s: %s" % (type(e).__name__, e)
 print(json.dumps(out))
-'''.replace("        SWAP_PLAN\n", "".join("        " + l + "\n" for l in SWAP_PLAN_SRC.strip("\n").split("\n")))
+'''
 
 
 def task_graph_sender_command(python="python3"):
@@ -950,8 +877,8 @@ def task_graph_sender_command(python="python3"):
 
 
 def task_graph_directives(directives):
-    """The poll's directives as the server takes them: target, pool, action, reason, until, to."""
-    keep = ("target", "pool", "action", "reason", "until", "to")
+    """The poll's directives as the server takes them: target, pool, action, reason, until."""
+    keep = ("target", "pool", "action", "reason", "until")
     return [{k: d[k] for k in keep if d.get(k) is not None} for d in directives or []]
 
 

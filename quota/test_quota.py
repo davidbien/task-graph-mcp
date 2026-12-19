@@ -185,19 +185,14 @@ class Policy(unittest.TestCase):
                  "antigravity_claude_gpt": {"state": "OK", "reason": "y"},
                  "antigravity_gemini": {"state": "OK", "reason": "z"}}
         prev = {"antigravity_gemini": {"state": "STAND_DOWN"}}
-        ds = qc.directives(pools, prev, NOW, P, {"claude": ["antigravity_claude_gpt"]})
-        self.assertEqual([(d["action"], d["pool"], d.get("to")) for d in ds],
-                         [("STAND_DOWN", "claude", None), ("SWITCH_POOL", "claude", "antigravity_claude_gpt"),
-                          ("STAND_UP", "antigravity_gemini", None)])
+        ds = qc.directives(pools, prev, NOW, P)
+        # No hand-over and no WAIT: the coordinators move the work.
+        self.assertEqual([(d["action"], d["pool"]) for d in ds],
+                         [("STAND_DOWN", "claude"), ("STAND_UP", "antigravity_gemini")])
         # The STAND_UP is carried for the hold, then dropped.
         prev2 = {"antigravity_gemini": {"state": "OK", "stand_up_since": NOW - 10 * 60}}
         pools2 = json.loads(json.dumps(pools))
-        self.assertTrue(any(d["action"] == "STAND_UP" for d in qc.directives(pools2, prev2, NOW, P, {})))
-        # Back within two hours: WAIT, and no hand-over.
-        soon = json.loads(json.dumps(pools))
-        soon["claude"]["until"] = NOW + 90 * 60
-        ds = qc.directives(soon, {}, NOW, P, {"claude": ["antigravity_claude_gpt"]})
-        self.assertEqual([d["action"] for d in ds], ["STAND_DOWN", "WAIT"])
+        self.assertTrue(any(d["action"] == "STAND_UP" for d in qc.directives(pools2, prev2, NOW, P)))
         prev3 = {"antigravity_gemini": {"state": "OK", "stand_up_since": NOW - 61 * 60}}
         self.assertFalse(any(d["action"] == "STAND_UP" for d in qc.directives(json.loads(json.dumps(pools)), prev3, NOW, P, {})))
 
@@ -454,87 +449,46 @@ class TaskGraphSync(unittest.TestCase):
         self.assertEqual(json.loads(out)["unknown"], ["x"])
 
 
-class TaskGraphDirectivesAndSwap(unittest.TestCase):
+class TaskGraphDirectives(unittest.TestCase):
     """The poll's directives into task-graph, and the hot switch of a worktree."""
 
-    NOW = 1_800_000_000_000
-    WT = [{"id": "v:/a", "lease_state": "active", "active_worker_id": "gem1",
-           "seats": [{"worker_id": "gem1", "pool": "antigravity_gemini", "last_heartbeat": NOW},
-                     {"worker_id": "cl1", "pool": "claude", "last_heartbeat": NOW - 10_000}]},
-          {"id": "v:/b", "lease_state": "handoff_pending", "active_worker_id": "gem2",
-           "seats": [{"worker_id": "gem2", "pool": "antigravity_gemini", "last_heartbeat": NOW},
-                     {"worker_id": "cl2", "pool": "claude", "last_heartbeat": NOW}]},
-          {"id": "v:/c", "lease_state": "active", "active_worker_id": "gem3",
-           "seats": [{"worker_id": "gem3", "pool": "antigravity_gemini", "last_heartbeat": NOW},
-                     {"worker_id": "cl3", "pool": "claude", "last_heartbeat": NOW - 3_600_000}]},
-          {"id": "v:/d", "lease_state": "active", "active_worker_id": "cl4",
-           "seats": [{"worker_id": "cl4", "pool": "claude", "last_heartbeat": NOW},
-                     {"worker_id": "gem4", "pool": "antigravity_gemini", "last_heartbeat": NOW}]}]
-    SWITCH = [{"target": "*", "pool": "antigravity_gemini", "action": "STAND_DOWN", "reason": "1%"},
-              {"target": "*", "pool": "antigravity_gemini", "action": "SWITCH_POOL", "to": "claude", "reason": "gemini out"}]
-
-    def test_switch_moves_only_active_trees_of_that_pool_with_a_live_standby(self):
-        plan = qc.task_graph_swap_plan(self.WT, self.SWITCH, self.NOW)
-        self.assertEqual(plan, [{"worktree": "v:/a", "from_worker": "gem1", "to_worker": "cl1", "force": False,
-                                 "reason": "gemini out"}])
-
-    def test_no_switch_no_swap(self):
-        self.assertEqual(qc.task_graph_swap_plan(self.WT, self.SWITCH[:1], self.NOW), [])
-        wait = [{"pool": "antigravity_gemini", "action": "WAIT"}]
-        self.assertEqual(qc.task_graph_swap_plan(self.WT, wait, self.NOW), [])
-
-    def test_a_target_limits_the_switch(self):
-        d = [dict(self.SWITCH[1], target="gem9")]
-        self.assertEqual(qc.task_graph_swap_plan(self.WT, d, self.NOW), [])
+    STOP = [{"target": "*", "pool": "antigravity_gemini", "action": "STAND_DOWN", "reason": "1%"}]
 
     def test_directives_payload_keeps_the_servers_fields(self):
         d = [{"target": "*", "pool": "claude", "action": "STAND_UP", "since": "x", "reason": "ok"}]
         self.assertEqual(qc.task_graph_directives(d), [{"target": "*", "pool": "claude", "action": "STAND_UP", "reason": "ok"}])
 
-    def test_sync_sends_directives_even_with_no_profiles_and_swap_by_config(self):
+    def test_sync_sends_directives_even_with_no_profiles(self):
         calls = []
 
         def runner(cmd, timeout, stdin=None):
             calls.append(json.loads(stdin))
-            return 0, '{"directives": {"ok": true, "changed": 2}, "swaps": []}'
-        cfg = {"ssh": {}, "machines": [{"name": "server1", "targets": ["x"], "task_graph": True, "task_graph_swap": True}]}
+            return 0, '{"directives": {"ok": true, "changed": 2}}'
+        cfg = {"ssh": {}, "machines": [{"name": "server1", "targets": ["x"], "task_graph": True}]}
         reports = [{"name": "server1", "reachable": True, "os": "Linux", "via": "local"}]
-        got = poller.task_graph_sync(cfg, reports, [], runner, directives=self.SWITCH)
+        got = poller.task_graph_sync(cfg, reports, [], runner, directives=self.STOP)
         self.assertEqual(got["server1"]["directives"]["changed"], 2)
         self.assertEqual(calls[0]["profiles"], [])
-        self.assertTrue(calls[0]["swap"])
-        self.assertEqual([d["action"] for d in calls[0]["directives"]], ["STAND_DOWN", "SWITCH_POOL"])
+        self.assertNotIn("swap", calls[0])
+        self.assertEqual([d["action"] for d in calls[0]["directives"]], ["STAND_DOWN"])
         # An empty list is sent too: the server clears what is gone.
         poller.task_graph_sync(cfg, reports, [], runner, directives=[])
         self.assertEqual(calls[1]["directives"], [])
 
     @unittest.skipIf(os.name == "nt", "the POSIX sender")
-    def test_sender_syncs_and_swaps_against_a_server(self):
+    def test_sender_syncs_against_a_server(self):
         import http.server
         import threading
         seen = []
-        wt = self.WT
 
         class H(http.server.BaseHTTPRequestHandler):
-            def _answer(self, obj):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps(obj).encode())
-
-            def do_GET(self):
-                seen.append(("GET", self.path, None))
-                shift = int(time.time() * 1000) - TaskGraphDirectivesAndSwap.NOW
-                fresh = json.loads(json.dumps(wt))
-                for w in fresh:
-                    for st in w["seats"]:
-                        st["last_heartbeat"] += shift
-                self._answer({"worktrees": fresh})
-
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                seen.append(("POST", self.path, body))
-                self._answer({"ok": True, "changed": 1} if "sync" in self.path else
-                             {"state": "requested"} if "swap" in self.path else {"updated": []})
+                seen.append((self.path, body))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "changed": 1} if "sync" in self.path else
+                                            {"updated": []}).encode())
 
             def log_message(self, *a):
                 pass
@@ -546,7 +500,7 @@ class TaskGraphDirectivesAndSwap(unittest.TestCase):
                 f.write("TASK_GRAPH_HTTP_ADDR=127.0.0.1:%d\nTASK_GRAPH_TOKEN=t\n" % srv.server_port)
             env = {k: v for k, v in os.environ.items() if not k.startswith("TASK_GRAPH")}
             env["HOME"] = home
-            payload = {"profiles": [], "directives": qc.task_graph_directives(self.SWITCH), "swap": True}
+            payload = {"profiles": [], "directives": qc.task_graph_directives(self.STOP)}
             out = subprocess.run(["sh", "-c", qc.task_graph_sender_command()], input=json.dumps(payload).encode(),
                                  stdout=subprocess.PIPE, env=env, timeout=20).stdout.decode()
         srv.shutdown()
@@ -554,9 +508,7 @@ class TaskGraphDirectivesAndSwap(unittest.TestCase):
         got = json.loads(out)
         self.assertNotIn("error", got)
         self.assertEqual(got["directives"]["changed"], 1)
-        self.assertEqual([s["asked"]["worktree"] for s in got["swaps"]], ["v:/a"])
-        self.assertEqual([p for m, p, b in seen], ["/api/workers/profiles", "/api/directives/sync", "/api/worktrees",
-                                                   "/api/worktrees/swap"])
+        self.assertEqual([p for p, b in seen], ["/api/workers/profiles", "/api/directives/sync"])
 
 
 class QuotaSettings(unittest.TestCase):
@@ -585,24 +537,36 @@ class QuotaSettings(unittest.TestCase):
 
     def test_reserve_stands_down_workers_by_name_not_coordinators(self):
         st = qc.clean_settings({"pools": {"claude": {"worker_reserve_pct": 25}}})
-        d = qc.directives(self.pools(), {}, 0, qc.DEFAULT_POLICY, {"claude": ["antigravity_gemini"]}, st,
-                          {"claude": ["worker1-x", "worker2-x"]})
-        self.assertEqual([(x["action"], x["target"], x.get("to")) for x in d],
-                         [("STAND_DOWN", "worker1-x", None), ("SWITCH_POOL", "worker1-x", "antigravity_gemini"),
-                          ("STAND_DOWN", "worker2-x", None), ("SWITCH_POOL", "worker2-x", "antigravity_gemini")])
+        d = qc.directives(self.pools(), {}, 0, qc.DEFAULT_POLICY, st, {"claude": ["worker1-x", "worker2-x"]})
+        self.assertEqual([(x["action"], x["target"]) for x in d],
+                         [("STAND_DOWN", "worker1-x"), ("STAND_DOWN", "worker2-x")])
         self.assertEqual(d[0]["until"], "2026-12-18T05:00:00Z")
         # Above the reserve: nothing.
-        self.assertEqual(qc.directives(self.pools(claude_left=40), {}, 0, qc.DEFAULT_POLICY, {}, st,
+        self.assertEqual(qc.directives(self.pools(claude_left=40), {}, 0, qc.DEFAULT_POLICY, st,
                                        {"claude": ["worker1-x"]}), [])
 
-    def test_swap_off_means_no_switch(self):
-        st = qc.clean_settings({"pools": {"antigravity_gemini": {"swap": False}}})
-        d = qc.directives(self.pools(claude_left=90, gemini_state="STAND_DOWN"), {}, 0, qc.DEFAULT_POLICY,
-                          {"antigravity_gemini": ["claude"]}, st)
-        self.assertEqual([x["action"] for x in d], ["STAND_DOWN"])
-        d = qc.directives(self.pools(claude_left=90, gemini_state="STAND_DOWN"), {}, 0, qc.DEFAULT_POLICY,
-                          {"antigravity_gemini": ["claude"]}, qc.clean_settings({}))
-        self.assertEqual([x["action"] for x in d], ["STAND_DOWN", "SWITCH_POOL"])
+    def test_credits_set_the_default_stand_down_mark_and_0_is_none(self):
+        r = lambda left: {"remaining_pct": left, "observed_at": 1000, "resets_at": 99999, "window": "weekly"}
+        pol = lambda ps: qc.pool_policy(qc.DEFAULT_POLICY, qc.clean_settings({"pools": {"antigravity_gemini": ps}}),
+                                        "antigravity_gemini")
+        self.assertEqual(qc.judge_window(r(2), 1000, pol({}))[0], "STAND_DOWN")           # no credits: 2 %
+        self.assertEqual(qc.judge_window(r(2), 1000, pol({"allow_credits": True}))[0], "OK")  # credits: 1 %
+        self.assertEqual(qc.judge_window(r(1), 1000, pol({"allow_credits": True}))[0], "STAND_DOWN")
+        # 0: no mark, the pool runs into its credits ( the time limit off, nothing stops it ).
+        self.assertEqual(qc.judge_window(r(0), 1000, pol({"allow_credits": True, "stand_down_pct": 0,
+                                                          "time_limit": False}))[0], "OK")
+        self.assertEqual(qc.clean_settings({"pools": {"claude": {"allow_credits": "on", "time_limit": "off",
+                                                                 "swap": True, "switch_to": "x"}}})["pools"],
+                         {"claude": {"allow_credits": True, "time_limit": False}})
+
+    def test_time_limit_off_ignores_the_burn_rate(self):
+        hist = [r("antigravity_gemini", "weekly", 3 + 30 * m / 60.0, 3 * H, age=m * 60) for m in (45, 30, 15)]
+        now = r("antigravity_gemini", "weekly", 3, 3 * H)
+        on = qc.pool_policy(P, {}, "antigravity_gemini")
+        self.assertEqual(qc.judge_window(now, NOW, on, hist)[0], "STAND_DOWN")
+        off = qc.pool_policy(P, qc.clean_settings({"pools": {"antigravity_gemini": {"time_limit": False}}}),
+                             "antigravity_gemini")
+        self.assertEqual(qc.judge_window(now, NOW, off, hist)[0], "OK")
 
     def test_pct_marks_judge_a_window(self):
         r = {"remaining_pct": 15, "observed_at": 1000, "resets_at": 99999, "window": "five_hour"}
@@ -671,58 +635,6 @@ class QuotaAlerts(unittest.TestCase):
 
         # WIND_DOWN -> OK (never stood down): no message
         self.assertEqual(poller.quota_alerts({}, ok, wd, None, send=send), [])
-
-    def test_a3_accepted_swaps_only_and_one_message_per_poll(self):
-        sent = []
-        send = lambda t, m: sent.append((t, m))  # noqa: E731
-        ok = self.make_status()
-        sync = {
-            "server1": {
-                "swaps": [
-                    {
-                        "asked": {"worktree": "v:/a", "from_worker": "w1", "to_worker": "w2", "reason": "claude low"},
-                        "answer": {"state": "requested"},
-                    },
-                    {
-                        "asked": {"worktree": "v:/b", "from_worker": "w3", "to_worker": "w4", "reason": "claude low"},
-                        "answer": {"error": "standby missing"},
-                    },
-                    {
-                        "asked": {"worktree": "v:/c", "from_worker": "w5", "to_worker": "w6", "reason": "quota"},
-                        "answer": {"ok": True},
-                    },
-                ]
-            }
-        }
-        got = poller.quota_alerts({}, ok, ok, sync, send=send)
-        self.assertEqual(len(got), 1, "one message per poll listing accepted swaps")
-        title, body = sent[0]
-        self.assertIn("2", title)
-        self.assertIn("switching", title)
-        self.assertIn("requested", title)
-        self.assertNotIn("switched", title, "graceful swaps must say requested, not switched")
-        self.assertIn("v:/a: w1 -> w2 ( claude low )", body)
-        self.assertIn("v:/c: w5 -> w6 ( quota )", body)
-        self.assertNotIn("v:/b", body, "errored swap must not be announced")
-
-        # Completed/forced swap says "switched".
-        sent.clear()
-        forced = {
-            "server1": {
-                "swaps": [{
-                    "asked": {"worktree": "v:/a", "from_worker": "w1", "to_worker": "w2", "force": True, "reason": "out"},
-                    "answer": {"state": "completed"},
-                }]
-            }
-        }
-        poller.quota_alerts({}, ok, ok, forced, send=send)
-        self.assertEqual(len(sent), 1)
-        self.assertIn("switched 1 tree", sent[0][0])
-        self.assertNotIn("requested", sent[0][0])
-
-        # All swaps errored -> no message
-        err_only = {"server1": {"swaps": [sync["server1"]["swaps"][1]]}}
-        self.assertEqual(poller.quota_alerts({}, ok, ok, err_only, send=send), [])
 
     def test_ntfy_failure_never_raises(self):
         def boom(t, m):
@@ -933,7 +845,8 @@ class Poll(unittest.TestCase):
         st = json.load(open(os.path.join(sdir, "last.json")))
         self.assertEqual(st["pools"]["claude"]["weekly"]["remaining_pct"], 60)
         self.assertEqual(st["policy"]["stand_down_minutes"], 10)
-        self.assertEqual(st["switch_to"]["claude"][0], "antigravity_claude_gpt")
+        self.assertEqual(st["policy"]["stand_down_pct_no_credits"], 2)
+        self.assertNotIn("switch_to", st)
         self.assertEqual(json.load(open(got))["updated_at_s"], st["updated_at_s"])
         self.assertEqual(open(got + ".dir").read().strip(), sdir)
 

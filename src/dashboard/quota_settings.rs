@@ -19,6 +19,10 @@ pub const NUMBER_KEYS: [&str; 5] = [
     "wind_down_minutes",
     "stand_down_minutes",
 ];
+/// The on/off settings of a pool: credit use allowed ( its default stand-down mark is then 1 %, else 2 % ), and
+/// the burn rate's time limit ( default on ).
+pub const BOOL_KEYS: [&str; 2] = ["allow_credits", "time_limit"];
+
 pub const SETTINGS_FILE: &str = "settings.json";
 
 /// `qc.DEFAULT_SETTINGS`: used when the file is missing, unreadable or not an object.
@@ -76,30 +80,11 @@ pub fn clean_settings(raw: &Value) -> Value {
                     c.insert(k.to_string(), py_number(f));
                 }
             }
-            if let Some(s) = ps.get("swap") {
-                let off = matches!(s.as_str(), Some("0" | "false" | "off" | ""));
-                c.insert("swap".into(), Value::Bool(py_truthy(s) && !off));
-            }
-            if let Some(alts) = ps.get("switch_to").filter(|v| !v.is_null()) {
-                let names: Vec<String> = match alts {
-                    Value::String(s) => s
-                        .replace(',', " ")
-                        .split_whitespace()
-                        .map(String::from)
-                        .collect(),
-                    Value::Array(a) => a
-                        .iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect(),
-                    Value::Object(o) => o.keys().cloned().collect(),
-                    _ => Vec::new(),
-                };
-                let keep: Vec<Value> = names
-                    .into_iter()
-                    .filter(|a| POOLS.contains(&a.as_str()) && a != p)
-                    .map(Value::String)
-                    .collect();
-                c.insert("switch_to".into(), Value::Array(keep));
+            for k in BOOL_KEYS {
+                if let Some(s) = ps.get(k) {
+                    let off = matches!(s.as_str(), Some("0" | "false" | "off" | ""));
+                    c.insert(k.into(), Value::Bool(py_truthy(s) && !off));
+                }
             }
             if !c.is_empty() {
                 pools.insert(p.clone(), Value::Object(c));
@@ -233,10 +218,14 @@ mod tests {
 
     // Mirrors the clean_settings calls of test_swap_off_means_no_switch and test_pct_marks_judge_a_window.
     #[test]
-    fn swap_and_marks_as_test_quota_gives_them() {
+    fn on_off_settings_and_marks_as_test_quota_gives_them() {
+        // test_credits_set_the_default_stand_down_mark_and_0_is_none: the hot switch's keys are gone.
         assert_eq!(
-            clean_settings(&json!({"pools": {"antigravity_gemini": {"swap": false}}}))["pools"],
-            json!({"antigravity_gemini": {"swap": false}})
+            clean_settings(
+                &json!({"pools": {"claude": {"allow_credits": "on", "time_limit": "off",
+                                                        "swap": true, "switch_to": "x"}}})
+            )["pools"],
+            json!({"claude": {"allow_credits": true, "time_limit": false}})
         );
         assert_eq!(
             clean_settings(&json!({})),
@@ -249,9 +238,10 @@ mod tests {
     }
 
     #[test]
-    fn swap_parsing_matches_python_truth() {
+    fn on_off_parsing_matches_python_truth() {
         let swap = |v: Value| {
-            clean_settings(&json!({"pools": {"claude": {"swap": v}}}))["pools"]["claude"]["swap"]
+            clean_settings(&json!({"pools": {"claude": {"allow_credits": v}}}))["pools"]["claude"]
+                ["allow_credits"]
                 .clone()
         };
         for (v, want) in [
@@ -274,17 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn numbers_and_switch_to_as_python_reads_them() {
+    fn numbers_as_python_reads_them() {
         let got = clean_settings(&json!({"pools": {
             "claude": {"wind_down_pct": " 12.5 ", "stand_down_pct": -1, "worker_reserve_pct": "x",
-                       "wind_down_minutes": true, "stand_down_minutes": "nan",
-                       "switch_to": "antigravity_gemini, claude bogus"},
-            "antigravity_gemini": {"switch_to": ["claude", "antigravity_gemini", 3]},
-            "antigravity_claude_gpt": {"switch_to": null}}}));
+                       "wind_down_minutes": true, "stand_down_minutes": "nan"},
+            "antigravity_gemini": {"stand_down_pct": 0}}}));
         assert_eq!(
             got["pools"],
-            json!({"claude": {"wind_down_pct": 12.5, "wind_down_minutes": 1, "switch_to": ["antigravity_gemini"]},
-                   "antigravity_gemini": {"switch_to": ["claude"]}})
+            json!({"claude": {"wind_down_pct": 12.5, "wind_down_minutes": 1},
+                   "antigravity_gemini": {"stand_down_pct": 0}})
         );
     }
 
@@ -302,15 +290,15 @@ mod tests {
         );
     }
 
-    /// What `qc.save_settings` writes for this raw input ( python3, quota_common.py of 2026-12-17 ), byte for byte.
-    const PYTHON_WROTE: &str = "{\n \"overrides\": {\n  \"*\": {\n   \"state\": \"WIND_DOWN\",\n   \"until\": \"2026-12-18T05:00:00Z\"\n  },\n  \"claude\": {\n   \"reason\": \"r\",\n   \"state\": \"OK\"\n  }\n },\n \"pools\": {\n  \"antigravity_gemini\": {\n   \"swap\": true,\n   \"switch_to\": [\n    \"claude\"\n   ],\n   \"wind_down_minutes\": 1\n  },\n  \"claude\": {\n   \"swap\": false,\n   \"switch_to\": [\n    \"antigravity_gemini\"\n   ],\n   \"wind_down_pct\": 12.5,\n   \"worker_reserve_pct\": 25\n  }\n },\n \"schema\": 1\n}\n";
+    /// What `qc.save_settings` writes for this raw input ( python3, quota_common.py of 2026-12-18 ), byte for byte.
+    const PYTHON_WROTE: &str = "{\n \"overrides\": {\n  \"*\": {\n   \"state\": \"WIND_DOWN\",\n   \"until\": \"2026-12-18T05:00:00Z\"\n  },\n  \"claude\": {\n   \"reason\": \"r\",\n   \"state\": \"OK\"\n  }\n },\n \"pools\": {\n  \"antigravity_gemini\": {\n   \"allow_credits\": true,\n   \"stand_down_pct\": 0,\n   \"wind_down_minutes\": 1\n  },\n  \"claude\": {\n   \"allow_credits\": false,\n   \"time_limit\": true,\n   \"wind_down_pct\": 12.5,\n   \"worker_reserve_pct\": 25\n  }\n },\n \"schema\": 1\n}\n";
 
     fn python_raw() -> Value {
         json!({"pools": {
-            "claude": {"worker_reserve_pct": "25", "wind_down_pct": 12.5, "stand_down_pct": "", "swap": "off",
-                       "switch_to": "antigravity_gemini, claude bogus"},
-            "antigravity_gemini": {"swap": 1, "wind_down_minutes": true, "stand_down_minutes": -3,
-                                   "switch_to": ["claude", "antigravity_gemini"]},
+            "claude": {"worker_reserve_pct": "25", "wind_down_pct": 12.5, "stand_down_pct": "",
+                       "allow_credits": "off", "time_limit": true, "switch_to": "antigravity_gemini"},
+            "antigravity_gemini": {"allow_credits": 1, "wind_down_minutes": true, "stand_down_minutes": -3,
+                                   "stand_down_pct": 0, "swap": true},
             "antigravity_claude_gpt": {"bogus": 1}, "nopool": {"swap": true}},
             "overrides": {"*": {"state": "WIND_DOWN", "until": "2026-12-18T05:00:00Z", "reason": ""},
                           "claude": {"state": "OK", "reason": "r", "extra": 1},

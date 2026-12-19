@@ -1,7 +1,7 @@
 {
  "comment": "quota-poller's config: every key is optional ( README.md, 'Config' ). Copy to config.json in the state directory.",
  "machines": [
-  {"name": "workstation", "targets": ["local"], "task_graph": true, "task_graph_swap": false},
+  {"name": "workstation", "targets": ["local"], "task_graph": true},
   {"name": "laptop", "targets": ["me@laptop.local"]}
  ],
  "ssh": {"identity": "~/.ssh/quota_poller_ed25519", "connect_timeout_s": 8, "probe_timeout_s": 60},
@@ -13,12 +13,7 @@
  "coordinator_patterns": ["coord-*"],
  "expected_model": "opus",
  "models_allowed": {"fable": ["workstation/*review*"]},
- "policy": {"wind_down_minutes": 30, "stand_down_minutes": 10},
- "switch_to": {
-  "claude": ["antigravity_claude_gpt", "antigravity_gemini"],
-  "antigravity_claude_gpt": ["antigravity_gemini", "claude"],
-  "antigravity_gemini": ["antigravity_claude_gpt", "claude"]
- },
+ "policy": {"wind_down_minutes": 30, "stand_down_minutes": 10, "stand_down_pct_credits": 1, "stand_down_pct_no_credits": 2},
  "claude_refresh_minutes": 0,
  "sessions_active_minutes": 30,
  "commit_on_move_pts": 10,
