@@ -424,7 +424,16 @@ async fn security_and_audit_regressions_covered() {
 
     let cursor_before_clear = db.get_max_directive_id().unwrap();
     assert!(cursor_before_clear > d_wind.id);
-    db.sync_directives(&[]).unwrap();
+    // A coordinator's directives are cleared by the coordinator, never by the poller's sync ( V023 ).
+    db.set_directive(&DirectiveInput {
+        target: "*".into(),
+        pool: "claude".into(),
+        action: "CLEAR".into(),
+        reason: None,
+        until: None,
+        switch_to: None,
+    })
+    .unwrap();
 
     let clear_events = handler
         .call_tool(
@@ -1857,12 +1866,16 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
     let lines = w["events"].to_string();
     assert!(lines.contains("[seat] orc8-mem had been dropped"), "{}", w);
     assert!(lines.contains("1 notice(s) held"), "{}", w);
-    let back = db.get_worker("orc8-mem").unwrap().expect("registered again");
+    let back = db
+        .get_worker("orc8-mem")
+        .unwrap()
+        .expect("registered again");
     assert_eq!(back.tags, vec!["coordinator".to_string()]);
     let got = notices_for(&db, "orc8-mem");
     assert_eq!(got.len(), 1);
     assert!(
-        got[0].starts_with("night run ( sent ") && got[0].contains("held 10 min: you were not connected"),
+        got[0].starts_with("night run ( sent ")
+            && got[0].contains("held 10 min: you were not connected"),
         "{:?}",
         got
     );
@@ -1892,7 +1905,13 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
         )
         .await
         .unwrap());
-    assert!(w["events"].to_string().contains("orc8-mem is NOT CONNECTED"), "{}", w);
+    assert!(
+        w["events"]
+            .to_string()
+            .contains("orc8-mem is NOT CONNECTED"),
+        "{}",
+        w
+    );
 
     // By connect too: a notice held ten minutes for the seat arrives said late.
     db.post_notice_held(&["orc8-mem".to_string()], &[], "orc8", "second run", false)

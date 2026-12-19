@@ -228,10 +228,77 @@ async fn worker_responses_piggyback_only_matching_active_directives() {
     let d2 = r2["directives"].as_array().unwrap();
     assert_eq!(d2.len(), 2, "d2={:?}", d2);
 
-    // Clearing removes the key again.
+    // The poller's sync does not touch a coordinator's directives ( V023 ); clearing them removes the key again.
     db.sync_directives(&[]).unwrap();
-    let r3 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
-    assert!(r3.get("directives").is_none(), "r3={}", r3);
+    let r3 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
+    assert_eq!(r3["directives"].as_array().unwrap().len(), 2, "r3={}", r3);
+    for target in ["*", "gem-2"] {
+        db.set_directive(&DirectiveInput {
+            target: target.into(),
+            pool: "antigravity_gemini".into(),
+            action: "CLEAR".into(),
+            reason: None,
+            until: None,
+            switch_to: None,
+        })
+        .unwrap();
+    }
+    let r4 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    assert!(r4.get("directives").is_none(), "r4={}", r4);
+}
+
+#[tokio::test]
+async fn poller_directives_reach_coordinators_only() {
+    // David, 2026-12-19: wind-down and stand-down go to coordinators, who pass them on to their seats - or
+    // override them by passing nothing on. A worker hears only what a coordinator sets.
+    use task_graph_mcp::db::directives::DirectiveInput;
+
+    let (db, handler, _ctx) = make_handler();
+    db.register_worker(
+        Some("orc-x".into()),
+        vec!["coordinator".into(), "x".into()],
+        false,
+        &task_graph_mcp::config::IdsConfig::default(),
+        None,
+        vec![],
+        Some(0),
+    )
+    .unwrap();
+
+    let stand_down = |target: &str| DirectiveInput {
+        target: target.into(),
+        pool: "*".into(),
+        action: "STAND_DOWN".into(),
+        reason: Some("pool spent".into()),
+        until: None,
+        switch_to: None,
+    };
+    // The poller names a worker and everyone: neither reaches the worker.
+    db.sync_directives(&[stand_down("*"), stand_down("gem-1")])
+        .unwrap();
+    let w = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    assert!(
+        w.get("directives").is_none(),
+        "a worker heard the poller: {}",
+        w
+    );
+    // The coordinator hears the poller's wildcard.
+    let c = worker::call_tool(&handler, "my_task", json!({ "worker_id": "orc-x" })).unwrap();
+    let dc = c["directives"]
+        .as_array()
+        .expect("coordinator hears the poller");
+    assert_eq!(dc.len(), 1, "dc={:?}", dc);
+    assert_eq!(dc[0]["action"], "STAND_DOWN");
+
+    // The coordinator passes it on to gem-1: now gem-1 hears it, and the poller's next sync leaves it alone.
+    db.set_directive(&stand_down("gem-1")).unwrap();
+    db.sync_directives(&[stand_down("*")]).unwrap();
+    let w2 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    let dw = w2["directives"]
+        .as_array()
+        .expect("the coordinator's directive reaches the worker");
+    assert_eq!(dw.len(), 1, "dw={:?}", dw);
+    assert_eq!(dw[0]["reason"], "pool spent");
 }
 
 #[tokio::test]

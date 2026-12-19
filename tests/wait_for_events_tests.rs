@@ -1154,3 +1154,59 @@ async fn dashboard_task_list_with_no_filter_shows_every_task() {
     assert_eq!(r.total, 1);
     assert_eq!(r.tasks[0].id, "t-a");
 }
+
+#[tokio::test]
+async fn a_workers_wait_never_hears_the_pollers_directives() {
+    // David, 2026-12-19: the poller's wind-down and stand-down reach coordinators only; a worker hears what its
+    // coordinator sets for it.
+    use task_graph_mcp::db::directives::DirectiveInput;
+    let (db, _notify, handler, ctx) = make_handler();
+    db.register_worker(
+        Some("orc-x".into()),
+        vec!["coordinator".into()],
+        false,
+        &task_graph_mcp::config::IdsConfig::default(),
+        None,
+        vec![],
+        Some(0),
+    )
+    .unwrap();
+    let stand_down = |target: &str| DirectiveInput {
+        target: target.into(),
+        pool: "*".into(),
+        action: "STAND_DOWN".into(),
+        reason: Some("pool spent".into()),
+        until: None,
+        switch_to: None,
+    };
+    db.sync_directives(&[stand_down("*")]).unwrap();
+    let wait =
+        |seat: &'static str| json!({ "since_directive_id": 0, "timeout_s": 0, "seat": seat });
+
+    let w = call_json(&handler, &ctx, "wait_for_events", wait("w1")).await;
+    assert!(
+        w["events"].as_array().unwrap().is_empty(),
+        "the worker heard the poller: {}",
+        w
+    );
+    let c = call_json(&handler, &ctx, "wait_for_events", wait("orc-x")).await;
+    assert!(
+        c["events"][0]
+            .as_str()
+            .unwrap()
+            .contains("directive STAND_DOWN"),
+        "c={}",
+        c
+    );
+
+    db.set_directive(&stand_down("w1")).unwrap();
+    let w2 = call_json(&handler, &ctx, "wait_for_events", wait("w1")).await;
+    assert!(
+        w2["events"][0]
+            .as_str()
+            .unwrap()
+            .contains("directive STAND_DOWN"),
+        "w2={}",
+        w2
+    );
+}

@@ -528,7 +528,8 @@ pub fn list_agents(
     let depth = get_i32(&args, "depth").unwrap_or(0).clamp(-3, 3);
 
     // Auto-cleanup stale workers (default SEAT_DROP_AFTER_S, 0 to disable)
-    let stale_timeout = get_i32(&args, "stale_timeout").unwrap_or(crate::types::SEAT_DROP_AFTER_S as i32);
+    let stale_timeout =
+        get_i32(&args, "stale_timeout").unwrap_or(crate::types::SEAT_DROP_AFTER_S as i32);
     let cleanup_summary = if stale_timeout > 0 {
         let final_status = states_config.disconnect_state.clone();
         db.cleanup_stale_workers(stale_timeout as i64, &final_status)

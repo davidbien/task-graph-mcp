@@ -100,10 +100,15 @@ pub(crate) fn collect_piggyback_for_worker(
     worker_id: &str,
 ) -> (Vec<Value>, Option<Value>) {
     let pool = db.get_worker_pool(worker_id).ok().flatten();
+    // The quota poller's directives reach coordinators only; a worker gets what its coordinator sets ( V023 ).
+    let is_coordinator = db
+        .with_conn(|conn| Ok(crate::db::directives::seat_is_coordinator(conn, worker_id)))
+        .unwrap_or(false);
     let directives = db
         .list_directives(Some(worker_id), pool.as_deref(), false)
         .unwrap_or_default()
         .into_iter()
+        .filter(|d| crate::db::directives::directive_reaches(d, is_coordinator))
         .map(|d| {
             let mut m = Map::new();
             m.insert("action".into(), Value::String(d.action));

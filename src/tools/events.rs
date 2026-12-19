@@ -433,8 +433,16 @@ fn collect_events(
         }
 
         if opts.include_directives {
+            // A worker's wait never hears the quota poller's directives: its coordinator passes them on, or not
+            // ( David, 2026-12-19 ). A wait with no seat named ( a dashboard ) hears them all.
+            let waiter = opts.seat.as_deref().or(opts.heartbeat_worker.as_deref());
+            let waiter_is_coordinator =
+                waiter.is_none_or(|w| crate::db::directives::seat_is_coordinator(conn, w));
             for d in query_directive_events_since(conn, directive_cursor)? {
                 directive_cursor = d.id;
+                if !crate::db::directives::directive_reaches(&d, waiter_is_coordinator) {
+                    continue;
+                }
                 let target_matches = d.target == "*"
                     || (opts
                         .worker_ids
@@ -509,7 +517,7 @@ fn query_sequence_events_since(
 
 fn query_directive_events_since(conn: &Connection, since_id: i64) -> Result<Vec<Directive>> {
     let mut stmt = conn.prepare(
-        "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+        "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
          FROM directives
          WHERE (active = 1 OR action = 'CLEARED') AND id > ?1
          ORDER BY id ASC",
@@ -527,6 +535,7 @@ fn query_directive_events_since(conn: &Connection, since_id: i64) -> Result<Vec<
                 active: row.get::<_, i64>(7)? != 0,
                 created_at: row.get(8)?,
                 updated_at: row.get(9)?,
+                source: row.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -43,6 +43,38 @@ pub struct Directive {
     pub active: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Where it came from: `poller` ( the quota poller's sync: coordinators only ) or `coordinator` ( set by a
+    /// coordinator for its seats: reaches its target ). V023, David 2026-12-19.
+    #[serde(default = "default_source")]
+    pub source: String,
+}
+
+fn default_source() -> String {
+    SOURCE_COORDINATOR.to_string()
+}
+
+/// A directive from the quota poller's sync: delivered to coordinator seats only.
+pub const SOURCE_POLLER: &str = "poller";
+/// A directive a coordinator set ( `set_directive` ): delivered to its target, workers included.
+pub const SOURCE_COORDINATOR: &str = "coordinator";
+
+/// Whether `worker_id` is a coordinator seat: tagged `coordinator`, or a registered project's coordinator. Such a
+/// seat receives the quota poller's directives; any other seat only those a coordinator set ( David, 2026-12-19:
+/// a coordinator decides what reaches its workers, and can override ).
+pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS ( SELECT 1 FROM workers w, json_each(COALESCE(w.tags, '[]')) j
+                         WHERE w.id = ?1 AND j.value = 'coordinator' )
+             OR EXISTS ( SELECT 1 FROM projects WHERE coordinator = ?1 )",
+        params![worker_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Whether a seat may receive directive `d`: a coordinator any, a worker only a coordinator's.
+pub fn directive_reaches(d: &Directive, is_coordinator: bool) -> bool {
+    is_coordinator || d.source != SOURCE_POLLER
 }
 
 /// Input payload for creating or syncing a directive.
@@ -95,6 +127,7 @@ fn row_to_directive(row: &rusqlite::Row<'_>) -> rusqlite::Result<Directive> {
         active: row.get::<_, i64>(7)? != 0,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        source: row.get(10)?,
     })
 }
 
@@ -126,7 +159,7 @@ impl Database {
             if action == "CLEAR" || action == "OK" {
                 let deactivated = tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
-                     WHERE target = ?2 AND pool = ?3 AND active = 1",
+                     WHERE target = ?2 AND pool = ?3 AND active = 1 AND source = 'coordinator'",
                     params![now, target, pool],
                 )?;
                 if deactivated > 0 {
@@ -144,14 +177,14 @@ impl Database {
                 // STAND_UP clears all prior active directives (including SWITCH_POOL) for (target, pool).
                 tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
-                     WHERE target = ?2 AND pool = ?3 AND active = 1",
+                     WHERE target = ?2 AND pool = ?3 AND active = 1 AND source = 'coordinator'",
                     params![now, target, pool],
                 )?;
             } else if LIFECYCLE_ACTIONS.contains(&action.as_str()) {
                 // WIND_DOWN, STAND_DOWN, and WAIT are mutually exclusive with each other and STAND_UP.
                 tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
-                     WHERE target = ?2 AND pool = ?3 AND active = 1
+                     WHERE target = ?2 AND pool = ?3 AND active = 1 AND source = 'coordinator'
                        AND action IN ('WIND_DOWN', 'STAND_DOWN', 'WAIT', 'STAND_UP')",
                     params![now, target, pool],
                 )?;
@@ -159,7 +192,7 @@ impl Database {
                 // SWITCH_POOL replaces any prior active SWITCH_POOL (and clears a stale STAND_UP).
                 tx.execute(
                     "UPDATE directives SET active = 0, updated_at = ?1
-                     WHERE target = ?2 AND pool = ?3 AND active = 1
+                     WHERE target = ?2 AND pool = ?3 AND active = 1 AND source = 'coordinator'
                        AND action IN (?4, 'STAND_UP')",
                     params![now, target, pool, action],
                 )?;
@@ -181,7 +214,7 @@ impl Database {
 
             let id = tx.last_insert_rowid();
             let row = tx.query_row(
-                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
                  FROM directives WHERE id = ?1",
                 params![id],
                 row_to_directive,
@@ -247,8 +280,8 @@ impl Database {
 
             let current: Vec<Directive> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
-                     FROM directives WHERE active = 1",
+                    "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
+                     FROM directives WHERE active = 1 AND source = 'poller'",
                 )?;
                 stmt.query_map([], row_to_directive)?
                     .collect::<Result<Vec<_>, _>>()?
@@ -287,8 +320,8 @@ impl Database {
                     continue;
                 }
                 tx.execute(
-                    "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                    "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, 'poller')",
                     params![d.target, d.pool, d.action, d.reason, d.until, d.switch_to, now],
                 )?;
                 changed += 1;
@@ -298,8 +331,8 @@ impl Database {
             // wait_for_events callers receive a wakeup when directives lift.
             for (target, pool) in cleared_scopes {
                 tx.execute(
-                    "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at)
-                     VALUES (?1, ?2, 'CLEARED', NULL, NULL, NULL, 0, ?3, ?3)",
+                    "INSERT INTO directives (target, pool, action, reason, until, switch_to, active, created_at, updated_at, source)
+                     VALUES (?1, ?2, 'CLEARED', NULL, NULL, NULL, 0, ?3, ?3, 'poller')",
                     params![target, pool, now],
                 )?;
             }
@@ -319,7 +352,7 @@ impl Database {
     ) -> Result<Vec<Directive>> {
         self.with_conn(|conn| {
             let mut sql = String::from(
-                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
                  FROM directives WHERE 1=1",
             );
             let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -360,7 +393,7 @@ impl Database {
     pub fn get_active_directives_since(&self, since_id: i64) -> Result<Vec<Directive>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
                  FROM directives
                  WHERE active = 1 AND id > ?1
                  ORDER BY id ASC",
@@ -376,7 +409,7 @@ impl Database {
     pub fn get_directive_events_since(&self, since_id: i64) -> Result<Vec<Directive>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at
+                "SELECT id, target, pool, action, reason, until, switch_to, active, created_at, updated_at, source
                  FROM directives
                  WHERE (active = 1 OR action = 'CLEARED') AND id > ?1
                  ORDER BY id ASC",
