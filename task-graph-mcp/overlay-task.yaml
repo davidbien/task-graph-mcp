@@ -1,7 +1,7 @@
 name: task
 description: "task-graph-mcp project's gates: a task leaves working only with its commit and its report attached"
 
-# Per project: a seat connects with overlays=["task"] and these gates apply to the
+# Per project: every seat named *-task carries it from connect on ( registered overlay ), and these gates apply to the
 # tasks it updates; another project's seats do not carry it and are not gated by it.
 # An exit gate on `working` is checked on every move out of working ( completed, failed, released to pending ):
 # `warn` refuses the move unless force=true, so a seat that fails or hands back a task with nothing committed

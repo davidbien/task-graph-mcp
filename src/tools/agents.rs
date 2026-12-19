@@ -325,7 +325,15 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         .into());
     }
 
-    let overlays = get_string_array(&args, "overlays").unwrap_or_default();
+    let mut overlays = get_string_array(&args, "overlays").unwrap_or_default();
+    // A seat carries its project's registered overlay without naming it: the project is the seat
+    // name's last word ( `linux1-alpha` -> `alpha` ), the overlay the one registered under it.
+    if let Some(id) = worker_id.as_deref() {
+        let project = crate::remote_links::seat_project(id);
+        if !overlays.iter().any(|o| o == project) && db.registered_overlay(project)?.is_some() {
+            overlays.push(project.to_string());
+        }
+    }
     let (worker, created) = db.register_worker_created(
         worker_id, tags, force, ids_config, workflow, overlays, max_claims,
     )?;

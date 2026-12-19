@@ -20,7 +20,7 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
         "Register a project's overlay ( its gates and prompts ) from the project's own repo: the YAML of \
          <root>/task-graph-mcp/overlay-<name>.yaml. Accepted only from a coordinator seat; from any other seat the \
          call is ignored. The server uses the last overlay registered under a name before its own overlay files. \
-         Seats choose it at connect: overlays=[\"<name>\"]. Usually done for you by the session-start hook or \
+         A seat whose name's last word is <name> ( linux1-<name> ) carries it from connect on, unasked. Usually done for you by the session-start hook or \
          tg-overlay.",
         json!({
             "worker_id": { "type": "string", "description": "Your seat name ( a coordinator )." },

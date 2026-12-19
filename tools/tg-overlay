@@ -4,8 +4,8 @@
 A project keeps its overlay ( its gates and prompts ) in its repo: <root>/task-graph-mcp/overlay-<name>.yaml,
 committed. This sends each such file of the tree it is run in to the server ( POST /api/overlays ), as the seat
 given. The server takes it only from a coordinator seat and answers any other "ignored"; it checks the YAML and
-keeps the last one registered under each name, before any overlay file of its own. Seats then choose it at
-connect: overlays=["<name>"].
+keeps the last one registered under each name, before any overlay file of its own. A seat whose name's last word
+is <name> ( linux1-<name> ) carries it from its next connect, without naming it.
 
 The SessionStart hook ( tg-session-start ) does this at every start of a session; run it by hand after editing an
 overlay file:

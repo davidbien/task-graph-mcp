@@ -134,7 +134,8 @@ tg-overlay <seat> --dir <path>    # the tree that holds <path>
 
 It POSTs each file to `/api/overlays` as the seat. The server takes it only from a seat tagged `coordinator` ( others
 are answered "ignored" ), checks the YAML and that `name:` matches the file, and keeps the last one registered under
-each name, ahead of any overlay file of its own. Seats choose it at connect: `overlays=["<name>"]`. Exit codes: 0
+each name, ahead of any overlay file of its own. Every seat of the project carries it from its next `connect`
+without naming it: the project is the seat name's last word ( `linux1-alpha` -> overlay `alpha` ). Exit codes: 0
 every file registered or ignored; 1 one was refused ( its error is printed ); 2 no server.
 
 ## tg-start-seat

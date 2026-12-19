@@ -1059,3 +1059,37 @@ fn set_remote_url_after_connect() {
     .unwrap();
     assert!(db.worker_remote_urls().unwrap().is_empty());
 }
+
+/// A seat carries its project's registered overlay ( the seat name's last word ) without naming it;
+/// one already named is not doubled, and a project with none registered gets nothing.
+#[test]
+fn connect_attaches_the_seats_project_overlay() {
+    let db = setup_db();
+    let server_paths = test_server_paths();
+    let app_config = default_app_config();
+    db.set_registered_overlay(
+        "alpha",
+        "name: alpha\ndescription: \"alpha\"\n",
+        "orc-alpha",
+    )
+    .unwrap();
+    let connect = |args: serde_json::Value| {
+        agents::connect(
+            ConnectOptions {
+                db: &db,
+                server_paths: &server_paths,
+                config: &app_config,
+                workflows: &WorkflowsConfig::default(),
+            },
+            args,
+        )
+        .expect("connect should succeed")
+    };
+
+    let r = connect(json!({"worker_id": "linux1-alpha"}));
+    assert_eq!(r["overlays"], json!(["alpha"]), "{r}");
+    let r = connect(json!({"worker_id": "linux1-alpha", "force": true, "overlays": ["alpha"]}));
+    assert_eq!(r["overlays"], json!(["alpha"]), "{r}");
+    let r = connect(json!({"worker_id": "linux1-beta"}));
+    assert!(r["overlays"].is_null(), "{r}");
+}
