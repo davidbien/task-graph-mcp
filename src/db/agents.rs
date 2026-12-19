@@ -586,18 +586,7 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?
             };
             for (id, from, text, created_at) in &rows {
-                // Never dropped, however late: said late, so the seat decides whether it still acts on it
-                // ( David, 2026-12-19 ).
-                let text = if now - created_at >= HELD_LATE_AFTER_MS {
-                    format!(
-                        "{} ( sent {}, held {} min: you were not connected )",
-                        text,
-                        crate::db::scheduled_notices::local_label(*created_at),
-                        (now - created_at) / 60_000
-                    )
-                } else {
-                    text.clone()
-                };
+                let text = held_late_text(text, *created_at, now);
                 tx.execute(
                     "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
                      VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
@@ -1558,13 +1547,13 @@ impl Database {
             // Held while it was not connected ( task-NOTICE-DROP-1 ): goes out now, whatever it holds. Held while
             // it held a task ( H1 ): only once it is idle.
             let busy = seat_holds_task(&tx, worker_id)?;
-            let rows: Vec<(i64, String, String)> = {
+            let rows: Vec<(i64, String, String, bool, i64)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, from_id, text FROM held_notices
+                    "SELECT id, from_id, text, absent, created_at FROM held_notices
                      WHERE worker_id = ?1 AND delivered_at IS NULL AND (absent = 1 OR ?2 = 0) ORDER BY id",
                 )?;
                 stmt.query_map(params![worker_id, busy as i64], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?
             };
@@ -1572,7 +1561,13 @@ impl Database {
                 return Ok(Vec::new());
             }
             let mut out = Vec::new();
-            for (id, from, text) in rows {
+            for (id, from, text, absent, created_at) in rows {
+                // One held because the seat was not connected is said late, as release_absent_notices says it.
+                let text = if absent {
+                    held_late_text(&text, created_at, now)
+                } else {
+                    text
+                };
                 tx.execute(
                     "INSERT INTO worker_events (worker_id, peer_worker_id, worktree_id, event_type, details, timestamp)
                      VALUES (?1, ?2, NULL, 'notice', ?3, ?4)",
@@ -1648,6 +1643,21 @@ pub fn seat_in_project(seat: &str, project: &str) -> bool {
 
 /// A notice held this long for a seat that was not connected arrives marked late, with when it was sent.
 const HELD_LATE_AFTER_MS: i64 = 60_000;
+
+/// The text of a notice held for a seat that was not connected: never dropped, however late, but said late, so the
+/// seat decides whether it still acts on it ( David, 2026-12-19 ).
+fn held_late_text(text: &str, created_at: i64, now: i64) -> String {
+    if now - created_at >= HELD_LATE_AFTER_MS {
+        format!(
+            "{} ( sent {}, held {} min: you were not connected )",
+            text,
+            crate::db::scheduled_notices::local_label(created_at),
+            (now - created_at) / 60_000
+        )
+    } else {
+        text.to_string()
+    }
+}
 
 /// What [`Database::revive_seat`] found ( V021 ).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1884,6 +1884,29 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
         .unwrap());
     assert!(w["events"].to_string().contains("orc8-mem is NOT CONNECTED"), "{}", w);
 
+    // By connect too: a notice held ten minutes for the seat arrives said late.
+    db.post_notice_held(&["orc8-mem".to_string()], &[], "orc8", "second run", false)
+        .unwrap();
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE held_notices SET created_at = created_at - 600000
+             WHERE worker_id = 'orc8-mem' AND delivered_at IS NULL",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let c = jv(handler
+        .call_tool("connect", json!({ "worker_id": "orc8-mem" }), &ctx)
+        .await
+        .unwrap());
+    let t = c["notices"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        t.starts_with("second run ( sent ") && t.contains("held 10 min: you were not connected"),
+        "{}",
+        c
+    );
+
     // A name that never joined: nothing said.
     let w = jv(handler
         .call_tool(
