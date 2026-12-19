@@ -1157,8 +1157,8 @@ async fn dashboard_task_list_with_no_filter_shows_every_task() {
 
 #[tokio::test]
 async fn a_workers_wait_never_hears_the_pollers_directives() {
-    // David, 2026-12-19: the poller's wind-down and stand-down reach coordinators only; a worker hears what its
-    // coordinator sets for it.
+    // David, 2026-12-19: wind-down and stand-down reach coordinators only, whoever set them; a worker hears no
+    // directive at all.
     use task_graph_mcp::db::directives::DirectiveInput;
     let (db, _notify, handler, ctx) = make_handler();
     db.register_worker(
@@ -1204,19 +1204,14 @@ async fn a_workers_wait_never_hears_the_pollers_directives() {
     let w0 = call_json(&handler, &ctx, "wait_for_events", by_ids).await;
     assert!(w0["events"].as_array().unwrap().is_empty(), "w0={}", w0);
 
-    db.set_directive(&stand_down("w1")).unwrap();
+    // No directive names a worker seat, and a coordinator's "*" reaches coordinators only.
+    assert!(db.set_directive(&stand_down("w1")).is_err());
+    db.set_directive(&stand_down("*")).unwrap();
     let w2 = call_json(&handler, &ctx, "wait_for_events", wait("w1")).await;
-    assert!(
-        w2["events"][0]
-            .as_str()
-            .unwrap()
-            .contains("directive STAND_DOWN"),
-        "w2={}",
-        w2
-    );
+    assert!(w2["events"].as_array().unwrap().is_empty(), "w2={}", w2);
 
-    // The pool recovers: the poller's sync lifts its own directive, never the coordinator's, and the coordinator
-    // is told what it passed on is still in force. The worker hears nothing of the poller's clear.
+    // The pool recovers: the poller's sync lifts its own directive, never a coordinator's, and the coordinator is
+    // told what a coordinator set is still in force. The worker hears nothing of it.
     let before = db.get_max_directive_id().unwrap();
     db.sync_directives(&[]).unwrap();
     let since =
@@ -1225,14 +1220,10 @@ async fn a_workers_wait_never_hears_the_pollers_directives() {
     let line = c2["events"][0].as_str().unwrap();
     assert!(line.contains("directive CLEARED"), "c2={}", c2);
     assert!(
-        line.contains("still passed on by a coordinator: STAND_DOWN w1"),
+        line.contains("still passed on by a coordinator: STAND_DOWN *"),
         "c2={}",
         c2
     );
     let w3 = call_json(&handler, &ctx, "wait_for_events", since("w1")).await;
     assert!(w3["events"].as_array().unwrap().is_empty(), "w3={}", w3);
-    assert_eq!(
-        db.list_directives(Some("w1"), None, false).unwrap().len(),
-        1
-    );
 }

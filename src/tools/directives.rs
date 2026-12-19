@@ -21,7 +21,7 @@ pub fn get_tools() -> Vec<Tool> {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Worker ID or '*' for all workers (default '*'). A WIND_DOWN naming a worker seat is refused, and one to '*' reaches coordinators only: a worker never hears a wind-down."
+                    "description": "A coordinator seat, or '*' for every coordinator (default '*'). Directives reach coordinator seats only; one naming a worker seat is refused."
                 },
                 "pool": {
                     "type": "string",

@@ -188,83 +188,43 @@ async fn worker_lifecycle_my_task_files_report_ask() {
 }
 
 #[tokio::test]
-async fn worker_responses_piggyback_only_matching_active_directives() {
+async fn a_worker_reply_never_carries_a_directive() {
+    // David, 2026-12-19: a worker has no quota vocabulary. No directive names a worker seat, and one to "*"
+    // reaches coordinators only.
     use task_graph_mcp::db::directives::DirectiveInput;
 
     let (db, handler, _ctx) = make_handler();
-
-    // No active directives -> key is omitted completely (0 extra tokens).
-    let r0 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
-    assert!(r0.get("directives").is_none(), "r0={}", r0);
-
-    // Wildcard directive + directive targeted at a different worker (gem-2).
-    db.set_directive(&DirectiveInput {
-        target: "*".into(),
+    let directive = |target: &str, action: &str| DirectiveInput {
+        target: target.into(),
         pool: "antigravity_gemini".into(),
-        action: "WIND_DOWN".into(),
+        action: action.into(),
         reason: Some("20m left".into()),
         until: None,
         switch_to: None,
-    })
-    .unwrap();
-    db.set_directive(&DirectiveInput {
-        target: "gem-2".into(),
-        pool: "antigravity_gemini".into(),
-        action: "STAND_DOWN".into(),
-        reason: Some("only gem-2".into()),
-        until: None,
-        switch_to: None,
-    })
-    .unwrap();
+    };
 
-    // A worker never hears a WIND_DOWN, not a coordinator's "*" either: gem-1 sees nothing, and not gem-2's
-    // STAND_DOWN.
+    let r0 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
+    assert!(r0.get("directives").is_none(), "r0={}", r0);
+
+    db.set_directive(&directive("*", "STAND_DOWN")).unwrap();
     let r1 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
     assert!(r1.get("directives").is_none(), "r1={}", r1);
 
-    // gem-2 sees its STAND_DOWN alone.
-    let r2 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
-    let d2 = r2["directives"].as_array().unwrap();
-    assert_eq!(d2.len(), 1, "d2={:?}", d2);
-    assert_eq!(d2[0]["action"], "STAND_DOWN");
-
-    // A WIND_DOWN naming a worker seat is refused.
-    let refused = db.set_directive(&DirectiveInput {
-        target: "gem-1".into(),
-        pool: "antigravity_gemini".into(),
-        action: "WIND_DOWN".into(),
-        reason: None,
-        until: None,
-        switch_to: None,
-    });
-    assert!(
-        refused.is_err(),
-        "a WIND_DOWN to a worker seat must be refused"
-    );
-
-    // The poller's sync does not touch a coordinator's directives ( V023 ); clearing them removes the key again.
-    db.sync_directives(&[]).unwrap();
-    let r3 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
-    assert_eq!(r3["directives"].as_array().unwrap().len(), 1, "r3={}", r3);
-    for target in ["*", "gem-2"] {
-        db.set_directive(&DirectiveInput {
-            target: target.into(),
-            pool: "antigravity_gemini".into(),
-            action: "CLEAR".into(),
-            reason: None,
-            until: None,
-            switch_to: None,
-        })
-        .unwrap();
+    for action in ["WIND_DOWN", "STAND_DOWN", "STAND_UP"] {
+        assert!(
+            db.set_directive(&directive("gem-1", action)).is_err(),
+            "{} to a worker seat must be refused",
+            action
+        );
     }
-    let r4 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
-    assert!(r4.get("directives").is_none(), "r4={}", r4);
+    // CLEAR is let through for a worker seat: it takes off a row set before this rule.
+    db.set_directive(&directive("gem-1", "CLEAR")).unwrap();
 }
 
 #[tokio::test]
 async fn poller_directives_reach_coordinators_only() {
-    // David, 2026-12-19: wind-down and stand-down go to coordinators, who pass them on to their seats - or
-    // override them by passing nothing on. A worker hears only what a coordinator sets.
+    // David, 2026-12-19: wind-down and stand-down go to coordinators, who decide what each seat does. A worker
+    // hears no directive.
     use task_graph_mcp::db::directives::DirectiveInput;
 
     let (db, handler, _ctx) = make_handler();
@@ -304,15 +264,10 @@ async fn poller_directives_reach_coordinators_only() {
     assert_eq!(dc.len(), 1, "dc={:?}", dc);
     assert_eq!(dc[0]["action"], "STAND_DOWN");
 
-    // The coordinator passes it on to gem-1: now gem-1 hears it, and the poller's next sync leaves it alone.
-    db.set_directive(&stand_down("gem-1")).unwrap();
-    db.sync_directives(&[stand_down("*")]).unwrap();
+    // The coordinator cannot pass it on as a directive: it requests a hand-off, or sends a notice.
+    assert!(db.set_directive(&stand_down("gem-1")).is_err());
     let w2 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
-    let dw = w2["directives"]
-        .as_array()
-        .expect("the coordinator's directive reaches the worker");
-    assert_eq!(dw.len(), 1, "dw={:?}", dw);
-    assert_eq!(dw[0]["reason"], "pool spent");
+    assert!(w2.get("directives").is_none(), "w2={}", w2);
 }
 
 #[tokio::test]

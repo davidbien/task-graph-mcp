@@ -72,11 +72,11 @@ pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool
     .unwrap_or(false)
 }
 
-/// Whether a seat may receive directive `d`: a coordinator any, a worker only a coordinator's - and never a
-/// `WIND_DOWN`, whoever set it: it means "deal nothing new to this pool", and a worker deals nothing ( David,
-/// 2026-12-19 ).
-pub fn directive_reaches(d: &Directive, is_coordinator: bool) -> bool {
-    is_coordinator || (d.source != SOURCE_POLLER && d.action != "WIND_DOWN")
+/// Whether a seat may receive directive `d`: a coordinator seat only, whoever set it. A worker has no quota
+/// vocabulary ( David, 2026-12-19 ): its coordinator hears the wind-down or stand-down and decides, seat by seat -
+/// a hand-off request, or a notice in its own words.
+pub fn directive_reaches(_d: &Directive, is_coordinator: bool) -> bool {
+    is_coordinator
 }
 
 /// Input payload for creating or syncing a directive.
@@ -156,14 +156,14 @@ impl Database {
         let pool = normalize_scope(&input.pool);
 
         self.with_conn_mut(|conn| {
-            // A wind-down is a coordinator's business alone: it asks nothing of a worker, which could only guess
-            // at it ( and stop ). To a named worker seat it is refused; to "*" it reaches coordinators only.
-            if action == "WIND_DOWN" && target != "*" && !seat_is_coordinator(conn, &target) {
+            // No directive names a worker seat: quota is the coordinator's business, and a worker that met a
+            // directive could only guess at it. ( CLEAR is let through, to take off a row set before this rule. )
+            if action != "CLEAR" && action != "OK" && target != "*" && !seat_is_coordinator(conn, &target) {
                 return Err(ToolError::invalid_value(
-                    "action",
+                    "target",
                     &format!(
-                        "WIND_DOWN is not passed on to a worker seat ( '{}' ): it only means deal nothing new to \
-                         that pool, which is yours to do. To stop the seat's work use STAND_DOWN.",
+                        "'{}' is not a coordinator seat: a directive is never passed on to a worker. To stop its \
+                         work, request a hand-off ( swap_worktree ) or send it a notice in your own words.",
                         target
                     ),
                 )
