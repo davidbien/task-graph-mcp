@@ -217,21 +217,35 @@ async fn worker_responses_piggyback_only_matching_active_directives() {
     })
     .unwrap();
 
-    // gem-1 sees only WIND_DOWN, not gem-2's STAND_DOWN.
+    // A worker never hears a WIND_DOWN, not a coordinator's "*" either: gem-1 sees nothing, and not gem-2's
+    // STAND_DOWN.
     let r1 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-1" })).unwrap();
-    let d1 = r1["directives"].as_array().unwrap();
-    assert_eq!(d1.len(), 1, "d1={:?}", d1);
-    assert_eq!(d1[0]["action"], "WIND_DOWN");
+    assert!(r1.get("directives").is_none(), "r1={}", r1);
 
-    // gem-2 sees both.
+    // gem-2 sees its STAND_DOWN alone.
     let r2 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
     let d2 = r2["directives"].as_array().unwrap();
-    assert_eq!(d2.len(), 2, "d2={:?}", d2);
+    assert_eq!(d2.len(), 1, "d2={:?}", d2);
+    assert_eq!(d2[0]["action"], "STAND_DOWN");
+
+    // A WIND_DOWN naming a worker seat is refused.
+    let refused = db.set_directive(&DirectiveInput {
+        target: "gem-1".into(),
+        pool: "antigravity_gemini".into(),
+        action: "WIND_DOWN".into(),
+        reason: None,
+        until: None,
+        switch_to: None,
+    });
+    assert!(
+        refused.is_err(),
+        "a WIND_DOWN to a worker seat must be refused"
+    );
 
     // The poller's sync does not touch a coordinator's directives ( V023 ); clearing them removes the key again.
     db.sync_directives(&[]).unwrap();
     let r3 = worker::call_tool(&handler, "my_task", json!({ "worker_id": "gem-2" })).unwrap();
-    assert_eq!(r3["directives"].as_array().unwrap().len(), 2, "r3={}", r3);
+    assert_eq!(r3["directives"].as_array().unwrap().len(), 1, "r3={}", r3);
     for target in ["*", "gem-2"] {
         db.set_directive(&DirectiveInput {
             target: target.into(),

@@ -72,9 +72,11 @@ pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool
     .unwrap_or(false)
 }
 
-/// Whether a seat may receive directive `d`: a coordinator any, a worker only a coordinator's.
+/// Whether a seat may receive directive `d`: a coordinator any, a worker only a coordinator's - and never a
+/// `WIND_DOWN`, whoever set it: it means "deal nothing new to this pool", and a worker deals nothing ( David,
+/// 2026-12-19 ).
 pub fn directive_reaches(d: &Directive, is_coordinator: bool) -> bool {
-    is_coordinator || d.source != SOURCE_POLLER
+    is_coordinator || (d.source != SOURCE_POLLER && d.action != "WIND_DOWN")
 }
 
 /// Input payload for creating or syncing a directive.
@@ -154,6 +156,19 @@ impl Database {
         let pool = normalize_scope(&input.pool);
 
         self.with_conn_mut(|conn| {
+            // A wind-down is a coordinator's business alone: it asks nothing of a worker, which could only guess
+            // at it ( and stop ). To a named worker seat it is refused; to "*" it reaches coordinators only.
+            if action == "WIND_DOWN" && target != "*" && !seat_is_coordinator(conn, &target) {
+                return Err(ToolError::invalid_value(
+                    "action",
+                    &format!(
+                        "WIND_DOWN is not passed on to a worker seat ( '{}' ): it only means deal nothing new to \
+                         that pool, which is yours to do. To stop the seat's work use STAND_DOWN.",
+                        target
+                    ),
+                )
+                .into());
+            }
             let tx = conn.transaction()?;
 
             if action == "CLEAR" || action == "OK" {
