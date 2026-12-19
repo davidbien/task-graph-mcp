@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""tg-start-seat: start a seat in tmux with Remote Control on, and tell task-graph its tree and its link.
+
+Usage:
+    tg-start-seat <seat> <tree> <client> <model> [--effort medium] [--project P] [--machine M] [--host H]
+                  [--start-sentence S] [--dry-run]
+
+    <client>  claude ( Claude Code ) or agy ( Antigravity CLI, Gemini )
+    <model>   the client's model name: opus, sonnet ...; a Gemini model name for agy
+
+What it does, in order:
+  1. bind_worktree in task-graph: the seat is registered, bound to <machine>:<tree>, with its pool, model and effort.
+  2. tmux new-session -d -s <seat> -c <tree>, running the client with no prompt yet.
+  3. Waits for the client's screen to settle, types /remote-control and Enter ( Enter once more if a menu asks ),
+     and reads the link it prints: https://antigravity.google.com/r/... or https://claude.ai/code/session_...
+     ( Claude Code: else from ~/.claude/sessions/<pid>.json, by the seat's name ).
+  4. set_remote_url in task-graph: the dashboard shows the seat's link at once.
+  5. Types the start sentence ( default: "You are <seat>; connect to task-graph and start." ).
+
+Configuration ( a flag wins over the environment, the environment over ~/.config/task-graph-mcp.env ):
+  --start-sentence / TG_START_SENTENCE   the first message typed to the seat. Placeholders: {seat}; {home}, the
+                                         home folder on the machine the seat runs on; {sep}, its path separator.
+  --machine / TG_MACHINE                 task-graph's name for this machine ( default: the short host name, lower
+                                         case ).
+  TG_HOST_MACHINES                       task-graph's names for --host machines: "sshname=machine,other=machine2"
+                                         ( default: the ssh name itself ).
+
+The server and token are found as tg-wait finds them ( TASK_GRAPH_URL / TASK_GRAPH_TOKEN, ~/.config/task-graph-mcp.env,
+the MCP configs ). tg-wait must sit beside this script or be on PATH.
+
+--host <ssh name> ( optional ) starts the seat on a Windows machine by ssh: its tmux is psmux
+( winget install marlocarlo.psmux ), every tmux command runs over ssh, <tree> is a Windows path there, and the
+session is started by a scheduled task run "only when the user is logged on", so its panes run in the user's desktop
+logon: a process started straight from an ssh key login sees none of the user's sign-ins, and agy comes up logged
+out. The desktop logon must stay signed in.
+
+Exits 0 when the seat is up with its link sent, 3 when it is up but no link was found ( the seat runs; its link must
+be typed by hand ), 2 on a usage or start failure.
+"""
+
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_START_SENTENCE = "You are {seat}; connect to task-graph and start."
+LINK_RE = re.compile(r"https://(?:antigravity\.google\.com/r/|claude\.ai/code/session_)[^\s\"'<>`)\]]+")
+POOLS = {"claude": "claude", "agy": "antigravity_gemini"}
+
+
+def find_link(text):
+    """The newest Remote Control link in a pane's text, or None."""
+    found = LINK_RE.findall(text or "")
+    return found[-1].rstrip(".,;:") if found else None
+
+
+def client_command(client, seat, model, effort):
+    if client == "claude":
+        exe = shutil.which("claude") or os.path.expanduser("~/.npm-global/bin/claude")
+        return [exe, "-n", seat, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
+    if client == "agy":
+        exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
+        return [exe, "--model", model, "--dangerously-skip-permissions"]
+    raise SystemExit("tg-start-seat: client must be claude or agy, not %r" % client)
+
+
+def load_tg_wait():
+    """tg-wait beside this script ( or on PATH as installed ) holds the connection lookup and the env-file reader."""
+    for path in (os.path.join(HERE, "tg-wait"), shutil.which("tg-wait")):
+        if path and os.path.isfile(path):
+            ld = importlib.machinery.SourceFileLoader("tg_wait", path)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_wait", ld))
+            ld.exec_module(mod)
+            return mod
+    raise SystemExit("tg-start-seat: tg-wait not found beside this script or on PATH")
+
+
+def setting(name, flag_value=None, default=None):
+    """A setting: the flag, else the environment, else ~/.config/task-graph-mcp.env, else the default."""
+    if flag_value:
+        return flag_value
+    if os.environ.get(name):
+        return os.environ[name]
+    tg = load_tg_wait()
+    return tg.parse_env_file(tg.ENV_FILE).get(name) or default
+
+
+def parse_host_machines(raw):
+    """ "sshname=machine,other=machine2" -> {"sshname": "machine", "other": "machine2"}."""
+    out = {}
+    for part in (raw or "").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def default_machine():
+    """task-graph's name for this machine: TG_MACHINE, else the short host name in lower case."""
+    configured = setting("TG_MACHINE")
+    if configured:
+        return configured
+    return socket.gethostname().lower().split(".", 1)[0]
+
+
+def render_start_sentence(template, seat, home, sep):
+    try:
+        return template.format(seat=seat, home=home, sep=sep)
+    except (KeyError, IndexError, ValueError) as e:
+        print("tg-start-seat: bad start sentence %r ( placeholders: {seat} {home} {sep} ): %s" % (template, e),
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def project_of(seat):
+    return seat.rsplit("-", 1)[-1]
+
+
+# ---- tmux -----------------------------------------------------------------------------------------------------------
+
+HOST = None                                     # ssh name of a Windows machine, from --host
+
+
+def winq(arg):
+    """One argument for a command line Windows' sshd hands to cmd.exe: quoted when it must be. cmd cannot be trusted
+    with a quote or a percent sign inside one, so they are refused."""
+    if '"' in arg or "%" in arg:
+        raise SystemExit("tg-start-seat: cannot pass %r to a Windows host ( a quote or %% in it )" % arg)
+    return arg if arg and not re.search(r'[\s&|<>^()!,;=]', arg) else '"%s"' % arg
+
+
+def ssh(command, check=True):
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", HOST, command],
+                       capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise SystemExit("tg-start-seat: ssh %s %s: %s" % (HOST, command[:60], r.stderr.strip()[-300:]))
+    return r
+
+
+def tmux(*args, check=True):
+    if HOST:
+        r = ssh("tmux " + " ".join(winq(x) for x in args), check=False)
+    else:
+        r = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise SystemExit("tg-start-seat: tmux %s: %s" % (" ".join(args[:2]), r.stderr.strip()))
+    return r.stdout
+
+
+def pane(seat):
+    return tmux("capture-pane", "-p", "-J", "-t", "=%s:" % seat, check=False)
+
+
+def wait_settled(seat, timeout=90, quiet=3.0):
+    """Wait until the pane shows something and has not changed for `quiet` seconds."""
+    start, last, since = time.time(), None, time.time()
+    while time.time() - start < timeout:
+        text = pane(seat)
+        if text != last:
+            last, since = text, time.time()
+        elif text.strip() and time.time() - since >= quiet and time.time() - start >= 5:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def type_line(seat, text):
+    tmux("send-keys", "-t", "=%s:" % seat, "-l", text)
+    time.sleep(0.4)
+    tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+
+
+def claude_session_link(seat):
+    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            d = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        if d.get("name") == seat and d.get("bridgeSessionId") and os.path.exists("/proc/%d" % d.get("pid", 0)):
+            return "https://claude.ai/code/" + d["bridgeSessionId"]
+    return None
+
+
+TRUST_PROMPT = "Yes, I trust this folder"
+
+
+def _chosen(seat, text):
+    return re.search(r"[❯>]\s+\[?" + re.escape(text), pane(seat)) is not None   # agy draws ">  Done"
+
+
+def answer_trust_prompt(seat):
+    """Claude Code and agy ask once whether to trust a new folder: the coordinator chose this tree, so choose "Yes, I
+    trust this folder", wherever the cursor starts ( Claude Code starts on "No, exit"; agy on Yes, so a blind Down
+    would choose No ). True when it was asked."""
+    if TRUST_PROMPT not in pane(seat):
+        return False
+    for key in (None, "Up", "Down", "Down"):
+        if key:
+            tmux("send-keys", "-t", "=%s:" % seat, key)
+            time.sleep(0.5)
+        if _chosen(seat, TRUST_PROMPT):
+            tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+            time.sleep(1)
+            return True
+    raise SystemExit("tg-start-seat: %s asks whether to trust its folder and the choice did not move; answer it "
+                     "by hand ( tmux attach -t %s )" % (seat, seat))
+
+
+TERMS_SCREEN = "Terms of Service & Data Use"
+COLOR_SCREEN = "Choose your color scheme"
+
+
+def answer_terms(seat):
+    """agy's first run on a machine shows its terms with a box and [Previous] [Done]. The box is the opt-in to Google
+    using the user's interactions, ticked at first: a seat never opts in on the user's behalf, so Enter unticks it.
+    Then Down to the buttons, Right to Done, Enter. True when it was shown."""
+    if TERMS_SCREEN not in pane(seat):
+        return False
+    if "[x] Yes, I agree" in pane(seat):
+        tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+        time.sleep(1)
+        if "[ ] Yes, I agree" not in pane(seat):
+            raise SystemExit("tg-start-seat: %s shows agy's terms and its opt-in box would not untick; answer it by "
+                             "hand ( tmux attach -t %s )" % (seat, seat))
+    tmux("send-keys", "-t", "=%s:" % seat, "Down")
+    time.sleep(0.5)
+    tmux("send-keys", "-t", "=%s:" % seat, "Right")
+    time.sleep(0.5)
+    if not _chosen(seat, "Done"):
+        raise SystemExit("tg-start-seat: %s shows agy's terms and Done could not be chosen; answer it by hand "
+                         "( tmux attach -t %s )" % (seat, seat))
+    tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+    time.sleep(3)
+    return True
+
+
+def turn_on_remote_control(seat, client, tries=3, timeout=25):
+    """Type /remote-control until a link shows: the text must be in the prompt ( its menu open ) before Enter, which
+    a client still starting up drops. Returns the link, or None."""
+    for _ in range(tries):
+        time.sleep(2)
+        tmux("send-keys", "-t", "=%s:" % seat, "-l", "/remote-control")
+        seen = False
+        for _ in range(10):
+            time.sleep(0.5)
+            if "/remote-control" in pane(seat):
+                seen = True
+                break
+        if not seen:
+            tmux("send-keys", "-t", "=%s:" % seat, "C-u")    # clear what may have half-landed; try again
+            continue
+        time.sleep(1.0)
+        tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+        start, confirmed = time.time(), False
+        while time.time() - start < timeout:
+            time.sleep(1)
+            link = find_link(pane(seat)) or (claude_session_link(seat) if client == "claude" else None)
+            if link:
+                return link
+            if not confirmed and time.time() - start > 6 and TRUST_PROMPT not in pane(seat):
+                tmux("send-keys", "-t", "=%s:" % seat, "Enter")   # a menu waiting for its choice
+                confirmed = True
+    return None
+
+
+# ---- task-graph -----------------------------------------------------------------------------------------------------
+
+def connection():
+    return load_tg_wait().resolve_connection()
+
+
+class Mcp:
+    def __init__(self):
+        self.base, self.token = connection()
+        self.sid = None
+        self.call("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                 "clientInfo": {"name": "tg-start-seat", "version": "1"}})
+        self.call("notifications/initialized", None, note=True)
+
+    def call(self, method, params, note=False):
+        body = {"jsonrpc": "2.0", "method": method}
+        if not note:
+            body["id"] = 1
+        if params is not None:
+            body["params"] = params
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             "Authorization": "Bearer " + self.token}
+        if self.sid:
+            h["mcp-session-id"] = self.sid
+        req = urllib.request.Request(self.base.rstrip("/") + "/mcp", data=json.dumps(body).encode(), headers=h)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.sid = r.headers.get("mcp-session-id") or self.sid
+            raw = r.read().decode("utf-8", "replace")
+        if note:
+            return None
+        for line in raw.splitlines():
+            line = line[5:].strip() if line.startswith("data:") else line.strip()
+            if line.startswith("{"):
+                msg = json.loads(line)
+                if "error" in msg:
+                    raise RuntimeError("%s: %s" % (method, msg["error"]))
+                return msg.get("result")
+        raise RuntimeError("%s: no answer" % method)
+
+    def tool(self, name, args):
+        res = self.call("tools/call", {"name": name, "arguments": args})
+        text = "".join(c.get("text", "") for c in (res or {}).get("content", []))
+        if (res or {}).get("isError"):
+            raise RuntimeError("%s: %s" % (name, text[:300]))
+        return text
+
+
+# ---- a Windows host ( --host ) --------------------------------------------------------------------------------------
+
+def has_session(seat):
+    if HOST:
+        return ssh("tmux has-session -t =" + seat, check=False).returncode == 0
+    return subprocess.run(["tmux", "has-session", "-t", "=" + seat], capture_output=True).returncode == 0
+
+
+def _version(name):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", name)
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def remote_client_command(client, model, effort, home):
+    if client == "agy":
+        return [home + "\\.gemini\\bin\\agy.exe", "--model", model, "--dangerously-skip-permissions"]
+    if client == "claude":   # no CLI install assumed on Windows: the newest VS Code extension's own claude.exe
+        ext = home + "\\.vscode\\extensions"
+        dirs = [d for d in ssh('dir /b /ad "%s"' % ext).stdout.split() if d.startswith("anthropic.claude-code-")]
+        if not dirs:
+            raise SystemExit("tg-start-seat: no Claude Code extension under %s on %s" % (ext, HOST))
+        exe = "%s\\%s\\resources\\native-binary\\claude.exe" % (ext, max(dirs, key=_version))
+        return [exe, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
+    raise SystemExit("tg-start-seat: client must be claude or agy, not %r" % client)
+
+
+def start_in_desktop(seat, tree, cmd, home):
+    """psmux's new-session, run by a one-off scheduled task in the user's desktop logon ( /it ), so the seat's client
+    sees the user's sign-ins. The command goes in a .cmd file ( a task's /tr is cut at 261 characters ); the task is deleted once
+    the session runs."""
+    task = "tg-seat-" + seat
+    line = " ".join(winq(x) for x in ["tmux", "new-session", "-d", "-s", seat, "-x", "200", "-y", "50", "-c", tree,
+                                      *cmd])
+    script = home + "\\.local\\bin\\" + task + ".cmd"
+    ssh('if not exist "%s\\.local\\bin" mkdir "%s\\.local\\bin"' % (home, home))
+    with tempfile.NamedTemporaryFile("w", suffix=".cmd", delete=False, newline="") as f:
+        f.write("@echo off\r\n" + line + "\r\n")
+    try:
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f.name, "%s:%s" % (HOST, script.replace("\\", "/"))],
+                           capture_output=True, text=True)
+    finally:
+        os.unlink(f.name)
+    if r.returncode != 0:
+        raise SystemExit("tg-start-seat: could not copy %s to %s: %s" % (script, HOST, r.stderr.strip()[-300:]))
+    ssh('schtasks /create /tn %s /tr "%s" /sc once /st 23:59 /it /f' % (task, script))
+    ssh("schtasks /run /tn " + task)
+    for _ in range(40):
+        time.sleep(0.5)
+        if has_session(seat):
+            break
+    else:
+        raise SystemExit("tg-start-seat: the task %s ran but no session %s showed on %s ( is the user's desktop "
+                         "logon signed in? )" % (task, seat, HOST))
+    ssh("schtasks /delete /tn %s /f" % task, check=False)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Start a seat in tmux with Remote Control on.")
+    ap.add_argument("seat")
+    ap.add_argument("tree")
+    ap.add_argument("client", choices=["claude", "agy"])
+    ap.add_argument("model")
+    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--project")
+    ap.add_argument("--machine", help="task-graph's machine name ( default: TG_MACHINE, else the short host name; "
+                                      "with --host: TG_HOST_MACHINES, else the ssh name )")
+    ap.add_argument("--host", help="ssh name of a Windows machine to start the seat on, in psmux ( e.g. winbox )")
+    ap.add_argument("--start-sentence", help="first message typed to the seat ( default: TG_START_SENTENCE, else %r; "
+                                             "placeholders {seat} {home} {sep} )" % DEFAULT_START_SENTENCE)
+    ap.add_argument("--no-bind", action="store_true", help="tell task-graph nothing ( a test )")
+    ap.add_argument("--dry-run", action="store_true", help="print what would run, start nothing")
+    ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
+    a = ap.parse_args()
+    global HOST
+    HOST = a.host
+    template = setting("TG_START_SENTENCE", a.start_sentence, DEFAULT_START_SENTENCE)
+
+    if HOST:
+        a.machine = a.machine or parse_host_machines(setting("TG_HOST_MACHINES")).get(HOST, HOST)
+        tree = a.tree.replace("/", "\\")
+        if a.dry_run:
+            home = "%USERPROFILE%"
+        else:
+            home = ssh("echo %USERPROFILE%").stdout.strip()
+            if ssh('if exist "%s\\*" (exit 0) else (exit 1)' % tree, check=False).returncode != 0:
+                print("tg-start-seat: %s is not a directory on %s" % (tree, HOST), file=sys.stderr)
+                return 2
+        cmd = remote_client_command(a.client, a.model, a.effort, home)
+        start_sentence = render_start_sentence(template, a.seat, home, "\\")
+    else:
+        a.machine = a.machine or default_machine()
+        tree = os.path.abspath(os.path.expanduser(a.tree))
+        if not os.path.isdir(tree):
+            print("tg-start-seat: %s is not a directory" % tree, file=sys.stderr)
+            return 2
+        cmd = client_command(a.client, a.seat, a.model, a.effort)
+        start_sentence = render_start_sentence(template, a.seat, os.path.expanduser("~"), os.sep)
+    project = a.project or project_of(a.seat)
+    bind = {"worker_id": a.seat, "worktree": "%s:%s" % (a.machine, tree), "machine": a.machine, "path": tree,
+            "project": project, "pool": POOLS[a.client], "model_kind": a.model, "effort": a.effort}
+    if a.dry_run:
+        print("bind_worktree", json.dumps(bind))
+        print("tmux new-session -d -s %s -c %s %s" % (a.seat, tree, " ".join(cmd)))
+        print("type: /remote-control ; then: " + start_sentence)
+        return 0
+    if has_session(a.seat):
+        print("tg-start-seat: a tmux session %s already runs; stop it first" % a.seat, file=sys.stderr)
+        return 2
+
+    mcp = None
+    if not a.no_bind:
+        mcp = Mcp()
+        mcp.tool("bind_worktree", bind)
+        print("bound %s to %s" % (a.seat, bind["worktree"]))
+
+    if HOST:
+        start_in_desktop(a.seat, tree, cmd, home)
+    else:
+        tmux("new-session", "-d", "-s", a.seat, "-x", "200", "-y", "50", "-c", tree, *cmd)
+    if not wait_settled(a.seat):
+        print("tg-start-seat: %s's screen did not settle in 90 s; going on" % a.seat, file=sys.stderr)
+    for _ in range(6):      # agy's first run on a machine: colour scheme, then terms - each answered, in any order
+        if COLOR_SCREEN in pane(a.seat):
+            tmux("send-keys", "-t", "=%s:" % a.seat, "Enter")   # the default, "terminal"
+            print("chose agy's default colour scheme")
+            time.sleep(2)
+            wait_settled(a.seat, timeout=30)
+        elif answer_terms(a.seat):
+            print("accepted agy's terms, the data-use opt-in left unticked")
+            wait_settled(a.seat, timeout=30)
+        else:
+            break
+    if answer_trust_prompt(a.seat):
+        print("trusted %s for Claude Code" % tree)
+        wait_settled(a.seat, timeout=30)
+    link = turn_on_remote_control(a.seat, a.client)
+    if link:
+        if mcp:
+            mcp.tool("set_remote_url", {"worker_id": a.seat, "remote_url": link})
+        print("remote control: %s" % link)
+    else:
+        print("tg-start-seat: no Remote Control link seen in %s's pane" % a.seat, file=sys.stderr)
+    if not a.no_start:
+        wait_settled(a.seat, timeout=20, quiet=2.0)
+        type_line(a.seat, start_sentence)
+    print("started %s ( %stmux attach -t %s )" % (a.seat, "on %s: " % HOST if HOST else "", a.seat))
+    return 0 if link else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

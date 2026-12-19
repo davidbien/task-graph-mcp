@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""quota-claude-reading: get a fresh Claude reading by one short turn of Claude Code's terminal app ( Mac, Linux ).
+
+Claude Code passes the rate limits only to a status line, and only its terminal app runs one: the VS Code
+extension never does, so where every session is in VS Code no reading is ever written. This
+starts `claude` in a pseudo-terminal, in a folder of its own, with no settings of the user's ( so none of their
+hooks: no ntfy ) but quota-statusline as its status line, asks Haiku for one word, and waits for
+~/.claude/quota-now.json ( $QUOTA_NOW_FILE ) to be written. The cost is one Haiku turn. quota-poller runs it when
+the newest Claude reading is older than `claude_refresh_minutes` ( 0, the default: never ).
+
+    quota-claude-reading [--claude PATH] [--timeout S] [--workdir D]
+        exit 0 when a reading newer than the start was written
+
+The work folder's name must end in quota-poller-claude-probe: the sessions reader leaves that folder's
+transcripts out.
+"""
+import argparse
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+QUOTA_NOW = os.environ.get("QUOTA_NOW_FILE") or os.path.expanduser("~/.claude/quota-now.json")
+WORKDIR = os.path.join(os.path.expanduser(os.environ.get("TASK_GRAPH_QUOTA_DIR") or "~/.local/share/quota-poller"),
+                       "quota-poller-claude-probe")
+
+
+def find_claude(given):
+    for c in (given, shutil.which("claude"), os.path.expanduser("~/.local/bin/claude"),
+              os.path.expanduser("~/.claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def written_at():
+    try:
+        with open(QUOTA_NOW, encoding="utf-8") as f:
+            return int(json.load(f).get("written_at") or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--claude")
+    ap.add_argument("--timeout", type=float, default=90)
+    ap.add_argument("--workdir", default=WORKDIR)
+    args = ap.parse_args()
+    claude = find_claude(args.claude)
+    if not claude:
+        print("quota-claude-reading: no claude found", file=sys.stderr)
+        return 2
+    workdir = os.path.abspath(os.path.expanduser(args.workdir))
+    os.makedirs(workdir, exist_ok=True)
+    start = int(time.time())
+    settings = json.dumps({"statusLine": {"type": "command", "command": os.path.join(HERE, "quota-statusline")}})
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(workdir)
+        os.environ.update({"COLUMNS": "160", "LINES": "40", "TERM": "xterm-256color"})
+        os.environ.pop("CLAUDE_CODE_CHILD_SESSION", None)
+        os.execv(claude, [claude, "--model", "haiku", "--no-chrome", "--setting-sources", "", "--settings", settings])
+    buf = b""          # what the screen showed since the last key we pressed
+    sent = False
+    keys = 0
+    last_key = time.time()
+    deadline = time.time() + args.timeout
+    ok = False
+
+    def press(data, settle=1.0):
+        nonlocal buf, keys, last_key
+        os.write(fd, data)
+        keys += 1
+        buf = b""
+        time.sleep(settle)
+        last_key = time.time()
+
+    try:
+        while time.time() < deadline and keys < 12:
+            r, _, _ = select.select([fd], [], [], 0.3)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                if b"\x1b[c" in chunk:                 # the terminal's attributes, asked before keys are read
+                    os.write(fd, b"\x1b[?62;22c")
+                buf = (buf + chunk)[-20000:]
+            if sent:
+                if written_at() >= start:
+                    ok = True
+                    time.sleep(1)
+                    break
+                continue
+            if time.time() - last_key < 1.5:
+                continue
+            plain = re.sub(rb"\x1b\[[0-9;?<>]*[a-zA-Z~]", b"", buf).replace(b" ", b"").lower()
+            if b"trustthisfolder" in plain and b"entertoconfirm" in plain:
+                press(b"\x1b[B", 1.0)                   # down to "Yes, I trust this folder"
+                press(b"\r", 2.0)
+            elif b"entertoconfirm" in plain:            # any other first-run dialog: its default
+                press(b"\r", 2.0)
+            elif (b"try\"" in plain or b"forshortcuts" in plain or b"/effort" in plain) and time.time() - start > 3:
+                press(b"Reply with the one word: ok", 0.5)
+                press(b"\r", 0.5)
+                sent = True
+    finally:
+        # Close the terminal before waiting: on macOS a child that still has output for it cannot finish exiting.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+            time.sleep(0.5)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        for _ in range(20):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    break
+            except OSError:
+                break
+            time.sleep(0.25)
+    if not ok:
+        tail = re.sub(rb"\x1b\[[0-9;?<>]*[a-zA-Z~]", b"", buf).decode("utf-8", "replace")[-300:]
+        print("quota-claude-reading: no reading ( sent %s, keys %d ): %s" % (sent, keys, tail), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

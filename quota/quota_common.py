@@ -1,0 +1,964 @@
+"""Shared by quota-poller, quota-hook, quota-signal and the tests: readings, the policy, the directives, settings,
+seats and the task-graph sync.
+
+Python 3.9 or later, standard library only: no `X | Y` types, no `match`.
+"""
+import base64
+import datetime
+import fnmatch
+import json
+import os
+import socket
+import time
+
+# Exactly two vendors, by design: Claude ( Claude Code ) and Gemini ( Antigravity, whose one account has two pools ).
+POOLS = ("claude", "antigravity_claude_gpt", "antigravity_gemini")
+WINDOWS = ("five_hour", "weekly")
+WINDOW_SECONDS = {"five_hour": 5 * 3600, "weekly": 7 * 86400}
+
+# Worst first. STALE and UNKNOWN are "we do not know": never treated as healthy, never a reason to stop.
+SEVERITY = {"STAND_DOWN": 4, "WIND_DOWN": 3, "STALE": 2, "UNKNOWN": 1, "OK": 0}
+
+# Where the poller keeps its state ( history.jsonl, last.json, settings.json, status.* ): the --dir flag, else this
+#  environment variable, else DEFAULT_STATE_DIR. The task-graph dashboard reads the same variable and default.
+STATE_DIR_ENV = "TASK_GRAPH_QUOTA_DIR"
+DEFAULT_STATE_DIR = "~/.local/share/quota-poller"
+
+DEFAULT_POLICY = {
+    # A pool is spent, not saved: what matters is whether it lasts to its reset at the rate it is being used, not
+    # how much of it is left. 3% with three hours to the reset may last the hours.
+    "rate_minutes": 45,              # the burn rate is the readings' slope over this many minutes
+    "rate_min_span_minutes": 15,     # ... once they span this much; before that, the window's average
+    "rate_long_minutes": 180,        # too few readings for that ( sparse Claude readings ): the slope over this
+    "rate_long_min_span_minutes": 60,  # ... once they span this much. The week's average knows nothing of the
+                                     # last hours, and reads far too low after a quiet start
+    "shown_rates": [[30, 15], [60, 20], [180, 60]],  # the burn rates shown: the slope over each many minutes, once
+                                     # the readings span the second number; and when each would empty the window.
+                                     # The shortest first, to see a change of load soon
+    "rate_min_elapsed_minutes": 30,  # the window's average is used only once this much of the window has passed
+    "wind_down_minutes": 30,         # projected empty within this, before the reset: WIND_DOWN
+    "stand_down_minutes": 10,        # projected empty within this, before the reset: STAND_DOWN
+    "empty_pct": 1,                  # at or under this: STAND_DOWN, whatever the rate ( the numbers are coarse )
+    "no_rate_wind_down_pct": 10,     # with no rate to judge by: WIND_DOWN under this
+    "no_rate_stand_down_pct": 3,     # ... and STAND_DOWN under this
+    "wait_if_back_within_minutes": 120,  # a stopped pool back within this: WAIT, keep the work where it is
+    "stale_minutes": 30,             # a reading older than this is STALE
+    "stand_up_hold_minutes": 60,     # a STAND_UP directive stays listed this long after the pool recovers
+    "signal_default_hours": 5,       # a reported quota error counts this long unless it says until when
+    "history_days": 8,               # the poller keeps its readings this long ( history.jsonl )
+}
+
+# The default order in which a stopped pool's work moves to another pool ( config.json's `switch_to` overrides it ).
+DEFAULT_SWITCH_TO = {
+    "claude": ["antigravity_claude_gpt", "antigravity_gemini"],
+    "antigravity_claude_gpt": ["antigravity_gemini", "claude"],
+    "antigravity_gemini": ["antigravity_claude_gpt", "claude"],
+}
+
+
+def state_dir(given=None):
+    """The poller's state directory: `given` ( the --dir flag ), else $TASK_GRAPH_QUOTA_DIR, else
+    ~/.local/share/quota-poller. Always absolute, `~` expanded."""
+    d = given or os.environ.get(STATE_DIR_ENV) or DEFAULT_STATE_DIR
+    return os.path.abspath(os.path.expanduser(d))
+
+
+def config_path(given=None, sdir=None):
+    """The config file: `given` ( --config ), else $QUOTA_CONFIG, else config.json in the state directory. The file
+    need not exist: every key has a default."""
+    return os.path.abspath(os.path.expanduser(given or os.environ.get("QUOTA_CONFIG")
+                                              or os.path.join(sdir or state_dir(), "config.json")))
+
+
+def status_path(sdir=None):
+    """The status file the hook and the status line read: $QUOTA_STATUS_FILE, else status.json in the state
+    directory."""
+    return os.path.expanduser(os.environ.get("QUOTA_STATUS_FILE") or os.path.join(sdir or state_dir(), "status.json"))
+
+
+def quota_now_path():
+    """Where the status line writes this machine's Claude reading."""
+    return os.environ.get("QUOTA_NOW_FILE") or os.path.expanduser(os.path.join("~", ".claude", "quota-now.json"))
+
+
+def effective_policy(cfg):
+    policy = dict(DEFAULT_POLICY)
+    policy.update((cfg or {}).get("policy") or {})
+    return policy
+
+
+# The settings page's: when each pool's seats wind down and stand down, whether a stand-down hands their trees to
+#  another pool, a manual override, and a pool's reserve for coordinators. Kept in the poller's state directory
+#  ( settings.json ), written by the task-graph dashboard's Settings page, read each poll, and copied into
+#  status.json so a status shows what was in force. The dashboard's port ( src/dashboard/quota_settings.rs ) checks
+#  the file field for field as clean_settings does: change both together.
+SETTINGS_FILE = "settings.json"
+POOL_SETTING_KEYS = {
+    "wind_down_pct": "WIND_DOWN at or under this %% left, whatever the rate ( empty: none )",
+    "stand_down_pct": "STAND_DOWN at or under this %% left, whatever the rate ( empty: none )",
+    "wind_down_minutes": "WIND_DOWN when the burn rate empties the pool within this many minutes, before its reset",
+    "stand_down_minutes": "STAND_DOWN when it empties within this many minutes",
+    "worker_reserve_pct": "workers ( every seat but the coordinators ) stand down at or under this %% left, so the "
+                          "coordinators keep the rest ( empty: none )",
+    "swap": "a stand-down hands each tree to its standby seat of another pool ( the hot switch )",
+    "switch_to": "the pools to hand trees to, the first which is OK first",
+}
+DEFAULT_SETTINGS = {
+    "schema": 1,
+    # Where coordinators run on Claude, its workers stop first so the coordinators never run dry.
+    "pools": {"claude": {"worker_reserve_pct": 25}},
+    "overrides": {},
+}
+
+
+def load_settings(path):
+    """settings.json, whole and checked: unknown keys dropped, numbers as numbers, an empty value as none."""
+    raw = load_json(path, None)
+    return clean_settings(raw if isinstance(raw, dict) else DEFAULT_SETTINGS)
+
+
+def clean_settings(raw):
+    out = {"schema": 1, "pools": {}, "overrides": {}}
+    for p, ps in ((raw or {}).get("pools") or {}).items():
+        if p not in POOLS or not isinstance(ps, dict):
+            continue
+        c = {}
+        for k in ("wind_down_pct", "stand_down_pct", "worker_reserve_pct", "wind_down_minutes", "stand_down_minutes"):
+            v = ps.get(k)
+            if v is None or v == "":
+                continue
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if v >= 0:
+                c[k] = int(v) if v == int(v) else v
+        if "swap" in ps:
+            c["swap"] = bool(ps["swap"]) and ps["swap"] not in ("0", "false", "off", "")
+        if ps.get("switch_to") is not None:
+            alts = ps["switch_to"]
+            if isinstance(alts, str):
+                alts = [a.strip() for a in alts.replace(",", " ").split()]
+            c["switch_to"] = [a for a in alts if a in POOLS and a != p]
+        if c:
+            out["pools"][p] = c
+    for p, ov in ((raw or {}).get("overrides") or {}).items():
+        if (p in POOLS or p == "*") and isinstance(ov, dict) and ov.get("state") in SEVERITY:
+            out["overrides"][p] = {k: ov[k] for k in ("state", "until", "reason") if ov.get(k) not in (None, "")}
+    return out
+
+
+def settings_path(where=None):
+    """settings.json in the state directory. `where`: a state directory, or None for the resolved one."""
+    if isinstance(where, dict):          # an older caller's config dict
+        where = where.get("state_dir")
+    return os.path.join(state_dir(where), SETTINGS_FILE)
+
+
+def save_settings(path, raw):
+    """Checks raw as load_settings does and writes it whole; returns what was written."""
+    clean = clean_settings(raw)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic(path, json.dumps(clean, indent=1, sort_keys=True) + "\n")
+    return clean
+
+
+def pool_policy(policy, settings, pool):
+    """The policy of one pool: the config's, with the settings page's numbers of that pool over it."""
+    out = dict(policy)
+    for k, v in (((settings or {}).get("pools") or {}).get(pool) or {}).items():
+        if k in ("wind_down_pct", "stand_down_pct", "wind_down_minutes", "stand_down_minutes", "worker_reserve_pct"):
+            out[k] = v
+    return out
+
+
+def pool_switch_to(settings, switch_to, pool):
+    """Where a pool's trees go when it stops: none where its swap is off, else the page's list or the config's."""
+    ps = ((settings or {}).get("pools") or {}).get(pool) or {}
+    if ps.get("swap") is False:
+        return []
+    return ps.get("switch_to") if ps.get("switch_to") is not None else (switch_to or {}).get(pool, [])
+
+
+def least_left(pool_status):
+    """The least % left of a pool's windows which have a reading, or None."""
+    left = [w["remaining_pct"] for w in (pool_status.get(x) for x in WINDOWS) if w and w.get("remaining_pct") is not None]
+    return min(left) if left else None
+
+
+def short_host(name=None):
+    return (name or socket.gethostname()).split(".")[0].lower()
+
+
+def now_s():
+    return int(time.time())
+
+
+def iso(t):
+    if t is None:
+        return None
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(v):
+    """Epoch seconds from epoch seconds, epoch milliseconds or an ISO-8601 text; None if absent."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return int(v / 1000) if v > 1e11 else int(v)
+    s = str(v).strip()
+    if s.isdigit():
+        return parse_time(int(s))
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    d = datetime.datetime.fromisoformat(s)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return int(d.timestamp())
+
+
+def first_json_object(text):
+    """The first JSON object in text which may have other lines around it; None if there is none."""
+    dec = json.JSONDecoder()
+    i = text.find("{")
+    while i >= 0:
+        try:
+            obj, _ = dec.raw_decode(text[i:])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        i = text.find("{", i + 1)
+    return None
+
+
+# ---------------------------------------------------------------- readings
+
+def reading(pool, window, remaining_pct, resets_at, observed_at, host, source):
+    return {"pool": pool, "window": window, "remaining_pct": round(float(remaining_pct), 2),
+            "resets_at": resets_at, "observed_at": observed_at, "host": host, "source": source}
+
+
+def claude_readings(quota_now, host):
+    """Readings of the Claude pool from a quota-now.json record ( written by quota-statusline )."""
+    out = []
+    if not isinstance(quota_now, dict):
+        return out
+    rl = quota_now.get("rate_limits") or {}
+    at = parse_time(quota_now.get("written_at"))
+    for key, window in (("five_hour", "five_hour"), ("seven_day", "weekly")):
+        w = rl.get(key)
+        if isinstance(w, dict) and w.get("used_percentage") is not None:
+            out.append(reading("claude", window, 100.0 - float(w["used_percentage"]),
+                               parse_time(w.get("resets_at")), at, quota_now.get("host") or host, "statusline"))
+    return out
+
+
+def agy_pool_of(group_name, bucket_id):
+    b = (bucket_id or "").lower()
+    g = (group_name or "").lower()
+    if b.startswith("gemini") or "gemini" in g:
+        return "antigravity_gemini"
+    if b.startswith("3p") or "claude" in g or "gpt" in g:
+        return "antigravity_claude_gpt"
+    return None
+
+
+def agy_window_of(window, bucket_id, name):
+    s = " ".join(x or "" for x in (window, bucket_id, name)).lower()
+    if "week" in s:
+        return "weekly"
+    if "5h" in s or "five" in s:
+        return "five_hour"
+    return None
+
+
+def agy_readings(text, host, observed_at):
+    """( readings, error ) from the output of `agy usage --json` ( schema: samples/agy-usage.json )."""
+    obj = first_json_object(text or "")
+    if obj is None:
+        msg = (text or "").strip().splitlines()
+        return [], (msg[-1] if msg else "no output")[:200]
+    if obj.get("status") not in (None, "SUCCESS"):
+        return [], ("agy status %s: %s" % (obj.get("status"), str(obj.get("response") or "")[:150]))
+    data = ((obj.get("command") or {}).get("data")) or {}
+    out = []
+    for g in data.get("groups") or []:
+        for b in g.get("buckets") or []:
+            pool = agy_pool_of(g.get("name"), b.get("id"))
+            window = agy_window_of(b.get("window"), b.get("id"), b.get("name"))
+            if not pool or not window:
+                continue
+            if b.get("remaining_fraction") is not None:
+                rem = 100.0 * float(b["remaining_fraction"])
+            elif b.get("remaining_percent") is not None:
+                rem = float(b["remaining_percent"])
+            elif b.get("remaining") is not None and b.get("limit"):
+                rem = 100.0 * float(b["remaining"]) / float(b["limit"])   # a count, should a bucket give one
+            else:
+                continue
+            out.append(reading(pool, window, rem, parse_time(b.get("reset_time")), observed_at, host, "agy"))
+    if not out:
+        return [], "agy gave no buckets"
+    return out, None
+
+
+def newest(readings):
+    """The newest reading of each ( pool, window )."""
+    best = {}
+    for r in readings:
+        k = (r["pool"], r["window"])
+        if k not in best or (r["observed_at"] or 0) > (best[k]["observed_at"] or 0):
+            best[k] = r
+    return best
+
+
+# ---------------------------------------------------------------- policy
+
+def same_period(a, b):
+    """Two readings of one window are of the same period when their resets agree ( agy's drift by seconds )."""
+    if a.get("resets_at") is None or b.get("resets_at") is None:
+        return a.get("resets_at") is None and b.get("resets_at") is None
+    return abs(a["resets_at"] - b["resets_at"]) <= 300
+
+
+def slope_over(r, history, now, minutes, min_span_minutes):
+    """( percentage points an hour, basis ): the least-squares slope of this period's readings over the last
+    `minutes`, once they span `min_span_minutes`; else None."""
+    pts = [h for h in (history or ()) if h["pool"] == r["pool"] and h["window"] == r["window"]
+           and same_period(h, r) and (h["observed_at"] or 0) >= now - minutes * 60]
+    pts = sorted({h["observed_at"]: h for h in pts + [r]}.values(), key=lambda h: h["observed_at"])
+    if len(pts) < 2 or pts[-1]["observed_at"] - pts[0]["observed_at"] < min_span_minutes * 60:
+        return None
+    ts = [(h["observed_at"] - pts[0]["observed_at"]) / 3600.0 for h in pts]
+    ys = [h["remaining_pct"] for h in pts]
+    mt, my = sum(ts) / len(ts), sum(ys) / len(ys)
+    var = sum((t - mt) ** 2 for t in ts)
+    slope = sum((t - mt) * (y - my) for t, y in zip(ts, ys)) / var
+    return max(0.0, -slope), "last %d min, %d readings" % (
+        round((pts[-1]["observed_at"] - pts[0]["observed_at"]) / 60.0), len(pts))
+
+
+def shown_rates(r, history, now, policy):
+    """The burn rates shown for one window: for each of policy's shown_rates, its minutes, the rate ( None with
+    too few readings ), and, at that rate, the seconds until empty and the seconds by which that is after the
+    reset ( negative: empty before it )."""
+    out = []
+    for minutes, min_span in policy.get("shown_rates") or ():
+        f = slope_over(r, history, now, minutes, min_span)
+        e = {"minutes": minutes, "rate_pct_per_hour": None if f is None else round(f[0], 2)}
+        if f and f[0] > 0:
+            e["empty_in_s"] = int(r["remaining_pct"] / f[0] * 3600)
+            if r.get("resets_at"):
+                e["after_reset_s"] = now + e["empty_in_s"] - r["resets_at"]
+        out.append(e)
+    return out
+
+
+def burn_rate(r, history, now, policy):
+    """( percentage points an hour, basis ) at which a window is being used; ( None, why ) if it can't be told.
+    The faster of the recorded readings' slopes over the last rate_minutes and rate_long_minutes, of this period
+    only; else the window's average ( used over elapsed ), which knows nothing of the last hour."""
+    found = [f for f in (slope_over(r, history, now, policy[span_key], policy[min_key])
+                         for span_key, min_key in (("rate_minutes", "rate_min_span_minutes"),
+                                                   ("rate_long_minutes", "rate_long_min_span_minutes"))) if f]
+    if found:
+        # The faster of the two: the short slope catches a burst, the long one sparse, coarse readings ( two 1%
+        # steps 30 min apart read 2%/h while 3%/h was spent ).
+        return max(found, key=lambda f: f[0])
+    if r.get("resets_at"):
+        length = WINDOW_SECONDS[r["window"]]
+        elapsed = now - (r["resets_at"] - length)
+        if policy["rate_min_elapsed_minutes"] * 60 <= elapsed < length:
+            return (100.0 - r["remaining_pct"]) / (elapsed / 3600.0), "the window's average"
+    return None, "no rate yet"
+
+
+def hm(seconds):
+    m = int(max(0, seconds) // 60)
+    return "%dh%02d" % (m // 60, m % 60) if m >= 60 else "%d min" % m
+
+
+def judge_window(r, now, policy, history=None):
+    """( state, reason, facts ) of one window's newest reading. facts: the rate and when it runs out."""
+    if r is None:
+        return "UNKNOWN", "no reading", {}
+    age = now - (r["observed_at"] or 0)
+    if r.get("resets_at") and r["resets_at"] <= now:
+        return "STALE", "the window reset at %s; no reading since" % iso(r["resets_at"]), {}
+    if age > policy["stale_minutes"] * 60:
+        return "STALE", "reading %d min old" % (age // 60), {}
+    rem = r["remaining_pct"]
+    rate, basis = burn_rate(r, history, now, policy)
+    facts = {"rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis,
+             "rates": shown_rates(r, history, now, policy)}
+    if rem <= policy["empty_pct"]:
+        return "STAND_DOWN", "%.0f%% left: empty" % rem, facts
+    if policy.get("stand_down_pct") is not None and rem <= policy["stand_down_pct"]:
+        return "STAND_DOWN", "%.0f%% left: at the stand-down mark of %s%%" % (rem, policy["stand_down_pct"]), facts
+    if policy.get("wind_down_pct") is not None and rem <= policy["wind_down_pct"]:
+        return "WIND_DOWN", "%.0f%% left: at the wind-down mark of %s%%" % (rem, policy["wind_down_pct"]), facts
+    if rate is None:
+        if rem < policy["no_rate_stand_down_pct"]:
+            return "STAND_DOWN", "%.0f%% left, no rate yet" % rem, facts
+        if rem < policy["no_rate_wind_down_pct"]:
+            return "WIND_DOWN", "%.0f%% left, no rate yet" % rem, facts
+        return "OK", "%.0f%% left, no rate yet" % rem, facts
+    if rate <= 0 or rem / rate > 24 * 365:
+        # Not being used, or so slowly that it would outlast a year ( and its date the calendar ).
+        facts["lasts_to_reset"] = True
+        return "OK", "%.0f%% left, not being used" % rem, facts
+    empties = now + int(rem / rate * 3600)
+    facts["empties_at"] = empties
+    facts["empties_at_iso"] = iso(empties)
+    resets = r.get("resets_at")
+    if resets and empties >= resets:
+        facts["lasts_to_reset"] = True
+        return "OK", "%.0f%% left at %.1f%%/h: lasts to the reset ( %s of use left, reset in %s )" % (
+            rem, rate, hm(empties - now), hm(resets - now)), facts
+    facts["lasts_to_reset"] = False
+    left = empties - now
+    why = "%.0f%% left at %.1f%%/h ( %s ): empty in %s, %s before the reset" % (
+        rem, rate, basis, hm(left), hm(resets - empties) if resets else "?")
+    if left <= policy["stand_down_minutes"] * 60:
+        return "STAND_DOWN", why, facts
+    if left <= policy["wind_down_minutes"] * 60:
+        return "WIND_DOWN", why, facts
+    return "OK", why, facts
+
+
+def judge_pool(pool, windows, signals, override, now, policy, history=None):
+    """A pool's status. windows: {window: newest reading or None}. The weekly window outranks the 5-hour one:
+    on a tie of severity it is the weekly window's reason that is given."""
+    judged = {w: judge_window(windows.get(w), now, policy, history) for w in WINDOWS}
+    if any(windows.get(w) for w in WINDOWS):
+        # A window with no reading is one the source leaves out ( Claude Code gives no 5-hour window on some
+        # plans, and drops a window once it resets ): it says nothing, so it may not outrank one that does.
+        for w in WINDOWS:
+            if windows.get(w) is None:
+                judged[w] = ("OK", "no such window", {})
+    order = sorted(WINDOWS, key=lambda w: (SEVERITY[judged[w][0]], w == "weekly"), reverse=True)
+    lead = order[0]
+    state, reason = judged[lead][:2]
+    until = None
+    if state in ("WIND_DOWN", "STAND_DOWN"):
+        resets = [windows[w]["resets_at"] for w in WINDOWS
+                  if judged[w][0] in ("WIND_DOWN", "STAND_DOWN") and windows.get(w) and windows[w].get("resets_at")]
+        until = max(resets) if resets else None
+        reason = "%s: %s" % ("weekly" if lead == "weekly" else "5-hour", reason)
+    for s in signals:
+        if s.get("pool") == pool and (s.get("until") or 0) > now:
+            state = "STAND_DOWN"
+            reason = "quota error reported on %s at %s%s" % (s.get("host"), iso(s.get("at")),
+                                                                   (": " + s["note"]) if s.get("note") else "")
+            until = max(until or 0, s["until"])
+    forced = False
+    if override and (override.get("until") is None or override["until"] > now) and override.get("state") in SEVERITY:
+        state = override["state"]
+        reason = "manual override%s" % ((": " + override["reason"]) if override.get("reason") else "")
+        until = override.get("until")
+        forced = True
+    out = {"state": state, "reason": reason, "until": until, "until_iso": iso(until), "forced": forced}
+    for w in WINDOWS:
+        r = windows.get(w)
+        out[w] = None if r is None else {
+            "remaining_pct": r["remaining_pct"], "resets_at": r.get("resets_at"), "resets_at_iso": iso(r.get("resets_at")),
+            "state": judged[w][0], "reason": judged[w][1], "host": r["host"],
+            "reading_age_s": max(0, now - (r["observed_at"] or 0))}
+        if r is not None:
+            out[w].update(judged[w][2])
+    return out
+
+
+def directives(pools, previous_pools, now, policy, switch_to, settings=None, workers=None):
+    """The directives of this poll; STAND_UP is carried while the hold lasts ( its start in pools[p]['stand_up_since'] ).
+    settings: the settings page's ( switch_to and swap by pool, the worker reserve ). workers: { pool: [ the names of
+    that pool's seats which are not coordinators ] } - a pool at its worker reserve stands each of them down by name
+    ( and switches its trees ), the coordinators not."""
+    out = []
+    for p in POOLS:
+        st = pools[p]
+        prev = (previous_pools or {}).get(p) or {}
+        alts = pool_switch_to(settings, switch_to, p) if settings is not None else switch_to.get(p, [])
+        reserve = pool_policy(policy, settings, p).get("worker_reserve_pct")
+        left = least_left(st)
+        if (st["state"] not in ("WIND_DOWN", "STAND_DOWN") and reserve is not None and left is not None
+                and left <= reserve):
+            why = "%s at %.0f%% left, at its reserve for coordinators of %s%%: workers stand down" % (p, left, reserve)
+            alt = next((a for a in alts if pools.get(a, {}).get("state") == "OK"), None)
+            low = [st[w] for w in WINDOWS if st.get(w) and st[w].get("remaining_pct") is not None
+                   and st[w]["remaining_pct"] <= reserve]
+            until = max((w.get("resets_at_iso") for w in low if w.get("resets_at_iso")), default=None)
+            for name in sorted((workers or {}).get(p) or []):
+                out.append({"target": name, "pool": p, "action": "STAND_DOWN", "reason": why, "until": until})
+                if alt:
+                    out.append({"target": name, "pool": p, "action": "SWITCH_POOL", "to": alt,
+                                "reason": why + "; %s is OK: its standby takes the tree" % alt})
+            continue
+        if st["state"] in ("WIND_DOWN", "STAND_DOWN"):
+            out.append({"target": "*", "pool": p, "action": st["state"], "reason": st["reason"], "until": st["until_iso"]})
+            back = st.get("until")
+            if back and back - now <= policy["wait_if_back_within_minutes"] * 60:
+                # Back soon: leave the work where it is, partial commits and all, and resume at the reset.
+                out.append({"target": "*", "pool": p, "action": "WAIT", "until": st["until_iso"],
+                            "reason": "%s is back in %s: keep the work where it is and resume then; no hand-over"
+                                      % (p, hm(back - now))})
+                continue
+            for alt in alts:
+                if pools.get(alt, {}).get("state") == "OK":
+                    out.append({"target": "*", "pool": p, "action": "SWITCH_POOL", "to": alt,
+                                "reason": "%s is %s%s; %s is OK: a session on it may take over the stopped agent's tree "
+                                          "and its partial commits" % (p, st["state"],
+                                          (" until " + iso(back)) if back else "", alt)})
+                    break
+        elif st["state"] == "OK":
+            since = None
+            if prev.get("state") in ("WIND_DOWN", "STAND_DOWN"):
+                since = now
+            elif prev.get("stand_up_since") and now - prev["stand_up_since"] < policy["stand_up_hold_minutes"] * 60:
+                since = prev["stand_up_since"]
+            if since:
+                st["stand_up_since"] = since
+                out.append({"target": "*", "pool": p, "action": "STAND_UP", "since": iso(since),
+                            "reason": "%s is OK again: %s" % (p, st["reason"])})
+    return out
+
+
+def read_history(path):
+    hist = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    hist.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return hist
+
+
+def record_history(path, readings, now, days, write=True):
+    """Add this poll's readings to the record ( a JSON line a reading ), drop what is older than days, and give
+    back the whole record: the burn rate is read from it, and the dashboard's Quota page draws it.
+    write=False: the same answer, the file left as it is."""
+    hist = read_history(path)
+    seen = {(h["pool"], h["window"], h["observed_at"], h.get("host")) for h in hist}
+    for r in readings:
+        k = (r["pool"], r["window"], r["observed_at"], r.get("host"))
+        if r.get("observed_at") and k not in seen:
+            seen.add(k)
+            hist.append({x: r.get(x) for x in ("pool", "window", "remaining_pct", "resets_at", "observed_at", "host", "source")})
+    hist = [h for h in hist if (h.get("observed_at") or 0) >= now - days * 86400]
+    hist.sort(key=lambda h: h["observed_at"])
+    if write:
+        write_atomic(path, "".join(json.dumps(h, sort_keys=True) + "\n" for h in hist))
+    return hist
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_atomic(path, text):
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- sessions
+# Which model and effort each Claude session runs, read from its own transcript: every reply's line carries "model"
+#  and "effort", and the session's name ( /rename ) recurs through the file. No AI is asked.
+#  SESSIONS_READER runs on each machine ( sent over SSH, nothing installed ); it prints one "S {json}" line a session.
+#  The poller's own Claude probe ( quota-claude-reading ) runs in a folder whose name ends in PROBE_DIR_NAME, and
+#  its transcripts are left out.
+
+PROBE_DIR_NAME = "quota-poller-claude-probe"
+
+SESSIONS_READER = r'''
+import glob, json, os, re, time
+root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+now = time.time()
+pats = {k: re.compile(p) for k, p in (("model", r'"model":"(claude-[^"]+)"'), ("effort", r'"effort":"([a-z]+)"'),
+        ("title", r'"customTitle":"([^"]+)"'), ("agent", r'"agentName":"([^"]+)"'), ("cwd", r'"cwd":"([^"]+)"'))}
+for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
+    if "quota-poller-claude-probe" in f:
+        continue
+    try:
+        mt = os.path.getmtime(f)
+        if now - mt > MINUTES * 60:
+            continue
+        size = os.path.getsize(f)
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - (1 << 20)))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        continue
+    got = {}
+    for k, p in pats.items():
+        ms = p.findall(tail)
+        got[k] = ms[-1] if ms else None
+    if not got["model"]:
+        continue
+    cwd = (got["cwd"] or "").replace("\\\\", "/").rstrip("/")
+    name = got["title"] or got["agent"] or (cwd.split("/")[-1] if cwd else os.path.basename(os.path.dirname(f)))
+    print("S " + json.dumps({"tool": "claude", "name": name, "model": got["model"], "effort": got["effort"],
+                             "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8]}))
+
+# Antigravity ( agy, the IDE ): ~/.gemini/antigravity*/conversation_summaries.db names each conversation ( title ),
+#  and its conversations/<id>.db holds a protobuf per generation, in gen_metadata: field 3.28 is the model with its
+#  level ( "gemini-4-neon-high" ), on the generations that carry the full settings; 1.19 the bare model. Found by
+#  reading the files: no documented format, so a new agy may move it; the model then shows "?".
+import calendar, sqlite3
+def _varint(b, i):
+    r = sh = 0
+    while True:
+        c = b[i]; i += 1; r |= (c & 0x7f) << sh; sh += 7
+        if c < 0x80:
+            return r, i
+def _field(b, want):
+    i = 0
+    while i < len(b):
+        k, i = _varint(b, i); f, t = k >> 3, k & 7
+        if t == 0: _, i = _varint(b, i)
+        elif t == 1: i += 8
+        elif t == 5: i += 4
+        elif t == 2:
+            n, i = _varint(b, i)
+            if f == want:
+                return b[i:i + n]
+            i += n
+        else:
+            return None
+    return None
+def _path(b, *fs):
+    for f in fs:
+        b = _field(b, f) if b else None
+    return b
+LEVELS = ("low", "medium", "high", "xhigh", "max", "minimal")
+for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigravity*")):
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % os.path.join(base, "conversation_summaries.db"), uri=True)
+        rows = c.execute("select conversation_id, title, last_modified_time, workspace_uris from conversation_summaries"
+                         " where killed = 0").fetchall()
+    except Exception:
+        continue
+    for cid, title, lmt, ws in rows:
+        try:
+            last = calendar.timegm(time.strptime(str(lmt)[:19], "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        if now - last > MINUTES * 60:
+            continue
+        model = effort = None
+        try:
+            d = sqlite3.connect("file:%s?mode=ro" % os.path.join(base, "conversations", cid + ".db"), uri=True)
+            for (data,) in d.execute("select data from gen_metadata order by idx desc limit 200"):
+                try:
+                    full = _path(data, 3, 28)
+                    bare = model or _path(data, 1, 19)
+                except IndexError:
+                    continue
+                if bare and not model:
+                    model = bare.decode("utf-8", "replace")
+                if full:
+                    full = full.decode("utf-8", "replace"); bits = full.rsplit("-", 1)
+                    model, effort = (bits[0], bits[1]) if len(bits) == 2 and bits[1] in LEVELS else (full, None)
+                    break
+        except Exception:
+            pass
+        try:
+            cwd = (json.loads(ws) or [""])[0].replace("file://", "")
+        except Exception:
+            cwd = ""
+        print("S " + json.dumps({"tool": "agy", "name": title or cid[:8], "model": model or "?", "effort": effort,
+                                 "last_s": int(last), "cwd": cwd, "id": cid[:8]}))
+'''
+
+
+def sessions_reader_command(minutes, python):
+    """A shell command that runs SESSIONS_READER with `python`: base64, so no quoting survives to bite, and zlib, so
+    the Windows probe ( sent whole as one encoded command line ) stays under cmd's 8,191 characters."""
+    import zlib
+    code = "MINUTES = %d\n%s" % (int(minutes), SESSIONS_READER)
+    enc = base64.b64encode(zlib.compress(code.encode("utf-8"), 9)).decode("ascii")
+    return "%s -c \"import base64, zlib; exec(zlib.decompress(base64.b64decode('%s')))\"" % (python, enc)
+
+
+def parse_sessions(text, machine):
+    """The reader's lines -> [ { machine, name, model, effort, last_s, cwd, id } ], newest first; a session named
+    twice ( a resumed one ) keeps its newest transcript."""
+    out = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("S {"):
+            continue
+        try:
+            s = json.loads(line[2:])
+        except ValueError:
+            continue
+        s["machine"] = machine
+        k = (s.get("tool") or "claude", s.get("name"))
+        if k not in out or (s.get("last_s") or 0) > (out[k].get("last_s") or 0):
+            out[k] = s
+    return sorted(out.values(), key=lambda s: -(s.get("last_s") or 0))
+
+
+def model_short(model):
+    """claude-opus-5-5 -> opus 5.5; any other model ( gemini-4-neon ) as it is"""
+    if model and not model.startswith("claude-"):
+        return model
+    m = (model or "?").replace("claude-", "")
+    bits = m.split("-")
+    return "%s %s" % (bits[0], ".".join(bits[1:])) if len(bits) > 1 else m
+
+
+def model_flag(session, allowed, expected=None):
+    """Why a Claude session's model is not the one expected, or None. expected: the model family every Claude
+    session should run ( "opus" ); None flags nothing. allowed: { family: [ fnmatch patterns of "machine/name" ] }
+    which may run another family. Antigravity's sessions are never flagged."""
+    if not expected:
+        return None
+    if (session.get("tool") or "claude") != "claude":
+        return None
+    fam = model_short(session.get("model")).split(" ")[0]
+    if fam in (expected, "?"):
+        return None
+    key = "%s/%s" % (session.get("machine"), session.get("name"))
+    if any(fnmatch.fnmatch(key, p) for p in (allowed or {}).get(fam, [])):
+        return None
+    return "%s, not %s" % (fam, expected)
+
+
+# ---------------------------------------------------------------- seats
+# A seat is a named session ( its Claude Code /rename title, its Antigravity chat title, its task-graph worker id ).
+#  The poller needs to know which seats are coordinators ( a pool at its worker reserve stands down every seat but
+#  them ), and may be told the effort and model each seat should run. Seats come from config.json's `seats`, and
+#  from the output of a seats command ( --seats-command ), which wins seat by seat.
+
+EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+SEAT_ROLES = ("coordinator", "worker")
+
+
+def clean_seats(raw):
+    """A seats list ( or { "seats": [...] } ) -> [ { name, role, pool?, model?, effort?, machine? } ], checked:
+    a seat without a name is dropped; role is coordinator or worker ( default ); pool one of POOLS or left out;
+    effort one of EFFORT_RANK or left out."""
+    if isinstance(raw, dict):
+        raw = raw.get("seats")
+    out = []
+    for s in raw or []:
+        if not isinstance(s, dict) or not s.get("name"):
+            continue
+        c = {"name": str(s["name"]), "role": s.get("role") if s.get("role") in SEAT_ROLES else "worker"}
+        if s.get("pool") in POOLS:
+            c["pool"] = s["pool"]
+        if s.get("effort") in EFFORT_RANK:
+            c["effort"] = s["effort"]
+        for k in ("model", "machine"):
+            if s.get(k):
+                c[k] = str(s[k])
+        out.append(c)
+    return out
+
+
+def merge_seats(*lists):
+    """Seat lists merged by name, a later list's seat over an earlier one's."""
+    by = {}
+    for lst in lists:
+        for s in lst or []:
+            by[s["name"]] = s
+    return list(by.values())
+
+
+def effort_mismatch(running, wanted):
+    """-1: running below what the seat wants; +1: above; 0: as wanted; None: nothing to compare."""
+    if running not in EFFORT_RANK or wanted not in EFFORT_RANK:
+        return None
+    a, b = EFFORT_RANK[running], EFFORT_RANK[wanted]
+    return (a > b) - (a < b)
+
+
+def session_pool(session):
+    """The pool a session draws on: Claude Code's is claude; Antigravity's by its model."""
+    if session.get("tool") == "claude":
+        return "claude"
+    m = (session.get("model") or "").lower()
+    if session.get("tool") == "agy":
+        return "antigravity_gemini" if "gemini" in m else "antigravity_claude_gpt"
+    return None
+
+
+def is_coordinator(name, seats, patterns=()):
+    """A seat is a coordinator by its role in the seats, or by its name matching one of `patterns` ( fnmatch )."""
+    if any(s["name"] == name and s.get("role") == "coordinator" for s in seats or []):
+        return True
+    return any(fnmatch.fnmatch(name, p) for p in patterns or ())
+
+
+def workers_by_pool(sessions, seats=(), patterns=()):
+    """{ pool: [ names ] } of the seats which are not coordinators: each named session ( its pool by its tool and
+    model ), and each worker seat of the seats list that names its pool."""
+    out = {}
+
+    def add(p, n):
+        out.setdefault(p, [])
+        if n not in out[p]:
+            out[p].append(n)
+    for s in sessions or []:
+        n, p = s.get("name"), session_pool(s)
+        if n and p and not is_coordinator(n, seats, patterns):
+            add(p, n)
+    for s in seats or []:
+        if s.get("pool") and not is_coordinator(s["name"], seats, patterns):
+            add(s["pool"], s["name"])
+    return out
+
+
+# ---------------------------------------------------------------- task-graph
+
+def task_graph_env(path=None):
+    """The task-graph server's address and token as tg-wait finds them: $TASK_GRAPH_URL or $TASK_GRAPH_HTTP_ADDR
+    and $TASK_GRAPH_TOKEN, else the env file ( ~/.config/task-graph-mcp.env ). ( url, token )."""
+    env = {}
+    p = os.path.expanduser(path or os.path.join("~", ".config", "task-graph-mcp.env"))
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip().strip('"').strip("'")
+    get = lambda k: os.environ.get(k) or env.get(k)  # noqa: E731
+    url = get("TASK_GRAPH_URL") or "http://" + (get("TASK_GRAPH_HTTP_ADDR") or "127.0.0.1:31995")
+    if "://" not in url:
+        url = "http://" + url
+    return url.rstrip("/"), get("TASK_GRAPH_TOKEN") or ""
+
+
+def task_graph_post(path, payload, timeout=10):
+    """POST to this machine's task-graph server: the answer as a dict. Raises on a failure. For hook scripts."""
+    import urllib.request
+    url, token = task_graph_env()
+    req = urllib.request.Request(url + path, data=json.dumps(payload).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def task_graph_notice(text, to, sender="quota-poller"):
+    """A notice to seats on this machine's task-graph; the seats it reached ( [] when none is registered )."""
+    return task_graph_post("/api/notices", {"to": list(to), "from": sender, "text": text}).get("sent_to") or []
+
+
+# Which worktrees to hand to another pool's seat ( the hot switch ): of each SWITCH_POOL directive ( pool p -> to ),
+#  each worktree whose lease is active and held by a seat of p ( the directive's target, or any ), and which has a
+#  standby seat of `to` heard from within fresh_s, goes gracefully ( force false ) to the one heard from last. A
+#  worktree already in hand-over, or with no such standby, is left. Kept as source, so the sender which runs on the
+#  task-graph machine and the tests run the same lines.
+SWAP_PLAN_SRC = r'''
+def task_graph_swap_plan(worktrees, directives, now_ms, fresh_s=300):
+    out = []
+    for d in directives or []:
+        if (d.get("action") or "").upper() != "SWITCH_POOL" or not d.get("to"):
+            continue
+        p, to, target = d.get("pool") or "*", d["to"], d.get("target") or "*"
+        for w in worktrees or []:
+            if w.get("lease_state") != "active" or not w.get("active_worker_id"):
+                continue
+            if any(x["worktree"] == w["id"] for x in out):
+                continue
+            seats = {s.get("worker_id"): s for s in w.get("seats") or []}
+            act = seats.get(w["active_worker_id"]) or {}
+            if p != "*" and act.get("pool") != p:
+                continue
+            if target != "*" and target != w["active_worker_id"]:
+                continue
+            ready = [s for s in seats.values() if s.get("pool") == to and s.get("worker_id") != w["active_worker_id"]
+                     and now_ms - (s.get("last_heartbeat") or 0) <= fresh_s * 1000]
+            if not ready:
+                continue
+            best = max(ready, key=lambda s: s.get("last_heartbeat") or 0)
+            out.append({"worktree": w["id"], "from_worker": w["active_worker_id"], "to_worker": best["worker_id"],
+                        "force": False, "reason": d.get("reason") or ("%s -> %s" % (p, to))})
+    return out
+'''
+exec(SWAP_PLAN_SRC)
+
+# Run on the machine with the task-graph server ( python3 -c, the payload on stdin ), so its token never leaves that
+#  machine and the server may stay bound to localhost. The server's address and token: $TASK_GRAPH_URL or
+#  $TASK_GRAPH_HTTP_ADDR and $TASK_GRAPH_TOKEN, else ~/.config/task-graph-mcp.env there, else 127.0.0.1:31995 and
+#  no token. The payload: { "profiles": [...] } to /api/workers/profiles, "directives" ( the poll's, whole: the
+#  server clears what is gone ) to /api/directives/sync, and with "swap" true the plan above of /api/worktrees, each
+#  to /api/worktrees/swap. One JSON answer: the profiles' answer's keys, "directives", "swaps" ( each the swap asked
+#  and the server's answer ), "error" where a step failed.
+TASK_GRAPH_SENDER = r'''
+import json, os, sys, time, urllib.request
+env = {}
+try:
+    for line in open(os.path.expanduser("~/.config/task-graph-mcp.env")):
+        line = line.split("#", 1)[0].strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+except OSError:
+    pass
+get = lambda k: os.environ.get(k) or env.get(k)
+addr = get("TASK_GRAPH_URL") or get("TASK_GRAPH_HTTP_ADDR") or "127.0.0.1:31995"
+addr = (addr if "://" in addr else "http://" + addr).rstrip("/")
+token = get("TASK_GRAPH_TOKEN") or ""
+def call(path, body=None):
+    req = urllib.request.Request(addr + path, data=None if body is None else json.dumps(body).encode(),
+                                 method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+    return json.loads(urllib.request.urlopen(req, timeout=10).read().decode() or "{}")
+payload = json.loads(sys.stdin.buffer.read() or b"{}")
+out = {}
+try:
+    if "profiles" in payload:
+        out.update(call("/api/workers/profiles", {"profiles": payload["profiles"]}))
+    if "directives" in payload:
+        out["directives"] = call("/api/directives/sync", {"directives": payload["directives"]})
+    if payload.get("swap"):
+        SWAP_PLAN
+        plan = task_graph_swap_plan(call("/api/worktrees").get("worktrees") or [], payload.get("directives") or [],
+                                    int(time.time() * 1000))
+        out["swaps"] = []
+        for x in plan:
+            try:
+                got = call("/api/worktrees/swap", x)
+            except Exception as e:
+                got = {"error": "%s: %s" % (type(e).__name__, e)}
+            out["swaps"].append({"asked": x, "answer": got})
+except Exception as e:
+    out["error"] = "%s: %s" % (type(e).__name__, e)
+print(json.dumps(out))
+'''.replace("        SWAP_PLAN\n", "".join("        " + l + "\n" for l in SWAP_PLAN_SRC.strip("\n").split("\n")))
+
+
+def task_graph_sender_command(python="python3"):
+    """The sender as one shell word-safe command: the script base64-encoded, the payload on stdin."""
+    enc = base64.b64encode(TASK_GRAPH_SENDER.encode()).decode("ascii")
+    return "%s -c \"import base64;exec(base64.b64decode('%s'))\"" % (python, enc)
+
+
+def task_graph_directives(directives):
+    """The poll's directives as the server takes them: target, pool, action, reason, until, to."""
+    keep = ("target", "pool", "action", "reason", "until", "to")
+    return [{k: d[k] for k in keep if d.get(k) is not None} for d in directives or []]
+
+
+def task_graph_profiles(sessions, machine):
+    """The profiles payload of one machine's sessions: name, model, effort; a session without a name is left out."""
+    out = []
+    for s in sessions or []:
+        if s.get("machine") == machine and s.get("name"):
+            out.append({"name": s["name"], "model": s.get("model"), "effort": s.get("effort")})
+    return {"profiles": out}

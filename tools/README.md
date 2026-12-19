@@ -1,0 +1,176 @@
+# Client tools
+
+Small command-line helpers for sessions that work through a task-graph-mcp server over HTTP. They support the two
+clients this project is built for: **Claude Code** and **Gemini in Antigravity** ( `agy` ).
+
+| Tool | What it does |
+|---|---|
+| `tg-wait` | Waits in the background for task-graph events for a seat ( or a whole project ), prints them as JSON and exits, so the session wakes. |
+| `tg-wait.cmd` | Windows launcher for `tg-wait` ( runs it with `py -3`, else `python` ). |
+| `tg-session-start` | Claude Code `SessionStart` hook: after `/clear`, a restart or a resume it gives the seat its hand-off note ( `handoff_self` ) and starts its first turn. |
+| `tg-start-seat` | Starts a seat in a tmux session, turns Remote Control on, and tells task-graph the seat's tree ( `bind_worktree` ) and link ( `set_remote_url` ). |
+
+All are Python 3.8+ with the standard library only, on Linux, macOS and Windows ( `tg-start-seat` needs tmux, or
+psmux on a Windows `--host` ).
+
+## Install
+
+Copy the tools to one directory on your `PATH`; they find each other there ( `tg-session-start` and `tg-start-seat`
+load `tg-wait` from beside themselves, or from `PATH` ).
+
+```sh
+mkdir -p ~/.local/bin
+cp tools/tg-wait tools/tg-session-start tools/tg-start-seat ~/.local/bin/
+chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-session-start ~/.local/bin/tg-start-seat
+```
+
+Windows: copy `tg-wait` and `tg-wait.cmd` to a folder on `PATH` ( e.g. `%USERPROFILE%\.local\bin` ) and run
+`tg-wait.cmd`, or run any tool as `py -3 <folder>\<tool>`.
+
+## Server URL and token
+
+Every tool finds the server the same way; the first match wins, and the token is never printed:
+
+1. `--url` / `--token` ( `tg-wait` only )
+2. Environment: `TASK_GRAPH_URL` ( or `TASK_GRAPH_HTTP_ADDR` ) and `TASK_GRAPH_TOKEN`
+3. `~/.config/task-graph-mcp.env` ( Windows: `%USERPROFILE%\.config\task-graph-mcp.env` ), lines of `KEY=value`
+4. `~/.claude.json`: the `task-graph` ( or `task-graph-mcp` ) MCP server of the project around the current folder,
+   then the user-level one; the token from its `Authorization: Bearer ...` header
+5. `~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`
+
+A URL may be given with or without `http://`, and with a trailing `/mcp` or `/api/wait`.
+
+```sh
+# ~/.config/task-graph-mcp.env
+TASK_GRAPH_URL=http://127.0.0.1:31995
+TASK_GRAPH_TOKEN=...
+```
+
+## tg-wait
+
+```sh
+tg-wait <worker_id> [options]          # a worker seat's events
+tg-wait --all --name <seat> [options]  # a coordinator: every seat of its project
+```
+
+Run it in the background ( Claude Code: the Bash tool with `run_in_background: true`; Antigravity: a background
+`run_command` ), never with `&`, and not with the foreground `wait_for_events` MCP tool, which holds the turn. It
+long-polls `GET /api/wait`, prints nothing while idle, and on the first batch of events prints it, saves its cursors
+and exits 0. Re-arm it on waking.
+
+An `--all` wait hears one project: the last word of `--name` ( `orc-alpha` -> `alpha` ), or `--project`. The server
+then sends only seats named `<project>` or ending `-<project>`. `--all-projects` hears every project.
+
+| Flag | Meaning |
+|---|---|
+| `worker_id` | the seat to watch ( also names the cursor file and the heartbeat ) |
+| `--all` | watch every seat ( the default with no seat given ); refused beside a seat filter |
+| `--name` | identity for the cursor file, heartbeat and project ( with `--all` ) |
+| `--project` / `--all-projects` | with `--all`: this project / every project |
+| `--worker-ids a,b` | several seats |
+| `--heartbeat-worker`, `--no-heartbeat` | whose heartbeat the wait refreshes ( default `--name` or the seat ) / none |
+| `--states`, `--task-ids` | task states ( server default `completed,failed,consult` ) / task ids to watch |
+| `--no-stale`, `--no-directives`, `--no-handoffs`, `--no-joins` | leave out stale-worker, quota directive, hand-off, seat-joined events |
+| `--include-phases` | also phase changes |
+| `--timeout-s N` | seconds per long poll ( default 120, max 600 ) |
+| `--stale-timeout-s N`, `--limit N` | passed to the server |
+| `--cursor-file P`, `--no-cursor-file`, `--reset` | where cursors are kept ( default `~/.cache/task-graph-mcp/cursors/<name>.json`; `%LOCALAPPDATA%` on Windows ) / none / clear them first |
+| `--since-id`, `--since-directive-id`, `--since-worker-event-id` | start cursors |
+| `--once` | exit after one request even with no events |
+| `--url`, `--token` | the server ( prefer the env file for the token ) |
+
+Exit codes: 0 events printed ( or `--once` ended ), 1 an error with `--once`, 2 configuration or authentication
+error ( HTTP 401 / 403 ). Connection errors otherwise retry with back-off.
+
+## tg-session-start ( Claude Code hook )
+
+Before a `/clear`, the outgoing context calls `handoff_self(worker_id=<seat>, note=...)`. After it, this hook reads
+the session's title ( the seat name: `/rename <seat>` ) and asks the server `GET /api/self-handoff?worker_id=<seat>`:
+
+- not a task-graph seat, no title, or no server: prints nothing;
+- a note waits, after `startup` or `clear`: gives the note as context and a first user message, so the new context
+  starts by itself ( the seat's `connect(force=true)` returns the note whole and marks it taken; a note over
+  9,000 characters is not put in the hook's context, only word to read it from `connect` );
+- no note: context only ( who you are, connect first, keep or arm `tg-wait` );
+- `resume` ( e.g. after a reboot ): tells the seat its old background wait is gone: connect, re-arm, carry on.
+
+`--rewake` is a second, `asyncRewake` hook: the VS Code extension starts no turn from the first-message field, so
+after a few seconds this run checks whether the note was taken ( or, on resume, whether the seat reconnected ) and,
+if not, exits 2 with a start line, which wakes the idle session.
+
+Each run appends one line ( no note text ) to `~/.cache/task-graph-mcp/session-start.log`.
+
+Add to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "startup|clear|compact|resume",
+        "hooks": [ { "type": "command", "command": "tg-session-start" } ] },
+      { "matcher": "startup|clear|resume",
+        "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 60,
+                     "command": "tg-session-start --rewake" } ] }
+    ]
+  }
+}
+```
+
+If the hook's shell does not have the install folder on `PATH`, give the full path ( `~/.local/bin/tg-session-start`
+). Windows: `"command": "py -3 %USERPROFILE%\\.local\\bin\\tg-session-start"` ( and `... --rewake` ).
+
+## tg-start-seat
+
+```sh
+tg-start-seat <seat> <tree> <client> <model> [--effort medium] [--project P] [--machine M]
+              [--start-sentence S] [--host H] [--dry-run] [--no-bind] [--no-start]
+```
+
+`<client>` is `claude` or `agy`. In order it: binds the seat in task-graph ( `bind_worktree`: `<machine>:<tree>`,
+pool `claude` or `antigravity_gemini`, model, effort, project ); starts `tmux new-session -d -s <seat> -c <tree>`
+with the client; answers a first run's screens ( `agy`'s colour scheme and terms - the data-use opt-in is left
+unticked - and the trust-this-folder prompt ); types `/remote-control` and reads the link; sends it with
+`set_remote_url`; types the start sentence. Watch it with `tmux attach -t <seat>`.
+
+| Flag / setting | Meaning | Default |
+|---|---|---|
+| `--effort` | effort level ( Claude Code `--effort`; recorded for both ) | `medium` |
+| `--project` | task-graph project | the seat's last word ( `worker1-alpha` -> `alpha` ) |
+| `--machine` / `TG_MACHINE` | task-graph's name for this machine | the short host name, lower case |
+| `--start-sentence` / `TG_START_SENTENCE` | the first message typed to the seat; placeholders `{seat}`, `{home}` ( home folder where the seat runs ), `{sep}` ( its path separator ) | `You are {seat}; connect to task-graph and start.` |
+| `--host` | ssh name of a Windows machine to start the seat on ( below ) | this machine |
+| `TG_HOST_MACHINES` | task-graph names for `--host` machines: `winbox=win-01,other=win-02` | the ssh name |
+| `--dry-run` | print the bind, the tmux command and the sentence; start nothing | |
+| `--no-bind`, `--no-start` | tell task-graph nothing / type no start sentence ( tests ) | |
+
+A flag wins over the environment, the environment over `~/.config/task-graph-mcp.env`. For example, to have every
+seat read a shared instructions file first:
+
+```sh
+# ~/.config/task-graph-mcp.env
+TG_MACHINE=buildbox
+TG_START_SENTENCE=You are {seat}; read {home}{sep}team-notes{sep}worker.md and start.
+```
+
+Exit codes: 0 the seat is up and its link sent; 3 it is up but no link was found ( type it by hand ); 2 a usage or
+start failure ( e.g. the tree is not a directory, a tmux session of that name already runs ).
+
+### Windows hosts ( `--host` )
+
+`--host <ssh name>` starts the seat on a Windows machine over ssh ( key login, `BatchMode` ). There tmux is psmux
+( `winget install marlocarlo.psmux` ), `<tree>` is a Windows path, `agy` is `%USERPROFILE%\.gemini\bin\agy.exe`,
+and `claude` is the newest Claude Code VS Code extension's own `claude.exe`. The session is started by a one-off
+scheduled task run in the user's desktop logon ( `schtasks /it` ), because a process started straight from an ssh key
+login sees none of the user's sign-ins and the client comes up logged out. So the desktop logon must stay signed in.
+The task's command is written to `%USERPROFILE%\.local\bin\tg-seat-<seat>.cmd`, and the task is deleted once the
+session runs. Arguments containing `"` or `%` are refused.
+
+## Tests
+
+```sh
+python3 tools/test_tg_wait.py
+python3 tools/test_tg_seat_tools.py
+# or: python3 -m pytest tools/ -q
+```
+
+They run the tools against a local fake server and `tg-start-seat --dry-run`; nothing is started.

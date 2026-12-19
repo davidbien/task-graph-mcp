@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""tg-session-start: Claude Code SessionStart hook that gives a task-graph seat its own hand-off.
+
+Before a /clear the outgoing context calls the task-graph tool handoff_self(worker_id=<seat>, note=...). After the
+clear, Claude Code runs this hook ( matcher "startup|clear|compact|resume" ).
+
+resume: after a reboot the editor reopens a seat's chat, but its processes - its background tg-wait among them - are
+gone, and the seat sits dead with its old transcript on screen. On resume the hook tells it so: connect, re-arm
+tg-wait, take any task dealt to it; the --rewake run wakes it if it has not reconnected. It reads the hook's stdin
+JSON, takes the seat name from session_title ( or the transcript's customTitle ), and asks the task-graph server
+GET /api/self-handoff?worker_id=<seat>.
+
+  - No seat name, not a task-graph seat, or no server: prints NOTHING,
+    exits 0, and the session goes on as usual.
+  - A pending note after startup or clear: adds the note as context and sets the first user message
+    ( initialUserMessage: VS Code extension, Agent SDK, -p, cloud ), so the new context starts work by itself.
+    The note is marked taken when the seat's connect(force=true) returns it.
+  - A pending note after compaction, or a seat with no note: adds context only ( who you are, connect first ).
+
+--rewake ( a second, asyncRewake hook ): the VS Code extension shows the context after /clear but starts no turn
+from initialUserMessage. This run waits a few seconds; if the note is still untaken ( no turn took it ), it writes
+a start line to stderr and exits 2, which wakes the idle session. Otherwise it exits 0, silent.
+
+Server URL & token: found as tg-wait finds them ( env, ~/.config/task-graph-mcp.env, ~/.claude.json, Gemini ).
+tg-wait must sit beside this script, or be on PATH.
+Install ( ~/.claude/settings.json; tools/README.md has the Windows form ):
+  "hooks": { "SessionStart": [ { "matcher": "startup|clear|compact|resume",
+      "hooks": [ { "type": "command", "command": "tg-session-start" } ] },
+    { "matcher": "startup|clear|resume", "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 60,
+      "command": "tg-session-start --rewake" } ] } ] }
+Standard library only ( Python 3.8+, Linux, macOS, Windows ).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import urllib.parse
+import urllib.request
+
+CONTEXT_CAP = 9000  # Claude Code caps hook context at 10,000 characters.
+
+
+def note_for_context(note):
+    """The hand-off note for the hook's context: whole, or - past what Claude Code takes from a hook - not at all, with
+    word to read it whole from connect. Never a part of it: a cut note reads as whole and loses what was cut."""
+    if len(note) <= CONTEXT_CAP:
+        return note
+    return (f"[ The note is {len(note)} characters, more than a hook may give: connect returns it whole. Read it "
+            f"there, all of it, before anything else. ]")
+
+
+def load_tg_wait():
+    """tg-wait beside this script ( or on PATH as installed ) holds the connection lookup."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    on_path = shutil.which("tg-wait")
+    for path in (os.path.join(here, "tg-wait"), on_path, os.path.expanduser("~/.local/bin/tg-wait")):
+        if path and os.path.isfile(path):
+            loader = importlib.machinery.SourceFileLoader("tg_wait", path)
+            spec = importlib.util.spec_from_loader("tg_wait", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def seat_from_transcript(path):
+    title = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                for m in re.finditer(r'"customTitle":"([^"]*)"', line):
+                    title = m.group(1)
+    except (OSError, TypeError):
+        pass
+    return title
+
+
+def fetch_seat(seat, cwd):
+    tg = load_tg_wait()
+    if tg is None:
+        return None
+    old = os.getcwd()
+    try:
+        if cwd and os.path.isdir(cwd):
+            os.chdir(cwd)  # project-scoped ~/.claude.json entries are found from the session's folder
+        try:
+            url, token = tg.resolve_connection()
+        except SystemExit:
+            return None
+    finally:
+        os.chdir(old)
+    req = urllib.request.Request(
+        f"{url}/api/self-handoff?" + urllib.parse.urlencode({"worker_id": seat}),
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def build_output(seat, source, info):
+    connect = f'connect(worker_id="{seat}", force=true) with your usual tags, model and effort'
+    pending = info.get("pending")
+    if source == "resume":
+        context = (
+            f"You are the task-graph seat {seat}, and this session was just REOPENED ( resumed, e.g. after a reboot "
+            f"or a restart of the editor ). Its processes did not survive: any background tg-wait you started "
+            f"before is gone, whatever your transcript says. First thing: {connect}, then re-arm your background "
+            f"wait ( tg-wait ) at once. Then list the tasks dealt to you ( assigned or working ) and carry on with "
+            f"them; with none, wait."
+        )
+        if pending:
+            note = pending.get("note") or ""
+            note = note_for_context(note)
+            context += f"\n\nA hand-off note waits for you ( connect returns it whole ):\n{note}"
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    if not pending and source == "compact":
+        return None  # a compacted session keeps its connection and its wait
+    if not pending:
+        context = (
+            f"You are the task-graph seat {seat}. First thing: {connect}, then "
+            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs. No hand-off note waits for you: look for a task HANDOFF-{seat} before anything else."
+        )
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+
+    note = pending.get("note") or ""
+    note = note_for_context(note)
+    context = (
+        f"You are the task-graph seat {seat}. Your previous context handed off to you "
+        f"( written {pending.get('written_at', '?')} ). First thing: {connect}: it returns this note whole "
+        f"and marks it taken. Then "
+        f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, and carry on from the note.\n\nHAND-OFF NOTE:\n{note}"
+    )
+    out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    if source in ("startup", "clear"):
+        out["hookSpecificOutput"]["initialUserMessage"] = (
+            f"Start: you are {seat}, just after a fresh context. Take in the hand-off your previous context "
+            f"left ( in your context above ): connect first, then carry on from it."
+        )
+    return out
+
+
+def log(data, title, seat, info):
+    """One line a run, so a failed hand-off can be read afterwards ( no note text is logged )."""
+    import time
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "task-graph-mcp", "session-start.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "source": data.get("source"),
+                "session_id": data.get("session_id"),
+                "session_title": title or None,
+                "seat": seat or None,
+                "known_seat": bool(info and info.get("known_seat")),
+                "pending": bool(info and info.get("pending")),
+            }) + "\n")
+    except OSError:
+        pass
+
+
+REWAKE_DELAY = 6  # seconds: let the session load the context, and let a turn initialUserMessage started take the note
+RESUME_REWAKE_DELAY = 25  # seconds: a resume the user started by typing has its turn connect first; no second wake
+
+
+def rewake(data):
+    """Wake an idle session whose hand-off note no turn has taken ( exit 2 = asyncRewake wakes the model )."""
+    import time
+    source = data.get("source")
+    if source not in ("startup", "clear", "resume"):
+        return 0
+    title = (data.get("session_title") or "").strip()
+    seat = (title or seat_from_transcript(data.get("transcript_path"))).strip()
+    if not seat:
+        return 0
+    if source == "resume":
+        time.sleep(RESUME_REWAKE_DELAY)
+        info = fetch_seat(seat, data.get("cwd"))
+        if not info or not info.get("known_seat"):
+            return 0
+        age = info.get("heartbeat_age_ms")
+        if age is not None and age < RESUME_REWAKE_DELAY * 1000:
+            return 0  # it reconnected since the resume: a turn is already on it
+        sys.stderr.write(
+            f"Start: you are {seat}, and this session was just reopened: its old tg-wait is gone. Connect "
+            f"( force=true ), re-arm tg-wait, then take any task dealt to you.\n"
+        )
+        return 2
+    time.sleep(REWAKE_DELAY)
+    info = fetch_seat(seat, data.get("cwd"))
+    if not info or not info.get("known_seat"):
+        return 0
+    if not info.get("pending"):
+        if source != "clear":
+            return 0  # a startup has its start sentence
+        # A seat cleared between tasks has no note ( nothing to keep: its work is on its tasks ) - and no turn starts
+        #  after /clear by itself, so without this wake the seat would sit idle.
+        sys.stderr.write(
+            f"Start: you are {seat}, just after /clear, with no hand-off note: nothing from before is needed. Connect "
+            f"( force=true ), "
+            f"keep your tg-wait from before the clear if it still runs ( Claude Code: a background shell outlives /clear and reports to the new context; look with ps -o pid,args -C python3 ) - arm one only if none runs, then take any task dealt to you.\n"
+        )
+        return 2
+    sys.stderr.write(
+        f"Start: you are {seat}, just after a fresh context. Take in the hand-off your previous context left "
+        f"( in your context above ): connect first, then carry on from it.\n"
+    )
+    return 2
+
+
+def main():
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if "--rewake" in sys.argv[1:]:
+        return rewake(data)
+    title = (data.get("session_title") or "").strip()
+    seat = (title or seat_from_transcript(data.get("transcript_path"))).strip()
+    info = fetch_seat(seat, data.get("cwd")) if seat else None
+    log(data, title, seat, info)
+    if not seat:
+        return 0
+    if not info or not info.get("known_seat"):
+        return 0
+    out = build_output(seat, data.get("source", ""), info)
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

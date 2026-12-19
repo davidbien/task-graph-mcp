@@ -1,0 +1,10 @@
+[Unit]
+Description=quota-poller every 120 s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=120
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""quota-signal: report that a pool refused work ( a quota error ), so the coordinator stands it down.
+
+The pools' own numbers are sometimes wrong ( Antigravity has said 20% left while refusing with "Baseline model
+quota reached" ): an agent which meets such an error says so here, and the coordinator treats the pool as
+exhausted until the time given ( default: 5 hours ), whatever the numbers say. The file is local
+( ~/.quota/signals/<pool>.json ); quota-poller reads it on its next poll.
+
+    quota-signal exhausted <pool> [--until 2026-12-13T09:00:00Z] [--note "Baseline model quota reached"]
+    quota-signal clear <pool>
+    quota-signal list
+
+<pool>: claude, antigravity_claude_gpt or antigravity_gemini. The poller probes ~/.quota/signals on every machine
+it polls, so the signal is given on the machine where the error happened.
+"""
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import quota_common as qc  # noqa: E402
+
+DIR = os.path.expanduser(os.path.join("~", ".quota", "signals"))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=("exhausted", "clear", "list"))
+    ap.add_argument("pool", nargs="?", choices=qc.POOLS)
+    ap.add_argument("--until")
+    ap.add_argument("--note")
+    a = ap.parse_args()
+    if a.action == "list":
+        for f in sorted(os.listdir(DIR)) if os.path.isdir(DIR) else []:
+            print(f, open(os.path.join(DIR, f), encoding="utf-8").read().strip())
+        return 0
+    if not a.pool:
+        ap.error("which pool?")
+    path = os.path.join(DIR, a.pool + ".json")
+    if a.action == "clear":
+        if os.path.exists(path):
+            os.remove(path)
+        return 0
+    now = qc.now_s()
+    until = qc.parse_time(a.until) if a.until else now + qc.DEFAULT_POLICY["signal_default_hours"] * 3600
+    rec = {"pool": a.pool, "kind": "exhausted", "at": qc.iso(now), "until": qc.iso(until),
+           "host": qc.short_host(), "note": a.note or ""}
+    qc.write_atomic(path, json.dumps(rec) + "\n")
+    print("%s: exhausted until %s; the coordinator reads it on its next poll" % (a.pool, rec["until"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

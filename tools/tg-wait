@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""tg-wait: block until task-graph-mcp emits a matching event, print it as JSON, and exit so the session wakes.
+
+Usage:
+  tg-wait <worker_id> [options]          # watch events for one worker seat (also names the cursor file)
+  tg-wait --all --name <seat> [options]  # watch all workers (for coordinators / orchestrators)
+
+A coordinator's --all wait hears only its own project: the project is the last word of --name ( orc-alpha ->
+alpha, buildbox-beta -> beta ), or --project; the server then gives it only seats named <project> or ending
+-<project>. --all-projects hears every project.
+
+Run in the background (Claude Code: Bash with run_in_background: true, never '&'; Antigravity: background
+run_command). Do NOT use the foreground MCP wait_for_events tool for idle waiting — it blocks the turn,
+keeps the UI spinning, and leaks a turn per timeout.
+
+tg-wait long-polls GET /api/wait (default 120 s per request; wakes immediately via server Notify). While
+idle across timeouts it prints nothing (zero tokens, zero context). On the first non-empty event batch it
+saves the updated cursors, prints the JSON payload to stdout, and exits 0. On waking, re-arm tg-wait in
+the background before (or right after) acting so no event is missed.
+
+Exit codes:
+  0  one or more events arrived (printed as JSON to stdout), or --once timed out cleanly
+  2  configuration, usage, or authentication error (HTTP 401/403)
+
+Server URL & bearer token lookup (first match wins; token is never printed):
+  1. --url / --token flags (avoid passing tokens on CLI when possible)
+  2. Environment: TASK_GRAPH_URL or TASK_GRAPH_HTTP_ADDR, and TASK_GRAPH_TOKEN
+  3. Env file: ~/.config/task-graph-mcp.env  (Windows: %USERPROFILE%\\.config\\task-graph-mcp.env)
+  4. ~/.claude.json (project-scoped entry matching cwd or a parent dir, then user-scoped mcpServers)
+  5. ~/.gemini/config/mcp_config.json and ~/.gemini/antigravity/mcp_config.json
+
+Cross-platform (Python 3.8+, standard library only — Linux, macOS, and Windows):
+  Linux / macOS: tg-wait <worker_id>   (installed on PATH, or python3 <repo>/tools/tg-wait <worker_id>)
+  Windows:       tg-wait.cmd <worker_id>  (beside tg-wait on PATH, or py <repo>\\tools\\tg-wait <worker_id>)
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_TIMEOUT_S = 120
+MAX_TIMEOUT_S = 600
+MIN_BACKOFF_S = 2.0
+MAX_BACKOFF_S = 15.0
+
+ENV_FILE = "~/.config/task-graph-mcp.env"
+CLAUDE_CONFIG = "~/.claude.json"
+GEMINI_CONFIGS = (
+    "~/.gemini/config/mcp_config.json",
+    "~/.gemini/antigravity/mcp_config.json",
+)
+SERVER_KEYS = ("task-graph", "task-graph-mcp")
+
+
+def normalize_base_url(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "http://" + raw
+    raw = raw.rstrip("/")
+    for suffix in ("/mcp/worker", "/mcp", "/api/wait"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)].rstrip("/")
+            break
+    return raw
+
+
+def parse_env_file(path):
+    vals = {}
+    try:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                vals[k] = v
+    except OSError:
+        pass
+    return vals
+
+
+def extract_mcp_server(servers_dict):
+    if not isinstance(servers_dict, dict):
+        return "", ""
+    for key in SERVER_KEYS:
+        srv = servers_dict.get(key)
+        if not isinstance(srv, dict):
+            continue
+        url = normalize_base_url(srv.get("url", ""))
+        token = ""
+        headers = srv.get("headers")
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                if isinstance(hk, str) and hk.lower() == "authorization" and isinstance(hv, str):
+                    m = re.match(r"^\s*Bearer\s+(\S+)\s*$", hv, re.IGNORECASE)
+                    if m:
+                        token = m.group(1)
+        if url:
+            return url, token
+    return "", ""
+
+
+def load_from_claude_json():
+    try:
+        with open(os.path.expanduser(CLAUDE_CONFIG), "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return "", ""
+
+    # Check project-scoped entries from cwd upward (normalize slashes for Windows).
+    projects = cfg.get("projects")
+    if isinstance(projects, dict):
+        norm_projects = {
+            os.path.normcase(os.path.normpath(k.replace("\\", os.sep).replace("/", os.sep))): v
+            for k, v in projects.items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+        cur = os.path.normcase(os.path.abspath(os.getcwd()))
+        while True:
+            entry = norm_projects.get(cur)
+            if entry:
+                url, token = extract_mcp_server(entry.get("mcpServers"))
+                if url:
+                    return url, token
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    return extract_mcp_server(cfg.get("mcpServers"))
+
+
+def load_from_gemini_configs():
+    for path in GEMINI_CONFIGS:
+        try:
+            with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            continue
+        url, token = extract_mcp_server(cfg.get("mcpServers"))
+        if url:
+            return url, token
+    return "", ""
+
+
+def resolve_connection(cli_url="", cli_token=""):
+    url = normalize_base_url(cli_url)
+    token = (cli_token or "").strip()
+
+    if not url:
+        url = normalize_base_url(os.environ.get("TASK_GRAPH_URL") or os.environ.get("TASK_GRAPH_HTTP_ADDR"))
+    if not token:
+        token = (os.environ.get("TASK_GRAPH_TOKEN") or "").strip()
+
+    if not url or not token:
+        env_vals = parse_env_file(ENV_FILE)
+        if not url:
+            url = normalize_base_url(env_vals.get("TASK_GRAPH_URL") or env_vals.get("TASK_GRAPH_HTTP_ADDR"))
+        if not token:
+            token = (env_vals.get("TASK_GRAPH_TOKEN") or "").strip()
+
+    if not url or not token:
+        c_url, c_tok = load_from_claude_json()
+        url = url or c_url
+        token = token or c_tok
+
+    if not url or not token:
+        g_url, g_tok = load_from_gemini_configs()
+        url = url or g_url
+        token = token or g_tok
+
+    if not url:
+        print(
+            "tg-wait: could not find task-graph server URL in env, "
+            f"{ENV_FILE}, {CLAUDE_CONFIG}, or {', '.join(GEMINI_CONFIGS)}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return url, token
+
+
+def default_cursor_path(name):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name or "all").strip("._") or "all"
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "task-graph-mcp", "cursors", f"{safe}.json")
+
+
+def load_cursors(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                "since_id": data.get("cursor"),
+                "since_directive_id": data.get("directive_cursor"),
+                "since_worker_event_id": data.get("worker_event_cursor"),
+            }
+    except (OSError, ValueError):
+        pass
+    return {"since_id": None, "since_directive_id": None, "since_worker_event_id": None}
+
+
+def save_cursors(path, cursors):
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        payload = json.dumps(
+            {
+                "cursor": cursors.get("since_id"),
+                "directive_cursor": cursors.get("since_directive_id"),
+                "worker_event_cursor": cursors.get("since_worker_event_id"),
+            }
+        )
+        fd, tmp = tempfile.mkstemp(prefix=".tg-wait-", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        print(f"tg-wait: warning: failed to save cursor file {path}: {e}", file=sys.stderr)
+
+
+def project_of(args):
+    """The project an --all wait hears: --project, else the last word of --name ( orc-alpha -> alpha ), else none."""
+    if not args.all or args.all_projects:
+        return None
+    if args.project and args.project.strip():
+        return args.project.strip()
+    name = (args.name or "").strip()
+    if "-" in name:
+        return name.rsplit("-", 1)[1] or None
+    return None
+
+
+def build_query(args, cursors):
+    params = [("timeout_s", str(args.timeout_s))]
+    for key in ("since_id", "since_directive_id", "since_worker_event_id"):
+        val = cursors.get(key)
+        if val is not None:
+            params.append((key, str(val)))
+    if not args.all:
+        wids = []
+        if args.worker_id:
+            wids.append(args.worker_id)
+        if args.worker_ids:
+            wids.extend(w.strip() for w in args.worker_ids.split(",") if w.strip())
+        if wids:
+            params.append(("worker_ids", ",".join(dict.fromkeys(wids))))
+    elif args.name and args.name.strip():
+        params.append(("seat", args.name.strip()))
+    if args.all and args.project:
+        params.append(("project", args.project))
+    if not args.no_heartbeat:
+        hb = args.heartbeat_worker or args.name or args.worker_id
+        if hb:
+            params.append(("heartbeat_worker", hb.strip()))
+    if args.states:
+        params.append(("states", args.states))
+    if args.task_ids:
+        params.append(("task_ids", args.task_ids))
+    if args.stale_timeout_s is not None:
+        params.append(("stale_timeout_s", str(args.stale_timeout_s)))
+    if args.no_stale:
+        params.append(("include_stale", "false"))
+    if args.no_directives:
+        params.append(("include_directives", "false"))
+    if args.no_handoffs:
+        params.append(("include_handoffs", "false"))
+    if args.no_joins:
+        params.append(("include_joins", "false"))
+    if args.include_phases:
+        params.append(("include_phases", "true"))
+    if args.limit is not None:
+        params.append(("limit", str(args.limit)))
+    return urllib.parse.urlencode(params)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="tg-wait",
+        description="Background long-poll wait for task-graph-mcp GET /api/wait (cross-platform).",
+    )
+    p.add_argument("worker_id", nargs="?", help="Worker seat ID to filter on (e.g. worker1-alpha)")
+    p.add_argument("--all", action="store_true", help="Watch all workers (coordinators / orchestrators)")
+    p.add_argument("--name", help="Cursor-file & heartbeat identity (defaults to worker_id, or 'all' with --all)")
+    p.add_argument("--heartbeat-worker", help="Explicit worker ID whose last_heartbeat is refreshed while waiting (defaults to --name or worker_id)")
+    p.add_argument("--no-heartbeat", action="store_true", help="Do not send heartbeat_worker while waiting")
+    p.add_argument("--worker-ids", help="Comma-separated worker IDs to watch")
+    p.add_argument("--project", help="With --all: only this project's seats (default: the last word of --name, e.g. alpha for orc-alpha)")
+    p.add_argument("--all-projects", action="store_true", help="With --all: every project's seats ( no project filter )")
+    p.add_argument("--states", help="Comma-separated task states to watch (default: completed,failed,consult)")
+    p.add_argument("--task-ids", help="Comma-separated task IDs to watch")
+    p.add_argument("--timeout-s", type=int, default=DEFAULT_TIMEOUT_S, help=f"Per-request long-poll seconds (default {DEFAULT_TIMEOUT_S}, max {MAX_TIMEOUT_S})")
+    p.add_argument("--stale-timeout-s", type=int, help="Stale worker timeout seconds (server min 30)")
+    p.add_argument("--no-stale", action="store_true", help="Exclude stale-worker events")
+    p.add_argument("--no-directives", action="store_true", help="Exclude quota directive events")
+    p.add_argument("--no-handoffs", action="store_true", help="Exclude worktree handoff events")
+    p.add_argument("--no-joins", action="store_true", help="Exclude seat-joined events (--all waits only get them)")
+    p.add_argument("--include-phases", action="store_true", help="Include task phase transitions")
+    p.add_argument("--limit", type=int, help="Max events per response (server max 200)")
+    p.add_argument("--since-id", type=int, help="Override starting task event cursor")
+    p.add_argument("--since-directive-id", type=int, help="Override starting directive cursor")
+    p.add_argument("--since-worker-event-id", type=int, help="Override starting worker event cursor")
+    p.add_argument("--cursor-file", help="Path to JSON file persisting cursors across wakeups")
+    p.add_argument("--no-cursor-file", action="store_true", help="Do not read or write a cursor file")
+    p.add_argument("--reset", action="store_true", help="Clear any saved cursor file before waiting")
+    p.add_argument("--once", action="store_true", help="Exit 0 after a single request even if it times out")
+    p.add_argument("--url", help="Override server base URL (e.g. http://127.0.0.1:31995)")
+    p.add_argument("--token", help="Override bearer token (prefer env/config file)")
+    args = p.parse_args()
+
+    if args.all and (args.worker_id or args.worker_ids):
+        # --all watches every seat; a seat filter beside it would be silently dropped, so refuse it.
+        p.error("--all watches every seat: drop it to filter by worker_id / --worker-ids")
+    if not args.all and not args.worker_id and not args.worker_ids:
+        args.all = True
+    args.project = project_of(args)
+
+    args.timeout_s = max(1, min(args.timeout_s, MAX_TIMEOUT_S))
+    base_url, token = resolve_connection(args.url, args.token)
+    wait_base = f"{base_url}/api/wait"
+
+    cursor_path = None
+    if not args.no_cursor_file:
+        cursor_name = args.name or args.worker_id or (args.worker_ids.split(",")[0].strip() if args.worker_ids else "all")
+        cursor_path = os.path.expanduser(args.cursor_file) if args.cursor_file else default_cursor_path(cursor_name)
+        if args.reset:
+            try:
+                os.unlink(cursor_path)
+            except OSError:
+                pass
+
+    cursors = load_cursors(cursor_path) if cursor_path else {
+        "since_id": None,
+        "since_directive_id": None,
+        "since_worker_event_id": None,
+    }
+    if args.since_id is not None:
+        cursors["since_id"] = args.since_id
+    if args.since_directive_id is not None:
+        cursors["since_directive_id"] = args.since_directive_id
+    if args.since_worker_event_id is not None:
+        cursors["since_worker_event_id"] = args.since_worker_event_id
+
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    backoff = MIN_BACKOFF_S
+    socket_timeout = args.timeout_s + 15
+
+    while True:
+        qs = build_query(args, cursors)
+        req = urllib.request.Request(f"{wait_base}?{qs}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=socket_timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            backoff = MIN_BACKOFF_S
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                print(f"tg-wait: authentication failed (HTTP {e.code}) against {wait_base}", file=sys.stderr)
+                return 2
+            print(f"tg-wait: HTTP {e.code} from {wait_base}, retrying in {backoff:.0f}s", file=sys.stderr)
+            if args.once:
+                return 1
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, MAX_BACKOFF_S)
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"tg-wait: connection error ({type(e).__name__}), retrying in {backoff:.0f}s", file=sys.stderr)
+            if args.once:
+                return 1
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, MAX_BACKOFF_S)
+            continue
+
+        if isinstance(data, dict):
+            if "cursor" in data:
+                cursors["since_id"] = data["cursor"]
+            if "directive_cursor" in data:
+                cursors["since_directive_id"] = data["directive_cursor"]
+            if "worker_event_cursor" in data:
+                cursors["since_worker_event_id"] = data["worker_event_cursor"]
+            if cursor_path:
+                save_cursors(cursor_path, cursors)
+            events = data.get("events") or []
+        else:
+            events = []
+
+        if events or args.once:
+            print(json.dumps(data, indent=2))
+            return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

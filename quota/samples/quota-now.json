@@ -1,0 +1,12 @@
+{
+ "written_at": 1797106753,
+ "host": "workstation",
+ "session_id": "(a session id)",
+ "claude_version": "2.1.346",
+ "rate_limits": {
+  "seven_day": {
+   "used_percentage": 32,
+   "resets_at": 1797264000
+  }
+ }
+}

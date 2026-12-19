@@ -1,0 +1,17 @@
+# systemd --user: one quota poll. quota-poller.timer runs it every 2 minutes.
+#   Install ( edit ExecStart's path to your clone of task-graph-mcp first ):
+#     cp quota-poller.service quota-poller.timer ~/.config/systemd/user/
+#     systemctl --user daemon-reload && systemctl --user enable --now quota-poller.timer
+#   Log: journalctl --user -u quota-poller
+[Unit]
+Description=quota-poller: one poll of every Claude and Antigravity quota pool
+
+[Service]
+Type=oneshot
+# The state directory the task-graph dashboard reads ( the default; change both together ).
+Environment=TASK_GRAPH_QUOTA_DIR=%h/.local/share/quota-poller
+# agy and claude are often installed under ~/.local/bin.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/task-graph-mcp/quota/quota-poller poll
+Nice=19
+TimeoutStartSec=300

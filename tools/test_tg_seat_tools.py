@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Tests tools/tg-start-seat ( --dry-run: its settings ) and tools/tg-session-start ( against a local fake server ).
+Standard library only.
+
+Run: python3 tools/test_tg_seat_tools.py   ( Windows: py tools\\test_tg_seat_tools.py ), or python3 -m pytest tools/ -q
+"""
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+START_SEAT = os.path.join(HERE, "tg-start-seat")
+SESSION_START = os.path.join(HERE, "tg-session-start")
+SECRET = "seat-tools-test-token"
+
+
+def base_env(home, extra=None):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": home,
+        "USERPROFILE": home,
+        "LOCALAPPDATA": os.path.join(home, "AppData"),
+        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run(tool, args, home, extra=None, stdin=""):
+    return subprocess.run([sys.executable, tool, *args], input=stdin, capture_output=True, text=True,
+                          env=base_env(home, extra), timeout=30)
+
+
+def dry_run_lines(p):
+    out = {}
+    for line in p.stdout.splitlines():
+        if line.startswith("bind_worktree "):
+            out["bind"] = json.loads(line[len("bind_worktree "):])
+        elif line.startswith("type: "):
+            out["sentence"] = line.split("; then: ", 1)[1]
+    return out
+
+
+class FakeServer:
+    """GET /api/self-handoff answers from a dict seat -> body."""
+
+    def __init__(self, seats):
+        self.seats = seats
+        self.requests = []
+        state = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                state.requests.append((parsed.path, qs))
+                seat = (qs.get("worker_id") or [""])[0]
+                body = state.seats.get(seat, {"known_seat": False})
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def run_checks():
+    failures = 0
+
+    def check(name, cond, detail=""):
+        nonlocal failures
+        print(("ok    " if cond else "FAIL  ") + name)
+        if not cond:
+            failures += 1
+            if detail:
+                print("     ", detail)
+
+    with tempfile.TemporaryDirectory() as home:
+        tree = os.path.join(home, "worker1-alpha")
+        os.makedirs(tree)
+        no_cfg = {"TG_MACHINE": "", "TG_START_SENTENCE": "", "TG_HOST_MACHINES": ""}
+
+        # tg-start-seat: defaults
+        p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--dry-run"], home, no_cfg)
+        d = dry_run_lines(p)
+        import socket
+        short = socket.gethostname().lower().split(".", 1)[0]
+        check("start-seat default sentence is generic",
+              p.returncode == 0 and d.get("sentence") == "You are worker1-alpha; connect to task-graph and start.",
+              p.stdout + p.stderr)
+        check("start-seat default machine is the short host name, project the seat's last word",
+              d.get("bind", {}).get("machine") == short and d["bind"].get("project") == "alpha"
+              and d["bind"].get("worktree") == "%s:%s" % (short, tree) and d["bind"].get("pool") == "claude",
+              str(d))
+
+        # tg-start-seat: environment
+        p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--dry-run"], home,
+                {"TG_MACHINE": "buildbox", "TG_START_SENTENCE": "You are {seat}; read {home}{sep}notes.md and start."})
+        d = dry_run_lines(p)
+        check("start-seat takes TG_MACHINE and TG_START_SENTENCE ( {home} {sep} filled in )",
+              p.returncode == 0 and d.get("bind", {}).get("machine") == "buildbox"
+              and d.get("sentence") == "You are worker1-alpha; read %s%snotes.md and start." % (home, os.sep),
+              p.stdout + p.stderr)
+
+        # tg-start-seat: the env file, and a flag over it
+        cfg = os.path.join(home, ".config")
+        os.makedirs(cfg, exist_ok=True)
+        with open(os.path.join(cfg, "task-graph-mcp.env"), "w", encoding="utf-8") as f:
+            f.write("TG_MACHINE=filebox\nTG_START_SENTENCE='From file: {seat}'\n")
+        p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--dry-run"], home, no_cfg)
+        d = dry_run_lines(p)
+        check("start-seat reads ~/.config/task-graph-mcp.env",
+              d.get("bind", {}).get("machine") == "filebox" and d.get("sentence") == "From file: worker1-alpha",
+              p.stdout + p.stderr)
+        p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--dry-run", "--machine", "flagbox",
+                             "--start-sentence", "Flag: {seat}"], home, no_cfg)
+        d = dry_run_lines(p)
+        check("start-seat flags win over the env file",
+              d.get("bind", {}).get("machine") == "flagbox" and d.get("sentence") == "Flag: worker1-alpha",
+              p.stdout + p.stderr)
+        os.unlink(os.path.join(cfg, "task-graph-mcp.env"))
+
+        # tg-start-seat: a Windows --host ( dry run: no ssh ), its machine name from TG_HOST_MACHINES
+        p = run(START_SEAT, ["neon1-beta", "C:/work/neon1-beta", "agy", "gemini-model", "--host", "winbox",
+                             "--dry-run"], home,
+                {"TG_HOST_MACHINES": "winbox=win-01,other=win-02",
+                 "TG_START_SENTENCE": "You are {seat}; read {home}{sep}x.md"})
+        d = dry_run_lines(p)
+        check("start-seat --host maps the ssh name by TG_HOST_MACHINES and uses Windows paths",
+              p.returncode == 0 and d.get("bind", {}).get("machine") == "win-01"
+              and d["bind"].get("path") == "C:\\work\\neon1-beta" and d["bind"].get("project") == "beta"
+              and d["bind"].get("pool") == "antigravity_gemini"
+              and d.get("sentence") == "You are neon1-beta; read %USERPROFILE%\\x.md",
+              p.stdout + p.stderr)
+        p = run(START_SEAT, ["neon1-beta", "C:/w", "agy", "gm", "--host", "winbox", "--dry-run"], home, no_cfg)
+        check("start-seat --host with no mapping names the machine by its ssh name",
+              dry_run_lines(p).get("bind", {}).get("machine") == "winbox", p.stdout + p.stderr)
+
+        # tg-start-seat: errors
+        p = run(START_SEAT, ["w1-alpha", tree, "claude", "opus", "--dry-run", "--start-sentence", "Hi {nope}"],
+                home, no_cfg)
+        check("start-seat refuses an unknown placeholder with exit 2",
+              p.returncode == 2 and "placeholders" in p.stderr, p.stdout + p.stderr)
+        p = run(START_SEAT, ["w1-alpha", os.path.join(home, "missing"), "claude", "opus", "--dry-run"], home, no_cfg)
+        check("start-seat refuses a missing tree with exit 2", p.returncode == 2, p.stdout + p.stderr)
+
+        # tg-session-start: no seat name -> silent, exit 0
+        p = run(SESSION_START, [], home, stdin=json.dumps({"source": "startup"}))
+        check("session-start with no seat prints nothing", p.returncode == 0 and p.stdout == "", p.stdout + p.stderr)
+
+        srv = FakeServer({
+            "worker1-alpha": {"known_seat": True, "pending": {"note": "carry on with T-7", "written_at": "now"}},
+            "orc-alpha": {"known_seat": True},
+        })
+        try:
+            extra = {"TASK_GRAPH_URL": srv.url, "TASK_GRAPH_TOKEN": SECRET}
+
+            p = run(SESSION_START, [], home, extra, json.dumps({"source": "clear", "session_title": "stranger"}))
+            check("session-start: not a task-graph seat prints nothing", p.returncode == 0 and p.stdout == "",
+                  p.stdout + p.stderr)
+
+            p = run(SESSION_START, [], home, extra, json.dumps({"source": "clear", "session_title": "worker1-alpha"}))
+            out = json.loads(p.stdout or "{}").get("hookSpecificOutput", {})
+            check("session-start: a pending note after clear gives context and a first message",
+                  "carry on with T-7" in out.get("additionalContext", "")
+                  and "worker1-alpha" in out.get("initialUserMessage", ""),
+                  p.stdout + p.stderr)
+
+            transcript = os.path.join(home, "t.jsonl")
+            with open(transcript, "w", encoding="utf-8") as f:
+                f.write('{"type":"x","customTitle":"orc-alpha"}\n')
+            p = run(SESSION_START, [], home, extra, json.dumps({"source": "startup", "transcript_path": transcript}))
+            out = json.loads(p.stdout or "{}").get("hookSpecificOutput", {})
+            check("session-start: seat from the transcript's customTitle; no note gives context only",
+                  "orc-alpha" in out.get("additionalContext", "") and "initialUserMessage" not in out,
+                  p.stdout + p.stderr)
+
+            p = run(SESSION_START, [], home, extra, json.dumps({"source": "compact", "session_title": "orc-alpha"}))
+            check("session-start: compaction with no note prints nothing", p.returncode == 0 and p.stdout == "",
+                  p.stdout + p.stderr)
+
+            p = run(SESSION_START, [], home, extra, json.dumps({"source": "resume", "session_title": "orc-alpha"}))
+            out = json.loads(p.stdout or "{}").get("hookSpecificOutput", {})
+            check("session-start: resume says the old wait is gone",
+                  "REOPENED" in out.get("additionalContext", ""), p.stdout + p.stderr)
+            check("session-start never prints the token", SECRET not in p.stdout + p.stderr)
+        finally:
+            srv.close()
+
+    return failures
+
+
+def test_tg_seat_tools():
+    """pytest entry: every check above must pass."""
+    assert run_checks() == 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_checks())

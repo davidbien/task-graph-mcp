@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""quota-hook: Claude Code's UserPromptSubmit and PostToolUse hook. Says nothing while the Claude pool is OK.
+
+When it is not OK - by the poller's status.json ( $QUOTA_STATUS_FILE, else status.json in the state directory:
+$TASK_GRAPH_QUOTA_DIR, else ~/.local/share/quota-poller ), or by this machine's own fresher reading
+( ~/.claude/quota-now.json, judged by the same policy ) - it adds a short note to the model's context: the
+numbers, the state and what the state asks ( README.md, "What a state asks of an agent" ). The same note is given
+once, then again only when it changes or after REPEAT_MINUTES ( 20 ), so a session is not told on every tool call.
+Kept per session in ~/.claude/quota-hook/.
+
+~/.claude/settings.json, for each of the two events:
+  { "hooks": [ { "type": "command", "command": "python3 /path/to/task-graph-mcp/quota/quota-hook", "timeout": 10 } ] }
+"""
+import hashlib
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import quota_common as qc  # noqa: E402
+
+REPEAT_MINUTES = 20
+STATE_DIR = os.path.expanduser("~/.claude/quota-hook")
+
+ASKS = {
+    "WIND_DOWN": "finish the step in hand, start no new large task, keep work committed",
+    "STAND_DOWN": ("commit the work, write a handoff note ( what was done, what is next, the branch's state ) "
+                   "where the project keeps them, tell the coordinator ( task-graph or as the project says ), and stop"),
+    "STAND_UP": "work may resume",
+}
+
+
+def local_time(t):
+    return time.strftime("%a %H:%M", time.localtime(t)) if t else "?"
+
+
+def session_name(status, session_id):
+    """This session's name, as the poller saw it: the session whose id ( a prefix of Claude Code's ) is this one's."""
+    for s in (status or {}).get("sessions") or []:
+        if s.get("tool") == "claude" and s.get("id") and session_id and session_id.startswith(s["id"]) and s.get("name"):
+            return s["name"]
+    return None
+
+
+def note(status, local, now, policy, me=None):
+    """( key, text ) of what to say, or ( None, None ) to stay silent. me: this session's name, for the directives
+    given to it by name ( a pool at its reserve for coordinators stands its workers down one by one )."""
+    pool = ((status or {}).get("pools") or {}).get("claude")
+    # This machine's reading, when newer than the coordinator's, is judged here: it may be minutes fresher.
+    local_r = {r["window"]: r for r in qc.claude_readings(local, qc.short_host())} if local else {}
+    coord_at = (status or {}).get("updated_at_s") or 0
+    if local_r and (not pool or max(r["observed_at"] or 0 for r in local_r.values()) > coord_at):
+        mine = qc.judge_pool("claude", local_r, [], None, now, policy)
+        if not pool or (qc.SEVERITY[mine["state"]] > qc.SEVERITY.get(pool["state"], 0) and not pool.get("forced")):
+            pool = dict(mine, source="this machine's reading")
+    dirs = [d for d in (status or {}).get("directives") or []
+            if d.get("pool") == "claude" and d.get("target") in ("*", qc.short_host()) + ((me,) if me else ())]
+    state = pool["state"] if pool else "UNKNOWN"
+    mine = [d for d in dirs if me and d.get("target") == me and d["action"] in ("WIND_DOWN", "STAND_DOWN")]
+    if mine and qc.SEVERITY.get(mine[0]["action"], 0) > qc.SEVERITY.get(state, 0):
+        state = mine[0]["action"]
+        pool = dict(pool or {}, reason=mine[0].get("reason", ""), source="the coordinator, to this session by name")
+    up = [d for d in dirs if d["action"] == "STAND_UP"]
+    if state not in ("WIND_DOWN", "STAND_DOWN") and not up:
+        return None, None
+    nums = []
+    for w, label in (("five_hour", "5-hour"), ("weekly", "weekly")):
+        r = pool.get(w) if pool else None
+        if r:
+            nums.append("%s window %.0f%% left, resets %s" % (label, r["remaining_pct"], local_time(r.get("resets_at"))))
+    action = "STAND_UP" if state not in ("WIND_DOWN", "STAND_DOWN") else state
+    text = "Claude subscription quota: %s. Quota state %s ( %s, by %s ). %s asks: %s." % (
+        "; ".join(nums) or "no numbers", action, pool.get("reason", ""), pool.get("source", "the coordinator"),
+        action, ASKS[action])
+    for d in dirs:
+        if d["action"] == "SWITCH_POOL":
+            text += " The coordinator suggests moving work to %s." % d["to"]
+        elif d["action"] == "WAIT":
+            text += " The pool is back at %s: leave the work where it is and resume then." % local_time(qc.parse_time(d.get("until")))
+    text += " ( status.md in the quota poller's state directory says more. )"
+    return action + "|" + ";".join(sorted(d["action"] for d in dirs)), text
+
+
+def main():
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        event = {}
+    name = event.get("hook_event_name") or "UserPromptSubmit"
+    session = event.get("session_id") or "none"
+    status = qc.load_json(qc.status_path())
+    local = qc.load_json(qc.quota_now_path())
+    policy = qc.effective_policy(qc.load_json(qc.config_path()) or {})
+    now = qc.now_s()
+    key, text = note(status, local, now, policy, session_name(status, session))
+    if not key:
+        return 0
+    sfile = os.path.join(STATE_DIR, hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")
+    seen = qc.load_json(sfile, {})
+    repeat = not key.startswith("STAND_UP") and now - (seen.get("at") or 0) >= REPEAT_MINUTES * 60
+    if seen.get("key") == key and not repeat:
+        return 0
+    try:
+        qc.write_atomic(sfile, json.dumps({"key": key, "at": now}))
+    except OSError:
+        pass
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
