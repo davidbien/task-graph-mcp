@@ -13,6 +13,7 @@ pub mod files;
 pub mod gates;
 pub mod grades;
 pub mod notices;
+pub mod overlays;
 pub mod prompts_tool;
 pub mod query;
 pub mod schema;
@@ -150,8 +151,10 @@ impl ToolHandler {
                 // Build merged workflow by applying overlays in order
                 let mut merged = (*base).clone();
                 for name in &worker.overlays {
-                    if let Some(overlay) = self.config.workflows.named_overlays.get(name) {
-                        merged.apply_overlay(overlay);
+                    if let Some(overlay) =
+                        overlays::lookup(&self.db, &self.config.workflows.named_overlays, name)
+                    {
+                        merged.apply_overlay(&overlay);
                     }
                 }
                 merged.active_overlays = worker.overlays.clone();
@@ -210,6 +213,7 @@ impl ToolHandler {
 
         // Workflow discovery tools (no auth needed, callable before connect)
         tools.extend(workflows::get_tools());
+        tools.extend(overlays::get_tools(&self.prompts));
 
         // Advisory tools
         tools.extend(advisories::get_tools());
@@ -312,8 +316,10 @@ impl ToolHandler {
                 } else {
                     let mut merged = (*base_workflow).clone();
                     for name in &overlay_names {
-                        if let Some(overlay) = self.config.workflows.named_overlays.get(name) {
-                            merged.apply_overlay(overlay);
+                        if let Some(overlay) =
+                            overlays::lookup(&self.db, &self.config.workflows.named_overlays, name)
+                        {
+                            merged.apply_overlay(&overlay);
                         }
                     }
                     merged.active_overlays = overlay_names;
@@ -331,6 +337,7 @@ impl ToolHandler {
                 ))
             }
             "handoff_self" => json(agents::handoff_self(&self.db, arguments)),
+            "set_overlay" => json(overlays::set_overlay(&self.db, arguments)),
             "set_remote_url" => json(agents::set_remote_url(&self.db, arguments)),
             // A seat's question goes to its coordinator through task-graph, never its client's screen
             //  ( task-SEAT-QUESTION-1 ): the slim profile's `ask`, offered to every seat.
@@ -546,7 +553,7 @@ impl ToolHandler {
             }
 
             // Workflow discovery tools (no connection required)
-            "list_workflows" => json(workflows::list_workflows(&self.config.workflows)),
+            "list_workflows" => json(workflows::list_workflows(&self.config.workflows, &self.db)),
 
             // Directive tools
             "set_directive" => json(directives::set_directive(&self.db, arguments)),

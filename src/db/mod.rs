@@ -23,6 +23,7 @@ pub mod export;
 pub mod grades;
 pub mod import;
 pub mod locks;
+pub mod overlays;
 pub mod scheduled_notices;
 pub mod schema;
 pub mod search;

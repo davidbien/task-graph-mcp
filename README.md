@@ -40,7 +40,7 @@ another client would mostly mean a seat-starting script and its quota reading.
 | **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
 | **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |
 | **Dashboard** | Team view by coordinator, a sortable Workers table ( task, project, coordinator, model, effort, workspace ), Tasks, Findings, Notices, Quota, Settings; works on a phone |
-| **Gates** | Per-project overlays: a task leaves `working` only with its commit and report attached |
+| **Gates** | Per-project overlays, kept in each project's repo ( `task-graph-mcp/overlay-<name>.yaml` ) and registered by its coordinator ( `tools/tg-overlay`, and the SessionStart hook at every start ); e.g. a task leaves `working` only with its commit and report attached |
 
 ## Quick start
 

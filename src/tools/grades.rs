@@ -315,7 +315,8 @@ pub fn findings(
     let mut gates_of: Vec<Option<Vec<(String, &'static str)>>> = Vec::with_capacity(rows.len());
     for f in &rows {
         if f.status == "testing" {
-            let wf = crate::gates::with_project_overlay(&live, &live, f.grade.project.as_deref());
+            let wf =
+                crate::gates::with_project_overlay(db, &live, &live, f.grade.project.as_deref());
             let required: Vec<String> = crate::gates::testing_gates(&wf)
                 .into_iter()
                 .map(|g| g.gate_type)

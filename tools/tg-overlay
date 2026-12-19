@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""tg-overlay: register a project's overlays with the task-graph server, from the project's own repo.
+
+A project keeps its overlay ( its gates and prompts ) in its repo: <root>/task-graph-mcp/overlay-<name>.yaml,
+committed. This sends each such file of the tree it is run in to the server ( POST /api/overlays ), as the seat
+given. The server takes it only from a coordinator seat and answers any other "ignored"; it checks the YAML and
+keeps the last one registered under each name, before any overlay file of its own. Seats then choose it at
+connect: overlays=["<name>"].
+
+The SessionStart hook ( tg-session-start ) does this at every start of a session; run it by hand after editing an
+overlay file:
+
+  tg-overlay <seat>                 the tree of the current folder
+  tg-overlay <seat> --dir <path>    the tree that holds <path>
+
+Server URL & token: found as tg-wait finds them ( env, ~/.config/task-graph-mcp.env, ~/.claude.json, Gemini );
+tg-wait must sit beside this script, or be on PATH. Exit 0 when every file was registered or ignored, 1 when one
+was refused ( its error is printed ), 2 on a usage error or no server. Standard library only ( Python 3.8+ ).
+"""
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+FOLDER = "task-graph-mcp"
+
+
+def load_tg_wait():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "tg-wait"), shutil.which("tg-wait"), os.path.expanduser("~/.local/bin/tg-wait")):
+        if path and os.path.isfile(path):
+            loader = importlib.machinery.SourceFileLoader("tg_wait", path)
+            spec = importlib.util.spec_from_loader("tg_wait", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def tree_root(path):
+    """The git top level holding `path`, else `path` itself."""
+    path = os.path.abspath(path or ".")
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return os.path.normpath(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return path
+
+
+def overlay_files(root):
+    """{ name: path } of <root>/task-graph-mcp/overlay-<name>.yaml."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(root, FOLDER, "overlay-*.yaml"))):
+        name = os.path.basename(p)[len("overlay-"):-len(".yaml")]
+        if name:
+            out[name] = p
+    return out
+
+
+def connection(cwd=None):
+    """( url, token ) as tg-wait resolves them, looked up from `cwd`; None when there is no server to reach."""
+    tg = load_tg_wait()
+    if tg is None:
+        return None
+    old = os.getcwd()
+    try:
+        if cwd and os.path.isdir(cwd):
+            os.chdir(cwd)
+        try:
+            return tg.resolve_connection()
+        except SystemExit:
+            return None
+    finally:
+        os.chdir(old)
+
+
+def register(seat, path=None, conn=None, timeout=10):
+    """Send every overlay file of the tree holding `path` as `seat`. Returns [ ( name, answer ) ]: the server's
+    JSON, or { "error": ... }. Never raises."""
+    root = tree_root(path)
+    files = overlay_files(root)
+    if not files:
+        return []
+    conn = conn or connection(root)
+    if not conn:
+        return [(n, {"error": "no task-graph server found"}) for n in files]
+    url, token = conn
+    out = []
+    for name, p in files.items():
+        try:
+            with open(p, encoding="utf-8") as f:
+                body = json.dumps({"worker_id": seat, "name": name, "yaml": f.read()}).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["Authorization"] = "Bearer %s" % token
+            req = urllib.request.Request("%s/api/overlays" % url.rstrip("/"), data=body, headers=headers,
+                                         method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out.append((name, json.loads(resp.read().decode("utf-8"))))
+        except urllib.error.HTTPError as e:
+            try:
+                out.append((name, json.loads(e.read().decode("utf-8"))))
+            except ValueError:
+                out.append((name, {"error": "HTTP %s" % e.code}))
+        except Exception as e:  # noqa: BLE001
+            out.append((name, {"error": str(e)}))
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Register a project's overlays ( <root>/task-graph-mcp/overlay-*.yaml ).")
+    p.add_argument("seat", help="your seat name ( a coordinator's registration counts; others are ignored )")
+    p.add_argument("--dir", default=".", help="a folder in the project's tree ( default: here )")
+    a = p.parse_args(argv)
+    root = tree_root(a.dir)
+    if not overlay_files(root):
+        print("tg-overlay: no %s/overlay-*.yaml in %s" % (FOLDER, root))
+        return 0
+    conn = connection(root)
+    if not conn:
+        print("tg-overlay: no task-graph server found", file=sys.stderr)
+        return 2
+    rc = 0
+    for name, ans in register(a.seat, root, conn):
+        if ans.get("error"):
+            print("tg-overlay: %s refused: %s" % (name, ans["error"]), file=sys.stderr)
+            rc = 1
+        elif ans.get("ignored"):
+            print("tg-overlay: %s ignored ( %s )" % (name, ans["ignored"]))
+        else:
+            print("tg-overlay: %s registered ( %s gates%s )" % (name, ans.get("gates"),
+                                                              ", changed" if ans.get("changed") else ", unchanged"))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

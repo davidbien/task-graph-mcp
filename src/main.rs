@@ -1797,6 +1797,55 @@ struct SelfHandoffQuery {
     worker_id: String,
 }
 
+/// `POST /api/overlays` `{ worker_id, name, yaml }`: a coordinator registers its project's overlay ( set_overlay );
+/// any other seat is answered `ignored`. Called by the SessionStart hook and tg-overlay.
+async fn api_set_overlay(
+    State(server): State<TaskGraphServer>,
+    Json(body): Json<Value>,
+) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    let res = tokio::task::spawn_blocking(move || {
+        task_graph_mcp::tools::overlays::set_overlay(&db, body)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/overlays`: the registered overlays ( name, who registered it, when ), without their text.
+async fn api_list_overlays(State(server): State<TaskGraphServer>) -> Response {
+    let db = Arc::clone(&server.tool_handler.load().db);
+    match tokio::task::spawn_blocking(move || db.registered_overlays()).await {
+        Ok(Ok(list)) => Json(json!({
+            "overlays": list.iter().map(|o| json!({
+                "name": o.name,
+                "registered_by": o.registered_by,
+                "registered_at": task_graph_mcp::types::ms_to_iso(o.registered_at),
+                "bytes": o.yaml.len(),
+            })).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// `GET /api/self-handoff?worker_id=<seat>`: is this a task-graph seat, and its pending self-handoff note
 /// ( not marked taken: the seat's next connect takes it ). Read by the Claude Code SessionStart hook.
 async fn api_self_handoff(
@@ -2153,6 +2202,10 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
             axum::routing::delete(api_cancel_scheduled_notice),
         )
         .route("/api/self-handoff", get(api_self_handoff))
+        .route(
+            "/api/overlays",
+            get(api_list_overlays).post(api_set_overlay),
+        )
         .with_state(server)
         .merge(mcp_routes);
 

@@ -30,7 +30,7 @@ attachments:
       mime: "text/plain"
       mode: append
       # A worker's report on its task: what changed, the tests that failed before and pass now, what it ran.
-      # The project overlays ( e.g. overlay-task-graph-mcp.yaml ) gate leaving working on it.
+      # The project overlays ( registered from each repo's task-graph-mcp/overlay-<name>.yaml ) gate leaving working on it.
 
 feedback:
   enabled: true

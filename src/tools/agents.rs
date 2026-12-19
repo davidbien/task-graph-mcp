@@ -644,8 +644,8 @@ pub fn add_overlay(db: &Database, config: &AppConfig, args: Value) -> Result<Val
         get_string(&args, "overlay").ok_or_else(|| ToolError::missing_field("overlay"))?;
 
     // Validate overlay exists in named_overlays
-    if !config.workflows.named_overlays.contains_key(&overlay_name) {
-        let available: Vec<&String> = config.workflows.named_overlays.keys().collect();
+    if super::overlays::lookup(db, &config.workflows.named_overlays, &overlay_name).is_none() {
+        let available = super::overlays::names(db, &config.workflows.named_overlays);
         return Err(ToolError::invalid_value(
             "overlay",
             &format!(
@@ -684,8 +684,8 @@ pub fn add_overlay(db: &Database, config: &AppConfig, args: Value) -> Result<Val
     let base = resolve_base_workflow(&updated_worker, config);
     let mut merged = (*base).clone();
     for name in &updated_worker.overlays {
-        if let Some(overlay) = config.workflows.named_overlays.get(name) {
-            merged.apply_overlay(overlay);
+        if let Some(overlay) = super::overlays::lookup(db, &config.workflows.named_overlays, name) {
+            merged.apply_overlay(&overlay);
         }
     }
     merged.active_overlays = updated_worker.overlays.clone();
@@ -748,8 +748,8 @@ pub fn remove_overlay(db: &Database, config: &AppConfig, args: Value) -> Result<
     let base = resolve_base_workflow(&updated_worker, config);
     let mut merged = (*base).clone();
     for name in &updated_worker.overlays {
-        if let Some(overlay) = config.workflows.named_overlays.get(name) {
-            merged.apply_overlay(overlay);
+        if let Some(overlay) = super::overlays::lookup(db, &config.workflows.named_overlays, name) {
+            merged.apply_overlay(&overlay);
         }
     }
     merged.active_overlays = updated_worker.overlays.clone();

@@ -37,6 +37,7 @@ pub fn live_workflows() -> Arc<WorkflowsConfig> {
 /// sub-project ( alpha_ios ) takes its root's. So a seat that records a run without the overlay cannot complete
 /// a finding past the project's gates.
 pub fn with_project_overlay(
+    db: &Database,
     workflow: &WorkflowsConfig,
     overlays: &WorkflowsConfig,
     project: Option<&str>,
@@ -44,9 +45,9 @@ pub fn with_project_overlay(
     let mut wf = workflow.clone();
     if let Some(root) = project.and_then(|p| p.split('_').next())
         && !wf.active_overlays.iter().any(|o| o == root)
-        && let Some(overlay) = overlays.named_overlays.get(root)
+        && let Some(overlay) = crate::tools::overlays::lookup(db, &overlays.named_overlays, root)
     {
-        wf.apply_overlay(overlay);
+        wf.apply_overlay(&overlay);
         wf.active_overlays.push(root.to_string());
     }
     wf

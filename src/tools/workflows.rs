@@ -19,7 +19,7 @@ pub fn get_tools() -> Vec<Tool> {
 }
 
 /// List available workflows from the named_workflows cache.
-pub fn list_workflows(workflows: &WorkflowsConfig) -> Result<Value> {
+pub fn list_workflows(workflows: &WorkflowsConfig, db: &crate::db::Database) -> Result<Value> {
     let mut entries: Vec<Value> = workflows
         .named_workflows
         .iter()
@@ -39,13 +39,15 @@ pub fn list_workflows(workflows: &WorkflowsConfig) -> Result<Value> {
     });
 
     // Collect overlays
-    let mut overlay_entries: Vec<Value> = workflows
-        .named_overlays
-        .iter()
-        .map(|(key, config)| {
-            json!({
-                "name": key,
-                "description": config.description.as_deref().unwrap_or(""),
+    // The server's own overlays and those registered by coordinators ( a registered one wins its name ).
+    let mut overlay_entries: Vec<Value> = super::overlays::names(db, &workflows.named_overlays)
+        .into_iter()
+        .filter_map(|key| {
+            super::overlays::lookup(db, &workflows.named_overlays, &key).map(|config| {
+                json!({
+                    "name": key,
+                    "description": config.description.as_deref().unwrap_or(""),
+                })
             })
         })
         .collect();

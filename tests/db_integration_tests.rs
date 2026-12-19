@@ -9584,7 +9584,7 @@ mod update_prompts_param_tests {
         assert_eq!(result["status"], "assigned");
     }
 
-    /// task-graph-mcp's per-project overlay ( task-graph/overlay-task-graph-mcp.yaml ): a task leaves working
+    /// task-graph-mcp's per-project overlay ( task-graph-mcp/overlay-task.yaml ): a task leaves working
     /// only with a commit and a report attached, unless force=true.
     #[test]
     fn project_overlay_gates_completion_on_commit_and_report() {
@@ -9592,7 +9592,7 @@ mod update_prompts_param_tests {
         let config = default_app_config();
         let mut workflows = WorkflowsConfig::default();
         let overlay: WorkflowsConfig =
-            serde_yaml::from_str(include_str!("../task-graph/overlay-task-graph-mcp.yaml"))
+            serde_yaml::from_str(include_str!("../task-graph-mcp/overlay-task.yaml"))
                 .expect("overlay parses");
         workflows.apply_overlay(&overlay);
         let up = |args: serde_json::Value| {

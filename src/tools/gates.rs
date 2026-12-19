@@ -143,7 +143,7 @@ pub fn gate_run(
         .into());
     }
 
-    let wf = with_project_overlay(workflow, &config.workflows, Some(&project));
+    let wf = with_project_overlay(db, workflow, &config.workflows, Some(&project));
     let gates = testing_gates(&wf);
     let content = if result == "pass" {
         format!("pass at {}, {}", commit, note)

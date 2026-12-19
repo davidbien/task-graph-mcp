@@ -4,6 +4,9 @@
 Before a /clear the outgoing context calls the task-graph tool handoff_self(worker_id=<seat>, note=...). After the
 clear, Claude Code runs this hook ( matcher "startup|clear|compact|resume" ).
 
+Overlays: on every start it also registers the session's tree's overlays ( <root>/task-graph-mcp/overlay-*.yaml )
+by tg-overlay's code; the server takes them only from a coordinator seat.
+
 resume: after a reboot the editor reopens a seat's chat, but its processes - its background tg-wait among them - are
 gone, and the seat sits dead with its old transcript on screen. On resume the hook tells it so: connect, re-arm
 tg-wait, take any task dealt to it; the --rewake run wakes it if it has not reconnected. It reads the hook's stdin
@@ -215,6 +218,25 @@ def rewake(data):
     return 2
 
 
+def register_overlays(seat, cwd):
+    """The session's tree's overlays ( <root>/task-graph-mcp/overlay-*.yaml ) registered as this seat, by
+    tg-overlay's code ( beside this script, or on PATH ). The server takes them only from a coordinator. Silent:
+    a hook must never fail or print here."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, "tg-overlay"), shutil.which("tg-overlay"),
+                 os.path.expanduser("~/.local/bin/tg-overlay")):
+        if path and os.path.isfile(path):
+            try:
+                loader = importlib.machinery.SourceFileLoader("tg_overlay", path)
+                spec = importlib.util.spec_from_loader("tg_overlay", loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod.register(seat, cwd or ".", timeout=5)
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -230,6 +252,7 @@ def main():
         return 0
     if not info or not info.get("known_seat"):
         return 0
+    register_overlays(seat, data.get("cwd"))
     out = build_output(seat, data.get("source", ""), info)
     if out:
         print(json.dumps(out))

@@ -8,6 +8,7 @@ clients this project is built for: **Claude Code** and **Gemini in Antigravity**
 | `tg-wait` | Waits in the background for task-graph events for a seat ( or a whole project ), prints them as JSON and exits, so the session wakes. |
 | `tg-wait.cmd` | Windows launcher for `tg-wait` ( runs it with `py -3`, else `python` ). |
 | `tg-session-start` | Claude Code `SessionStart` hook: after `/clear`, a restart or a resume it gives the seat its hand-off note ( `handoff_self` ) and starts its first turn. |
+| `tg-overlay` | Registers a project's overlays ( `<root>/task-graph-mcp/overlay-<name>.yaml`, committed in its repo ) with the server, as a coordinator seat. |
 | `tg-start-seat` | Starts a seat in a tmux session, turns Remote Control on, and tells task-graph the seat's tree ( `bind_worktree` ) and link ( `set_remote_url` ). |
 
 All are Python 3.8+ with the standard library only, on Linux, macOS and Windows ( `tg-start-seat` needs tmux, or
@@ -20,8 +21,8 @@ load `tg-wait` from beside themselves, or from `PATH` ).
 
 ```sh
 mkdir -p ~/.local/bin
-cp tools/tg-wait tools/tg-session-start tools/tg-start-seat ~/.local/bin/
-chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-session-start ~/.local/bin/tg-start-seat
+cp tools/tg-wait tools/tg-session-start tools/tg-overlay tools/tg-start-seat ~/.local/bin/
+chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-session-start ~/.local/bin/tg-overlay ~/.local/bin/tg-start-seat
 ```
 
 Windows: copy `tg-wait` and `tg-wait.cmd` to a folder on `PATH` ( e.g. `%USERPROFILE%\.local\bin` ) and run
@@ -98,6 +99,8 @@ the session's title ( the seat name: `/rename <seat>` ) and asks the server `GET
 after a few seconds this run checks whether the note was taken ( or, on resume, whether the seat reconnected ) and,
 if not, exits 2 with a start line, which wakes the idle session.
 
+Every run also registers the session tree's overlays as the seat ( as `tg-overlay` does, silently ).
+
 Each run appends one line ( no note text ) to `~/.cache/task-graph-mcp/session-start.log`.
 
 Add to `~/.claude/settings.json`:
@@ -118,6 +121,21 @@ Add to `~/.claude/settings.json`:
 
 If the hook's shell does not have the install folder on `PATH`, give the full path ( `~/.local/bin/tg-session-start`
 ). Windows: `"command": "py -3 %USERPROFILE%\\.local\\bin\\tg-session-start"` ( and `... --rewake` ).
+
+## tg-overlay
+
+A project keeps its overlay ( gates and prompts ) in its own repo: `<root>/task-graph-mcp/overlay-<name>.yaml`,
+committed, with `name: <name>` inside. `tg-session-start` registers it at every session start; after editing it, run:
+
+```sh
+tg-overlay <seat>                 # the tree of the current folder
+tg-overlay <seat> --dir <path>    # the tree that holds <path>
+```
+
+It POSTs each file to `/api/overlays` as the seat. The server takes it only from a seat tagged `coordinator` ( others
+are answered "ignored" ), checks the YAML and that `name:` matches the file, and keeps the last one registered under
+each name, ahead of any overlay file of its own. Seats choose it at connect: `overlays=["<name>"]`. Exit codes: 0
+every file registered or ignored; 1 one was refused ( its error is printed ); 2 no server.
 
 ## tg-start-seat
 
@@ -170,6 +188,7 @@ session runs. Arguments containing `"` or `%` are refused.
 ```sh
 python3 tools/test_tg_wait.py
 python3 tools/test_tg_seat_tools.py
+python3 tools/test_tg_overlay.py
 # or: python3 -m pytest tools/ -q
 ```
 
