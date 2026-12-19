@@ -558,6 +558,8 @@ impl Database {
             input.machine.as_deref(),
             input.path.as_deref(),
         )?;
+        // A dropped seat comes back as it was, not with a bare row ( V021 ).
+        self.revive_seat(wid)?;
         let pool = input
             .pool
             .as_deref()

@@ -462,6 +462,8 @@ impl Database {
                 worker_id.len()
             ));
         }
+        // A dropped seat comes back as it was, not with a bare row ( V021 ).
+        self.revive_seat(worker_id)?;
         let now = now_ms();
         let model = model.map(str::trim).filter(|s| !s.is_empty());
         let effort = effort.map(str::trim).filter(|s| !s.is_empty());

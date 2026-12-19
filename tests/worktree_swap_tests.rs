@@ -1868,6 +1868,16 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
     );
     assert_eq!(db.revive_seat("orc8-mem").unwrap(), SeatRevival::Live);
 
+    // Dropped again and back by my_task's registration, not a wait: its tags are kept there too.
+    std::thread::sleep(Duration::from_millis(5));
+    db.cleanup_stale_workers(0, "pending").unwrap();
+    assert!(db.get_worker("orc8-mem").unwrap().is_none());
+    db.ensure_worker_registered("orc8-mem", None).unwrap();
+    assert_eq!(
+        db.get_worker("orc8-mem").unwrap().unwrap().tags,
+        vec!["coordinator".to_string()]
+    );
+
     // A disconnect is meant: forgotten, and the wait says it must connect.
     handler
         .call_tool("disconnect", json!({ "worker_id": "orc8-mem" }), &ctx)
