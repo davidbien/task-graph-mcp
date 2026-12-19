@@ -1,7 +1,7 @@
 //! A seat's note to its own next context ( self-handoff, V012 ).
 //!
 //! Before a `/clear` ( Claude Code ) or a new chat ( Gemini ), the outgoing context calls `handoff_self` with a
-//! note: what is true, what is next, what waits on David. The note stays `pending` until the seat's next
+//! note: what is true, what is next, what waits on the owner. The note stays `pending` until the seat's next
 //! `connect` returns it ( then `taken` ); a newer note replaces a pending one ( `replaced` ). A Claude Code
 //! SessionStart hook reads the pending note over HTTP ( `GET /api/self-handoff` ) and gives it to the new context.
 
@@ -65,7 +65,7 @@ impl Database {
         }
         if note.trim().is_empty() {
             return Err(anyhow!(
-                "note is required: what is true, what is next, what waits on David"
+                "note is required: what is true, what is next, what waits on the owner"
             ));
         }
         self.with_conn_mut(|conn| {

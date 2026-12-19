@@ -77,8 +77,8 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         &handler,
         "my_task",
         json!({
-            "worker_id": "neon2-linux",
-            "worktree": "vengeance:/home/dbien/dv/slot2",
+            "worker_id": "neon2-box",
+            "worktree": "buildbox:/home/user/dv/slot2",
             "pool": "antigravity_gemini",
             "task_id": "t-hot"
         }),
@@ -92,9 +92,9 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         &handler,
         "files",
         json!({
-            "worker_id": "neon2-linux",
+            "worker_id": "neon2-box",
             "action": "mark",
-            "paths": ["/home/dbien/dv/slot2/src/parser.rs"],
+            "paths": ["/home/user/dv/slot2/src/parser.rs"],
             "task_id": "t-hot"
         }),
     )
@@ -106,25 +106,25 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         &handler,
         "my_task",
         json!({
-            "worker_id": "opus2-linux",
-            "worktree": "vengeance:/home/dbien/dv/slot2",
+            "worker_id": "opus2-box",
+            "worktree": "buildbox:/home/user/dv/slot2",
             "pool": "claude"
         }),
     )
     .unwrap();
     assert!(r_claude_parked["task"].is_null());
     assert_eq!(r_claude_parked["worktree_status"], "standby");
-    assert_eq!(r_claude_parked["active_holder"], "neon2-linux");
+    assert_eq!(r_claude_parked["active_holder"], "neon2-box");
 
     // Standby Claude seat is fenced out from mutating tasks or files!
     let fenced_err = worker::call_tool(
         &handler,
         "report",
-        json!({ "worker_id": "opus2-linux", "task_id": "t-hot", "thought": "sneaky" }),
+        json!({ "worker_id": "opus2-box", "task_id": "t-hot", "thought": "sneaky" }),
     )
     .unwrap_err();
     assert!(
-        fenced_err.to_string().contains("leased to 'neon2-linux'"),
+        fenced_err.to_string().contains("leased to 'neon2-box'"),
         "err={}",
         fenced_err
     );
@@ -135,7 +135,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         .call_tool_sync(
             "swap_worktree",
             json!({
-                "worktree": "vengeance:/home/dbien/dv/slot2",
+                "worktree": "buildbox:/home/user/dv/slot2",
                 "to_pool": "claude",
                 "reason": "antigravity_gemini WIND_DOWN"
             }),
@@ -143,19 +143,19 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         .unwrap();
     let swap_json: Value = serde_json::from_str(&swap_req.into_string()).unwrap();
     assert_eq!(swap_json["state"], "requested");
-    assert_eq!(swap_json["handoff"]["to_worker_id"], "opus2-linux");
+    assert_eq!(swap_json["handoff"]["to_worker_id"], "opus2-box");
 
     // Outgoing Gemini seat immediately sees piggybacked `handoff_requested` and cannot claim new tasks.
     let claim_blocked = worker::call_tool(
         &handler,
         "my_task",
-        json!({ "worker_id": "neon2-linux", "task_id": "t-extra" }),
+        json!({ "worker_id": "neon2-box", "task_id": "t-extra" }),
     )
     .unwrap_err();
     let err_str = format!("{:?}", claim_blocked);
     assert!(err_str.contains("handoff"), "err={}", err_str);
 
-    // 4. Standby Claude seat waits on wait_for_events(worker_ids=["opus2-linux"]) while Gemini says "I'm ready for handoff".
+    // 4. Standby Claude seat waits on wait_for_events(worker_ids=["opus2-box"]) while Gemini says "I'm ready for handoff".
     let handler_wait = Arc::clone(&handler);
     let wait_handle = tokio::spawn(async move {
         let wctx = ToolContext::new(Logger::new());
@@ -164,7 +164,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
                 "wait_for_events",
                 json!({
                     "since_worker_event_id": start_wev + 1,
-                    "worker_ids": ["opus2-linux"],
+                    "worker_ids": ["opus2-box"],
                     "timeout_s": 5
                 }),
                 &wctx,
@@ -179,7 +179,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         &handler,
         "report",
         json!({
-            "worker_id": "neon2-linux",
+            "worker_id": "neon2-box",
             "task_id": "t-hot",
             "thought": "yielding cleanly",
             "summary": "Tokenizer done, 2 tests left in src/parser.rs",
@@ -192,7 +192,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
     .unwrap();
     notify.notify_waiters();
 
-    assert_eq!(yield_res["handoff_completed"]["to_worker"], "opus2-linux");
+    assert_eq!(yield_res["handoff_completed"]["to_worker"], "opus2-box");
     assert_eq!(yield_res["handoff_completed"]["lease_epoch"], 2);
 
     let wake_json = wait_handle.await.unwrap();
@@ -210,16 +210,16 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
     let zombie = worker::call_tool(
         &handler,
         "files",
-        json!({ "worker_id": "neon2-linux", "action": "mark", "paths": ["src/other.rs"] }),
+        json!({ "worker_id": "neon2-box", "action": "mark", "paths": ["src/other.rs"] }),
     );
     assert!(zombie.is_err());
 
     // 6. Claude calls `my_task` -> atomically assumes the handoff, owns `t-hot` AND the file mark!
-    let assumed = worker::call_tool(&handler, "my_task", json!({ "worker_id": "opus2-linux" }))
+    let assumed = worker::call_tool(&handler, "my_task", json!({ "worker_id": "opus2-box" }))
         .expect("claude my_task");
     assert_eq!(assumed["task"]["id"], "t-hot");
     assert_eq!(assumed["task"]["status"], "working");
-    assert_eq!(assumed["handoff"]["from_worker"], "neon2-linux");
+    assert_eq!(assumed["handoff"]["from_worker"], "neon2-box");
     assert_eq!(assumed["handoff"]["lease_epoch"], 2);
     assert_eq!(assumed["handoff"]["unclean"], false);
     assert_eq!(assumed["handoff"]["dirty_files"], json!(["src/parser.rs"]));
@@ -229,7 +229,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
     );
 
     let marks = db
-        .get_file_locks(None, Some("opus2-linux"), None)
+        .get_file_locks(None, Some("opus2-box"), None)
         .expect("locks");
     assert_eq!(marks.len(), 1);
     assert!(marks.contains_key("src/parser.rs"));
@@ -239,7 +239,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         .call_tool_sync(
             "swap_worktree",
             json!({
-                "from_worker": "opus2-linux",
+                "from_worker": "opus2-box",
                 "to_pool": "antigravity_gemini",
                 "reason": "Claude 429 quota wall",
                 "force": true
@@ -247,7 +247,7 @@ async fn hot_hot_swap_gemini_to_claude_and_back_is_atomic_and_fenced() {
         )
         .unwrap();
 
-    let gem_back = worker::call_tool(&handler, "my_task", json!({ "worker_id": "neon2-linux" }))
+    let gem_back = worker::call_tool(&handler, "my_task", json!({ "worker_id": "neon2-box" }))
         .expect("gemini back");
     assert_eq!(gem_back["task"]["id"], "t-hot");
     assert_eq!(gem_back["handoff"]["unclean"], true);
@@ -273,13 +273,13 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
         .await
         .unwrap();
 
-    // Seat A on vengeance claims `t-pinned`, and Seat B is standby on vengeance.
+    // Seat A on buildbox claims `t-pinned`, and Seat B is standby on buildbox.
     worker::call_tool(
         &handler,
         "my_task",
         json!({
-            "worker_id": "gem-vengeance",
-            "worktree": "vengeance:/data/dv/slot1",
+            "worker_id": "gem-buildbox",
+            "worktree": "buildbox:/srv/dv/slot1",
             "pool": "antigravity_gemini",
             "task_id": "t-pinned"
         }),
@@ -289,8 +289,8 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
         &handler,
         "my_task",
         json!({
-            "worker_id": "claude-vengeance",
-            "worktree": "vengeance:/data/dv/slot1",
+            "worker_id": "claude-buildbox",
+            "worktree": "buildbox:/srv/dv/slot1",
             "pool": "claude"
         }),
     )
@@ -299,7 +299,7 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
     // Seat A crashes and goes stale (10m ago); standby Seat B is ALSO idle for 10m.
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id IN ('gem-vengeance', 'claude-vengeance')",
+            "UPDATE workers SET last_heartbeat = last_heartbeat - 600000 WHERE id IN ('gem-buildbox', 'claude-buildbox')",
             [],
         )?;
         Ok(())
@@ -309,17 +309,17 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
     assert_eq!(summary.workers_evicted, 1);
     assert_eq!(summary.tasks_released, 1);
     assert!(
-        db.get_worker("claude-vengeance").unwrap().is_some(),
+        db.get_worker("claude-buildbox").unwrap().is_some(),
         "parked standby seat must NOT be evicted when idle"
     );
 
-    // Remote Mac worker calling claim_ready MUST NOT steal vengeance's worktree-pinned task!
+    // Remote Mac worker calling claim_ready MUST NOT steal buildbox's worktree-pinned task!
     let mac_res = worker::call_tool(
         &handler,
         "my_task",
         json!({
             "worker_id": "mac-worker",
-            "worktree": "davids-mac-studio:/Volumes/T7/dv/slot1",
+            "worktree": "macbox:/Volumes/ext/dv/slot1",
             "claim_ready": true
         }),
     )
@@ -335,8 +335,8 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
         .call_tool_sync(
             "swap_worktree",
             json!({
-                "worktree": "vengeance:/data/dv/slot1",
-                "to_worker": "claude-vengeance",
+                "worktree": "buildbox:/srv/dv/slot1",
+                "to_worker": "claude-buildbox",
                 "force": true
             }),
         )
@@ -344,7 +344,7 @@ async fn worktree_pinned_task_not_stolen_by_other_machine_after_stale_eviction()
     let local_res = worker::call_tool(
         &handler,
         "my_task",
-        json!({ "worker_id": "claude-vengeance", "claim_ready": true }),
+        json!({ "worker_id": "claude-buildbox", "claim_ready": true }),
     )
     .unwrap();
     assert_eq!(local_res["task"]["id"], "t-pinned");
@@ -483,7 +483,7 @@ async fn security_and_audit_regressions_covered() {
             "bind_worktree",
             json!({
                 "worker_id": "neon-seat",
-                "worktree": "vengeance:/data/dv/force-test",
+                "worktree": "buildbox:/srv/dv/force-test",
                 "pool": "antigravity_gemini",
                 "model_kind": "neon"
             }),
@@ -527,7 +527,7 @@ async fn security_and_audit_regressions_covered() {
     let wts = db.list_worktrees(None, None).unwrap();
     let wt = wts
         .iter()
-        .find(|w| w.id == "vengeance:/data/dv/force-test")
+        .find(|w| w.id == "buildbox:/srv/dv/force-test")
         .expect("worktree must exist");
     assert_eq!(wt.active_worker_id.as_deref(), Some("neon-seat"));
     let task = db.get_task(&tid).unwrap().unwrap();
@@ -542,7 +542,7 @@ async fn worker_info_reports_model_effort_and_workspace() {
     handler
         .call_tool(
             "bind_worktree",
-            json!({ "worker_id": "neon9-linux-task", "worktree": "vengeance:/data/dv/t9", "pool": "antigravity_gemini", "model_kind": "neon", "effort": "high" }),
+            json!({ "worker_id": "neon9-alpha", "worktree": "buildbox:/srv/dv/t9", "pool": "antigravity_gemini", "model_kind": "neon", "effort": "high" }),
             &ctx,
         )
         .await
@@ -550,7 +550,7 @@ async fn worker_info_reports_model_effort_and_workspace() {
     handler
         .call_tool(
             "bind_worktree",
-            json!({ "worker_id": "linux9-task", "worktree": "vengeance:/data/dv/t9", "pool": "claude" }),
+            json!({ "worker_id": "worker9-alpha", "worktree": "buildbox:/srv/dv/t9", "pool": "claude" }),
             &ctx,
         )
         .await
@@ -558,7 +558,7 @@ async fn worker_info_reports_model_effort_and_workspace() {
     handler
         .call_tool(
             "connect",
-            json!({ "worker_id": "orc9-linux-task", "model": "opus", "effort": "medium" }),
+            json!({ "worker_id": "orc9-alpha", "model": "opus", "effort": "medium" }),
             &ctx,
         )
         .await
@@ -567,7 +567,7 @@ async fn worker_info_reports_model_effort_and_workspace() {
     handler
         .call_tool(
             "connect",
-            json!({ "worker_id": "linux9-task", "force": true, "model": "opus", "effort": "xhigh" }),
+            json!({ "worker_id": "worker9-alpha", "force": true, "model": "opus", "effort": "xhigh" }),
             &ctx,
         )
         .await
@@ -577,19 +577,19 @@ async fn worker_info_reports_model_effort_and_workspace() {
     let infos = db.list_workers_info(&states).unwrap();
     let get = |id: &str| infos.iter().find(|w| w.id == id).unwrap().clone();
 
-    let neon = get("neon9-linux-task");
+    let neon = get("neon9-alpha");
     assert_eq!(neon.model_kind.as_deref(), Some("neon"));
     assert_eq!(neon.effort.as_deref(), Some("high"));
-    assert_eq!(neon.worktree_id.as_deref(), Some("vengeance:/data/dv/t9"));
+    assert_eq!(neon.worktree_id.as_deref(), Some("buildbox:/srv/dv/t9"));
     assert_eq!(neon.lease_role.as_deref(), Some("active"));
 
-    let claude = get("linux9-task");
+    let claude = get("worker9-alpha");
     assert_eq!(claude.model_kind.as_deref(), Some("opus"));
     assert_eq!(claude.effort.as_deref(), Some("xhigh"));
-    assert_eq!(claude.worktree_id.as_deref(), Some("vengeance:/data/dv/t9"));
+    assert_eq!(claude.worktree_id.as_deref(), Some("buildbox:/srv/dv/t9"));
     assert_eq!(claude.lease_role.as_deref(), Some("standby"));
 
-    let orc = get("orc9-linux-task");
+    let orc = get("orc9-alpha");
     assert_eq!(orc.model_kind.as_deref(), Some("opus"));
     assert_eq!(orc.effort.as_deref(), Some("medium"));
     assert_eq!(orc.worktree_id, None);
@@ -605,8 +605,8 @@ async fn worker_info_reports_model_effort_and_workspace() {
 async fn notice_to_coordinators_reaches_coordinator_tagged_seats_only() {
     let (db, _notify, handler, ctx) = make_env();
     for (id, tags) in [
-        ("orc8-linux-task", json!(["coordinator"])),
-        ("linux8-task", json!(["claude"])),
+        ("orc8-alpha", json!(["coordinator"])),
+        ("worker8-alpha", json!(["claude"])),
     ] {
         handler
             .call_tool("connect", json!({ "worker_id": id, "tags": tags }), &ctx)
@@ -622,7 +622,7 @@ async fn notice_to_coordinators_reaches_coordinator_tagged_seats_only() {
         )
         .unwrap();
     let to: Vec<&str> = sent.iter().map(|(_, w)| w.as_str()).collect();
-    assert_eq!(to, vec!["orc8-linux-task"]);
+    assert_eq!(to, vec!["orc8-alpha"]);
 }
 
 /// The notices a seat's wait would see: `notice` worker events addressed to it.
@@ -647,7 +647,7 @@ fn notices_for(db: &Database, seat: &str) -> Vec<String> {
 async fn held_notice_waits_for_working_seat_and_goes_once() {
     let (db, _notify, handler, ctx) = make_env();
     handler
-        .call_tool("connect", json!({ "worker_id": "linux8-task" }), &ctx)
+        .call_tool("connect", json!({ "worker_id": "worker8-alpha" }), &ctx)
         .await
         .unwrap();
     handler
@@ -657,7 +657,7 @@ async fn held_notice_waits_for_working_seat_and_goes_once() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "linux8-task", "task": "t-h1", "status": "working" }),
+            json!({ "worker_id": "worker8-alpha", "task": "t-h1", "status": "working" }),
             &ctx,
         )
         .await
@@ -665,7 +665,7 @@ async fn held_notice_waits_for_working_seat_and_goes_once() {
 
     let (sent, held) = db
         .post_notice_held(
-            &["linux8-task".to_string()],
+            &["worker8-alpha".to_string()],
             &[],
             "orc8",
             "read note: pass",
@@ -676,16 +676,16 @@ async fn held_notice_waits_for_working_seat_and_goes_once() {
         sent.is_empty(),
         "a held notice is not sent to a working seat"
     );
-    assert_eq!(held, vec!["linux8-task"]);
+    assert_eq!(held, vec!["worker8-alpha"]);
     assert!(
-        notices_for(&db, "linux8-task").is_empty(),
+        notices_for(&db, "worker8-alpha").is_empty(),
         "its wait sees nothing yet"
     );
 
     let r = jv(handler
         .call_tool(
             "update",
-            json!({ "worker_id": "linux8-task", "task": "t-h1", "status": "completed" }),
+            json!({ "worker_id": "worker8-alpha", "task": "t-h1", "status": "completed" }),
             &ctx,
         )
         .await
@@ -697,7 +697,7 @@ async fn held_notice_waits_for_working_seat_and_goes_once() {
     );
     assert_eq!(r["notices"][0]["from"], "orc8");
     assert_eq!(
-        notices_for(&db, "linux8-task"),
+        notices_for(&db, "worker8-alpha"),
         vec!["read note: pass"],
         "its wait sees it once"
     );
@@ -706,21 +706,21 @@ async fn held_notice_waits_for_working_seat_and_goes_once() {
     let c = jv(handler
         .call_tool(
             "connect",
-            json!({ "worker_id": "linux8-task", "force": true }),
+            json!({ "worker_id": "worker8-alpha", "force": true }),
             &ctx,
         )
         .await
         .unwrap());
     assert!(c.get("notices").is_none(), "no second delivery: {}", c);
-    assert!(db.release_held_notices("linux8-task").unwrap().is_empty());
-    assert_eq!(notices_for(&db, "linux8-task").len(), 1);
+    assert!(db.release_held_notices("worker8-alpha").unwrap().is_empty());
+    assert_eq!(notices_for(&db, "worker8-alpha").len(), 1);
 }
 
 /// H1: without hold a notice to a working seat goes at once, as before; with hold an idle seat gets it at once.
 #[tokio::test]
 async fn unheld_notice_to_working_seat_goes_at_once() {
     let (db, _notify, handler, ctx) = make_env();
-    for id in ["linux8-task", "linux9-task"] {
+    for id in ["worker8-alpha", "worker9-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -733,31 +733,31 @@ async fn unheld_notice_to_working_seat_goes_at_once() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "linux8-task", "task": "t-h1b", "status": "working" }),
+            json!({ "worker_id": "worker8-alpha", "task": "t-h1b", "status": "working" }),
             &ctx,
         )
         .await
         .unwrap();
 
     let sent = db
-        .post_notice(&["linux8-task".to_string()], &[], "orc8", "now")
+        .post_notice(&["worker8-alpha".to_string()], &[], "orc8", "now")
         .unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(notices_for(&db, "linux8-task"), vec!["now"]);
+    assert_eq!(notices_for(&db, "worker8-alpha"), vec!["now"]);
 
     let (sent, held) = db
-        .post_notice_held(&["linux9-task".to_string()], &[], "orc8", "idle", true)
+        .post_notice_held(&["worker9-alpha".to_string()], &[], "orc8", "idle", true)
         .unwrap();
     assert_eq!(sent.len(), 1, "an idle seat gets a held notice at once");
     assert!(held.is_empty());
-    assert_eq!(notices_for(&db, "linux9-task"), vec!["idle"]);
+    assert_eq!(notices_for(&db, "worker9-alpha"), vec!["idle"]);
 }
 
 /// H1: a seat dealt a task holds it; if the task is taken off it, its next connect delivers the held notice.
 #[tokio::test]
 async fn held_notice_delivered_on_connect() {
     let (db, _notify, handler, ctx) = make_env();
-    for id in ["orc8", "linux8-task"] {
+    for id in ["orc8", "worker8-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -770,21 +770,21 @@ async fn held_notice_delivered_on_connect() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "orc8", "task": "t-h1c", "assignee": "linux8-task" }),
+            json!({ "worker_id": "orc8", "task": "t-h1c", "assignee": "worker8-alpha" }),
             &ctx,
         )
         .await
         .unwrap();
     let (_, held) = db
-        .post_notice_held(&["linux8-task".to_string()], &[], "orc8", "later", true)
+        .post_notice_held(&["worker8-alpha".to_string()], &[], "orc8", "later", true)
         .unwrap();
-    assert_eq!(held, vec!["linux8-task"], "an assigned seat holds a task");
+    assert_eq!(held, vec!["worker8-alpha"], "an assigned seat holds a task");
 
     // Still dealt: connect does not deliver.
     let c = jv(handler
         .call_tool(
             "connect",
-            json!({ "worker_id": "linux8-task", "force": true }),
+            json!({ "worker_id": "worker8-alpha", "force": true }),
             &ctx,
         )
         .await
@@ -803,13 +803,13 @@ async fn held_notice_delivered_on_connect() {
     let c = jv(handler
         .call_tool(
             "connect",
-            json!({ "worker_id": "linux8-task", "force": true }),
+            json!({ "worker_id": "worker8-alpha", "force": true }),
             &ctx,
         )
         .await
         .unwrap());
     assert_eq!(c["notices"][0]["text"], "later", "{}", c);
-    assert_eq!(notices_for(&db, "linux8-task"), vec!["later"]);
+    assert_eq!(notices_for(&db, "worker8-alpha"), vec!["later"]);
 }
 
 /// Q2: a queue of tasks dealt to one seat starts in order - a dealt task is refused while its blocker is open, and
@@ -817,7 +817,7 @@ async fn held_notice_delivered_on_connect() {
 #[tokio::test]
 async fn dealt_queue_respects_blocks_and_names_next() {
     let (db, _notify, handler, ctx) = make_env();
-    for id in ["orc8", "linux8-task"] {
+    for id in ["orc8", "worker8-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -842,7 +842,7 @@ async fn dealt_queue_respects_blocks_and_names_next() {
         handler
             .call_tool(
                 "update",
-                json!({ "worker_id": "orc8", "task": id, "assignee": "linux8-task", "force": force }),
+                json!({ "worker_id": "orc8", "task": id, "assignee": "worker8-alpha", "force": force }),
                 &ctx,
             )
             .await
@@ -856,7 +856,7 @@ async fn dealt_queue_respects_blocks_and_names_next() {
             handler
                 .call_tool(
                     "update",
-                    json!({ "worker_id": "linux8-task", "task": id, "status": "working" }),
+                    json!({ "worker_id": "worker8-alpha", "task": id, "status": "working" }),
                     &ctx,
                 )
                 .await
@@ -874,14 +874,14 @@ async fn dealt_queue_respects_blocks_and_names_next() {
     let r = jv(handler
         .call_tool(
             "update",
-            json!({ "worker_id": "linux8-task", "task": "q-a", "status": "completed" }),
+            json!({ "worker_id": "worker8-alpha", "task": "q-a", "status": "completed" }),
             &ctx,
         )
         .await
         .unwrap());
     assert_eq!(r["next"]["id"], "q-b", "{}", r);
     // The seat that finished A is told in the reply, not by a notice.
-    assert!(notices_for(&db, "linux8-task").is_empty());
+    assert!(notices_for(&db, "worker8-alpha").is_empty());
 
     start("q-b").await.unwrap();
     assert!(start("q-c").await.is_err(), "C waits on B");
@@ -891,7 +891,7 @@ async fn dealt_queue_respects_blocks_and_names_next() {
 #[tokio::test]
 async fn freed_dealt_task_wakes_its_seat() {
     let (db, _notify, handler, ctx) = make_env();
-    for id in ["orc8", "linux8-task", "linux9-task"] {
+    for id in ["orc8", "worker8-alpha", "worker9-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -912,7 +912,7 @@ async fn freed_dealt_task_wakes_its_seat() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "orc8", "task": "f-t", "assignee": "linux8-task", "force": true }),
+            json!({ "worker_id": "orc8", "task": "f-t", "assignee": "worker8-alpha", "force": true }),
             &ctx,
         )
         .await
@@ -921,16 +921,16 @@ async fn freed_dealt_task_wakes_its_seat() {
         handler
             .call_tool(
                 "update",
-                json!({ "worker_id": "linux9-task", "task": "f-x", "status": status }),
+                json!({ "worker_id": "worker9-alpha", "task": "f-x", "status": status }),
                 &ctx,
             )
             .await
             .unwrap();
     }
-    let n = notices_for(&db, "linux8-task");
+    let n = notices_for(&db, "worker8-alpha");
     assert_eq!(n.len(), 1, "{:?}", n);
     assert!(n[0].starts_with("next: f-t is free to start"), "{:?}", n);
-    assert!(notices_for(&db, "linux9-task").is_empty());
+    assert!(notices_for(&db, "worker9-alpha").is_empty());
 }
 
 /// list_tasks with several statuses lists every one of them, not just the first ( 2026-12-18: an assigned task
@@ -938,7 +938,7 @@ async fn freed_dealt_task_wakes_its_seat() {
 #[tokio::test]
 async fn list_tasks_with_several_statuses_lists_all() {
     let (_db, _notify, handler, ctx) = make_env();
-    for id in ["orc8", "linux8-task"] {
+    for id in ["orc8", "worker8-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -953,7 +953,7 @@ async fn list_tasks_with_several_statuses_lists_all() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "orc8", "task": "s-assigned", "assignee": "linux8-task" }),
+            json!({ "worker_id": "orc8", "task": "s-assigned", "assignee": "worker8-alpha" }),
             &ctx,
         )
         .await
@@ -989,8 +989,8 @@ async fn finding_filed_regraded_and_charted() {
     let r = jv(handler
         .call_tool(
             "create",
-            json!({ "id": "F1", "title": "Writer drops priceDiscount", "worker_id": "carbon1-linux-invalid",
-                    "grade": { "project": "invalid", "class": "soon", "set": "carbon", "effort": "medium",
+            json!({ "id": "F1", "title": "Parser drops a field", "worker_id": "carbon1-alpha",
+                    "grade": { "project": "alpha", "class": "soon", "set": "carbon", "effort": "medium",
                                "estimate_ms": 1_800_000, "sanitizer": "asan" } }),
             &ctx,
         )
@@ -1000,7 +1000,7 @@ async fn finding_filed_regraded_and_charted() {
     handler
         .call_tool(
             "create",
-            json!({ "id": "F2", "title": "Pente UI nit", "grade": { "project": "pente_ui", "class": "nit" } }),
+            json!({ "id": "F2", "title": "Beta UI nit", "grade": { "project": "beta_ui", "class": "nit" } }),
             &ctx,
         )
         .await
@@ -1011,7 +1011,7 @@ async fn finding_filed_regraded_and_charted() {
         .call_tool(
             "grade",
             json!({ "worker_id": "orc8", "task": "F1", "class": "release", "set": "opus/neon",
-                    "reason": "David: it ships wrong invoices", "waits_on": "David" }),
+                    "reason": "owner: it ships wrong output", "waits_on": "owner" }),
             &ctx,
         )
         .await
@@ -1025,26 +1025,26 @@ async fn finding_filed_regraded_and_charted() {
     let h = db.grade_history("F1").unwrap();
     assert_eq!(h.len(), 2);
     assert_eq!(h[0].class.as_deref(), Some("soon"));
-    assert_eq!(h[0].graded_by, "carbon1-linux-invalid");
+    assert_eq!(h[0].graded_by, "carbon1-alpha");
 
     let chart = text_of(
         handler
-            .call_tool("findings", json!({ "project": "invalid" }), &ctx)
+            .call_tool("findings", json!({ "project": "alpha" }), &ctx)
             .await
             .unwrap(),
     );
-    assert!(chart.contains("| F1 | Writer drops priceDiscount | release | Opus / Neon | medium | 30m | asan | pending | David |"), "{}", chart);
+    assert!(chart.contains("| F1 | Parser drops a field | release | Opus / Neon | medium | 30m | asan | pending | owner |"), "{}", chart);
     assert!(!chart.contains("F2"), "{}", chart);
     assert!(chart.contains("Opus / Neon: 1 medium"), "{}", chart);
 
     // A project lists its sub-projects; a class filter narrows.
-    let pente = text_of(
+    let beta = text_of(
         handler
-            .call_tool("findings", json!({ "project": "pente" }), &ctx)
+            .call_tool("findings", json!({ "project": "beta" }), &ctx)
             .await
             .unwrap(),
     );
-    assert!(pente.contains("F2"), "{}", pente);
+    assert!(beta.contains("F2"), "{}", beta);
     let nits = text_of(
         handler
             .call_tool("findings", json!({ "class": "nit" }), &ctx)
@@ -1084,7 +1084,7 @@ async fn dealing_off_grade_warns() {
     for (id, model, effort) in [
         ("orc8", "opus", "medium"),
         ("carbon1-x", "carbon", "low"),
-        ("linux8-task", "opus", "high"),
+        ("worker8-alpha", "opus", "high"),
     ] {
         handler
             .call_tool(
@@ -1129,7 +1129,7 @@ async fn dealing_off_grade_warns() {
     let r = jv(handler
         .call_tool(
             "update",
-            json!({ "worker_id": "orc8", "task": "G-b", "assignee": "linux8-task" }),
+            json!({ "worker_id": "orc8", "task": "G-b", "assignee": "worker8-alpha" }),
             &ctx,
         )
         .await
@@ -1142,7 +1142,7 @@ async fn dealing_off_grade_warns() {
 async fn findings_never_deleted_closed_by_date_and_reopened() {
     let (db, _notify, handler, ctx) = make_env();
     handler
-        .call_tool("connect", json!({ "worker_id": "linux8-task" }), &ctx)
+        .call_tool("connect", json!({ "worker_id": "worker8-alpha" }), &ctx)
         .await
         .unwrap();
     handler
@@ -1162,7 +1162,7 @@ async fn findings_never_deleted_closed_by_date_and_reopened() {
         let err = handler
             .call_tool(
                 "delete",
-                json!({ "worker_id": "linux8-task", "task": task, "cascade": cascade, "force": true, "obliterate": true }),
+                json!({ "worker_id": "worker8-alpha", "task": task, "cascade": cascade, "force": true, "obliterate": true }),
                 &ctx,
             )
             .await
@@ -1175,7 +1175,7 @@ async fn findings_never_deleted_closed_by_date_and_reopened() {
         handler
             .call_tool(
                 "update",
-                json!({ "worker_id": "linux8-task", "task": "D1", "status": status }),
+                json!({ "worker_id": "worker8-alpha", "task": "D1", "status": status }),
                 &ctx,
             )
             .await
@@ -1219,7 +1219,7 @@ async fn findings_never_deleted_closed_by_date_and_reopened() {
     handler
         .call_tool(
             "update",
-            json!({ "worker_id": "linux8-task", "task": "D1", "status": "pending", "reason": "regressed" }),
+            json!({ "worker_id": "worker8-alpha", "task": "D1", "status": "pending", "reason": "regressed" }),
             &ctx,
         )
         .await
@@ -1237,7 +1237,7 @@ async fn findings_never_deleted_closed_by_date_and_reopened() {
 #[tokio::test]
 async fn scheduled_notice_goes_once_at_its_time() {
     let (db, _notify, handler, ctx) = make_env();
-    for id in ["orc8", "linux-invalid"] {
+    for id in ["orc8", "orc-alpha"] {
         handler
             .call_tool("connect", json!({ "worker_id": id }), &ctx)
             .await
@@ -1246,7 +1246,7 @@ async fn scheduled_notice_goes_once_at_its_time() {
     let r = jv(handler
         .call_tool(
             "schedule_notice",
-            json!({ "worker_id": "orc8", "to": "linux-invalid", "text": "03:00: start the ASan run", "at": "+90m" }),
+            json!({ "worker_id": "orc8", "to": "orc-alpha", "text": "03:00: start the ASan run", "at": "+90m" }),
             &ctx,
         )
         .await
@@ -1257,24 +1257,24 @@ async fn scheduled_notice_goes_once_at_its_time() {
 
     // Not yet due: nothing goes out.
     assert!(db.fire_due_notices(due - 1).unwrap().is_empty());
-    assert!(notices_for(&db, "linux-invalid").is_empty());
+    assert!(notices_for(&db, "orc-alpha").is_empty());
 
     // Due: it goes once, from the seat that scheduled it.
     let fired = db.fire_due_notices(due + 1).unwrap();
     assert_eq!(fired.len(), 1);
-    assert_eq!(fired[0].sent_to, vec!["linux-invalid"]);
+    assert_eq!(fired[0].sent_to, vec!["orc-alpha"]);
     assert!(!fired[0].late);
     assert_eq!(
-        notices_for(&db, "linux-invalid"),
+        notices_for(&db, "orc-alpha"),
         vec!["03:00: start the ASan run"]
     );
     assert!(db.fire_due_notices(due + 60_000).unwrap().is_empty());
-    assert_eq!(notices_for(&db, "linux-invalid").len(), 1);
+    assert_eq!(notices_for(&db, "orc-alpha").len(), 1);
 
     let n = db.get_scheduled_notice(id).unwrap().unwrap();
     assert_eq!(n.status, "sent");
     assert_eq!(n.sent_count, 1);
-    assert_eq!(n.last_sent_to, Some(vec!["linux-invalid".to_string()]));
+    assert_eq!(n.last_sent_to, Some(vec!["orc-alpha".to_string()]));
 
     // It is listed with all=true only; it cannot be cancelled once sent.
     let l = jv(handler
@@ -1296,11 +1296,11 @@ async fn scheduled_notice_goes_once_at_its_time() {
 async fn scheduled_notice_daily_cancel_and_late() {
     let (db, _notify, handler, ctx) = make_env();
     handler
-        .call_tool("connect", json!({ "worker_id": "linux-invalid" }), &ctx)
+        .call_tool("connect", json!({ "worker_id": "orc-alpha" }), &ctx)
         .await
         .unwrap();
     let t0 = 1_800_000_000_000_i64;
-    let to = vec!["linux-invalid".to_string()];
+    let to = vec!["orc-alpha".to_string()];
 
     let daily = db
         .schedule_notice(&to, &[], "orc8", "nightly", false, t0, Some("daily"))
@@ -1318,7 +1318,7 @@ async fn scheduled_notice_daily_cancel_and_late() {
     );
     db.cancel_scheduled_notice(daily.id).unwrap();
     assert!(db.fire_due_notices(d.due_at + 1000).unwrap().is_empty());
-    assert_eq!(notices_for(&db, "linux-invalid"), vec!["nightly"]);
+    assert_eq!(notices_for(&db, "orc-alpha"), vec!["nightly"]);
 
     let late = db
         .schedule_notice(&to, &[], "orc8", "wake", false, t0, None)
@@ -1327,7 +1327,7 @@ async fn scheduled_notice_daily_cancel_and_late() {
     assert_eq!(fired.len(), 1);
     assert_eq!(fired[0].id, late.id);
     assert!(fired[0].late);
-    let texts = notices_for(&db, "linux-invalid");
+    let texts = notices_for(&db, "orc-alpha");
     assert!(
         texts[1].starts_with("wake ( due ")
             && texts[1].ends_with("sent late: the server was down )"),
@@ -1339,7 +1339,7 @@ async fn scheduled_notice_daily_cancel_and_late() {
     let err = handler
         .call_tool(
             "schedule_notice",
-            json!({ "worker_id": "orc8", "to": "linux-invalid", "text": "x", "at": "2020-01-01 03:00" }),
+            json!({ "worker_id": "orc8", "to": "orc-alpha", "text": "x", "at": "2020-01-01 03:00" }),
             &ctx,
         )
         .await;
@@ -1349,7 +1349,7 @@ async fn scheduled_notice_daily_cancel_and_late() {
     );
 }
 
-/// F1: David's dashboard edits pin each edited field and record history graded_by "david"; a session's grade leaves
+/// F1: the owner's dashboard edits pin each edited field and record history graded_by "owner"; a session's grade leaves
 /// pinned fields unchanged and names them while applying unpinned fields; unpinning lets sessions grade again.
 #[tokio::test]
 async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
@@ -1360,9 +1360,9 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
             json!({
                 "id": "FP1",
                 "title": "Pin test finding",
-                "worker_id": "carbon1-linux-invalid",
+                "worker_id": "carbon1-alpha",
                 "grade": {
-                    "project": "invalid",
+                    "project": "alpha",
                     "class": "soon",
                     "set": "opus/neon",
                     "effort": "medium",
@@ -1375,11 +1375,11 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
         .unwrap();
 
     // Dashboard edit sets class -> release and clears sanitizer -> "" (not set); both pin independently,
-    // and a grading history row graded_by "david" is recorded.
+    // and a grading history row graded_by "owner" is recorded.
     let edited = db
         .grade_task_from_dashboard(
             "FP1",
-            "david",
+            "owner",
             &task_graph_mcp::db::grades::GradeInput {
                 class: Some("release".into()),
                 sanitizer: Some(String::new()),
@@ -1392,12 +1392,12 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     assert_eq!(edited.grade.sanitizer, None);
     assert_eq!(edited.grade.grade_set.as_deref(), Some("opus/neon"));
     assert_eq!(edited.grade.effort.as_deref(), Some("medium"));
-    assert_eq!(edited.grade.graded_by, "david");
+    assert_eq!(edited.grade.graded_by, "owner");
     assert_eq!(edited.pinned, vec!["class", "sanitizer"]);
 
     let history = db.grade_history("FP1").unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!(history[1].graded_by, "david");
+    assert_eq!(history[1].graded_by, "owner");
     assert_eq!(history[1].class.as_deref(), Some("release"));
     assert_eq!(history[1].sanitizer, None);
 
@@ -1405,7 +1405,7 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     let listed = jv(handler
         .call_tool(
             "findings",
-            json!({ "project": "invalid", "format": "json" }),
+            json!({ "project": "alpha", "format": "json" }),
             &ctx,
         )
         .await
@@ -1442,11 +1442,11 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     assert_eq!(pinned_notes.len(), 2, "{}", res);
     assert_eq!(
         pinned_notes[0],
-        "class pinned by David ( release ), not changed"
+        "class pinned by the owner ( release ), not changed"
     );
     assert_eq!(
         pinned_notes[1],
-        "sanitizer pinned by David ( - ), not changed"
+        "sanitizer pinned by the owner ( - ), not changed"
     );
     let history_after_partial = db.grade_history("FP1").unwrap();
     assert_eq!(history_after_partial.len(), 3);
@@ -1463,7 +1463,7 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     assert_eq!(blocked["graded"]["class"], "release", "{}", blocked);
     assert_eq!(
         blocked["pinned"],
-        json!(["class pinned by David ( release ), not changed"])
+        json!(["class pinned by the owner ( release ), not changed"])
     );
     assert_eq!(db.grade_history("FP1").unwrap().len(), 3);
 
@@ -1481,7 +1481,7 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     // Unpinning `class` from the dashboard releases only `class`; sessions can change `class` again,
     // while `sanitizer` stays pinned.
     let unpinned = db
-        .grade_task_from_dashboard("FP1", "david", &Default::default(), &["class".to_string()])
+        .grade_task_from_dashboard("FP1", "owner", &Default::default(), &["class".to_string()])
         .unwrap();
     assert_eq!(unpinned.pinned, vec!["sanitizer"]);
 
@@ -1506,14 +1506,14 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
     );
     assert_eq!(
         after_unpin["pinned"],
-        json!(["sanitizer pinned by David ( - ), not changed"])
+        json!(["sanitizer pinned by the owner ( - ), not changed"])
     );
 
     // Invalid grade values and unknown pin fields are rejected.
     assert!(
         db.grade_task_from_dashboard(
             "FP1",
-            "david",
+            "owner",
             &task_graph_mcp::db::grades::GradeInput {
                 class: Some("urgent".into()),
                 ..Default::default()
@@ -1523,7 +1523,7 @@ async fn finding_pins_stick_for_sessions_and_release_on_unpin() {
         .is_err()
     );
     assert!(
-        db.grade_task_from_dashboard("FP1", "david", &Default::default(), &["project".into()])
+        db.grade_task_from_dashboard("FP1", "owner", &Default::default(), &["project".into()])
             .is_err()
     );
 }
@@ -1541,7 +1541,7 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
             json!({
                 "id": "FD-BAD",
                 "title": "Bad dashed project",
-                "grade": { "project": "invalid-docket", "class": "soon" }
+                "grade": { "project": "alpha-docket", "class": "soon" }
             }),
             &ctx,
         )
@@ -1549,7 +1549,7 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
         .expect_err("dashed project must be refused");
     assert_eq!(
         err.to_string(),
-        "project 'invalid-docket' has a dash; join a part with an underscore: invalid_docket"
+        "project 'alpha-docket' has a dash; join a part with an underscore: alpha_docket"
     );
     assert!(db.get_task("FD-BAD").unwrap().is_none());
 
@@ -1559,8 +1559,8 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
             "create",
             json!({
                 "id": "FD-BASE",
-                "title": "Base invalid finding",
-                "grade": { "project": "invalid", "class": "release" }
+                "title": "Base alpha finding",
+                "grade": { "project": "alpha", "class": "release" }
             }),
             &ctx,
         )
@@ -1572,7 +1572,7 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
             json!({
                 "id": "FD-SUB",
                 "title": "Docket finding",
-                "grade": { "project": "invalid_docket", "class": "soon" }
+                "grade": { "project": "alpha_docket", "class": "soon" }
             }),
             &ctx,
         )
@@ -1583,24 +1583,23 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
     let err = handler
         .call_tool(
             "grade",
-            json!({ "worker_id": "orc8", "task": "FD-BASE", "project": "invalid-ios" }),
+            json!({ "worker_id": "orc8", "task": "FD-BASE", "project": "alpha-ios" }),
             &ctx,
         )
         .await
         .expect_err("grade must refuse dashed project");
     assert!(
-        err.to_string().contains(
-            "project 'invalid-ios' has a dash; join a part with an underscore: invalid_ios"
-        ),
+        err.to_string()
+            .contains("project 'alpha-ios' has a dash; join a part with an underscore: alpha_ios"),
         "{}",
         err
     );
     let err = db
         .grade_task_from_dashboard(
             "FD-BASE",
-            "david",
+            "owner",
             &task_graph_mcp::db::grades::GradeInput {
-                project: Some("invalid-docket".into()),
+                project: Some("alpha-docket".into()),
                 ..Default::default()
             },
             &[],
@@ -1608,7 +1607,7 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
         .expect_err("dashboard grade must refuse dashed project");
     assert!(
         err.to_string().contains(
-            "project 'invalid-docket' has a dash; join a part with an underscore: invalid_docket"
+            "project 'alpha-docket' has a dash; join a part with an underscore: alpha_docket"
         ),
         "{}",
         err
@@ -1627,23 +1626,23 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
         let now = task_graph_mcp::db::now_ms();
         conn.execute(
             "INSERT INTO task_grades (task_id, project, class, graded_by, graded_at)
-             VALUES ('FD-LEGACY', 'invalid-ios-v1', 'nit', 'reader', ?1)",
+             VALUES ('FD-LEGACY', 'alpha-ios-v1', 'nit', 'reader', ?1)",
             rusqlite::params![now - 1000],
         )?;
         conn.execute(
             "INSERT INTO task_grades (task_id, project, class, graded_by, graded_at)
-             VALUES ('FD-LEGACY', 'invalid-docket', 'soon', 'orc', ?1)",
+             VALUES ('FD-LEGACY', 'alpha-docket', 'soon', 'orc', ?1)",
             rusqlite::params![now],
         )?;
         Ok(())
     })
     .unwrap();
 
-    // findings(project="invalid") lists invalid and invalid_docket, NOT the dashed row.
+    // findings(project="alpha") lists alpha and alpha_docket, NOT the dashed row.
     let listed = jv(handler
         .call_tool(
             "findings",
-            json!({ "project": "invalid", "format": "json" }),
+            json!({ "project": "alpha", "format": "json" }),
             &ctx,
         )
         .await
@@ -1679,14 +1678,14 @@ async fn project_parts_require_underscore_and_v017_rewrites_dashes() {
 
     let hist = db.grade_history("FD-LEGACY").unwrap();
     assert_eq!(hist.len(), 2);
-    assert_eq!(hist[0].project.as_deref(), Some("invalid_ios_v1"));
-    assert_eq!(hist[1].project.as_deref(), Some("invalid_docket"));
+    assert_eq!(hist[0].project.as_deref(), Some("alpha_ios_v1"));
+    assert_eq!(hist[1].project.as_deref(), Some("alpha_docket"));
 
-    // Now findings(project="invalid") includes the migrated row too.
+    // Now findings(project="alpha") includes the migrated row too.
     let after = jv(handler
         .call_tool(
             "findings",
-            json!({ "project": "invalid", "format": "json" }),
+            json!({ "project": "alpha", "format": "json" }),
             &ctx,
         )
         .await
@@ -1712,7 +1711,7 @@ async fn graceful_swap_reply_says_requested_not_switched() {
                 "bind_worktree",
                 json!({
                     "worker_id": wid,
-                    "worktree": "vengeance:/data/dv/q-slot",
+                    "worktree": "buildbox:/srv/dv/q-slot",
                     "pool": pool
                 }),
                 &ctx,
@@ -1726,7 +1725,7 @@ async fn graceful_swap_reply_says_requested_not_switched() {
         .call_tool(
             "swap_worktree",
             json!({
-                "worktree": "vengeance:/data/dv/q-slot",
+                "worktree": "buildbox:/srv/dv/q-slot",
                 "to_worker": "opus-q",
                 "force": false,
                 "reason": "quota"
@@ -1748,7 +1747,7 @@ async fn graceful_swap_reply_says_requested_not_switched() {
         .call_tool(
             "swap_worktree",
             json!({
-                "worktree": "vengeance:/data/dv/q-slot",
+                "worktree": "buildbox:/srv/dv/q-slot",
                 "to_worker": "opus-q",
                 "force": true,
                 "reason": "exhausted"
@@ -1814,7 +1813,7 @@ async fn notice_to_unregistered_seat_is_held_until_it_registers() {
     assert!(held.is_empty());
 }
 
-/// task-SEAT-QUESTION-1: a question on a seat's screen goes to its project's coordinators by notice and to David's
+/// task-SEAT-QUESTION-1: a question on a seat's screen goes to its project's coordinators by notice and to the owner's
 /// phone, with its link, once a question; again only when it shows another, or asks again after an answer.
 #[tokio::test]
 async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once() {

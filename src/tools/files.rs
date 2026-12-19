@@ -549,18 +549,18 @@ mod tests {
     #[test]
     fn test_cross_os_and_worktree_relative_normalization() {
         assert_eq!(
-            normalize_file_path_with_root("C:\\dv\\sdo1\\src\\lib.rs", Some("c:\\dv\\sdo1")),
+            normalize_file_path_with_root("C:\\dv\\alpha\\src\\lib.rs", Some("c:\\dv\\alpha")),
             "src/lib.rs"
         );
         assert_eq!(
             normalize_file_path_with_root(
-                "/Volumes/T7/dv/sdo1-w4/src/lib.rs",
-                Some("/Volumes/T7/dv/sdo1-w4/")
+                "/Volumes/ext/dv/alpha-w4/src/lib.rs",
+                Some("/Volumes/ext/dv/alpha-w4/")
             ),
             "src/lib.rs"
         );
         assert_eq!(
-            normalize_file_path_with_root("./src/../src/lib.rs", Some("/data/dv/sdo1")),
+            normalize_file_path_with_root("./src/../src/lib.rs", Some("/srv/dv/alpha")),
             "src/lib.rs"
         );
         assert_eq!(normalize_file_path("C:\\foo\\bar\\baz"), "C:/foo/bar/baz");

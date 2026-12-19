@@ -468,7 +468,7 @@ pub fn handoff_self(db: &Database, args: Value) -> Result<Value> {
         "id": h.id,
         "worker_id": h.worker_id,
         "replaced_pending": replaced,
-        "next": "The hand-off is stored. Tell David it is ready for /clear ( Claude Code ) or a new chat ( Gemini ). The next context gets it from the SessionStart hook, or from connect(worker_id, force=true)."
+        "next": "The hand-off is stored. Tell the user it is ready for /clear ( Claude Code ) or a new chat ( Gemini ). The next context gets it from the SessionStart hook, or from connect(worker_id, force=true)."
     }))
 }
 
@@ -809,7 +809,7 @@ pub fn valid_remote_url(u: &str) -> bool {
         })
 }
 
-/// Set or clear a seat's Remote Control link after connect ( David, 2026-12-18 ).
+/// Set or clear a seat's Remote Control link after connect.
 pub fn set_remote_url(db: &Database, args: Value) -> Result<Value> {
     let worker_id =
         get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;

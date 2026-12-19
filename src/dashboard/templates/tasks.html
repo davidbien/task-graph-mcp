@@ -670,7 +670,7 @@
     </div>
 
     <script>
-        // An empty search is no filter: the whole list ( David, 2026-12-18 ), with the search's status if one is set.
+        // An empty search is no filter: the whole list, with the search's status if one is set.
         function searchOrList(event) {
             if (document.getElementById('search-query').value.trim() !== '') return true;
             event.preventDefault();

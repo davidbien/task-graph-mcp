@@ -1,8 +1,8 @@
 //! The quota settings page's file ( `settings.json` in the quota poller's state directory ).
 //!
-//! A port of `quota_common.clean_settings` / `load_settings` / `save_settings` in ai_memory/quota: the same
-//! checks field for field, and the same file ( `json.dumps(indent=1, sort_keys=True)` plus a newline ), so a file
-//! written by ai-monitor-web's /settings reads the same here, and one written here reads the same there.
+//! A port of `clean_settings` / `load_settings` / `save_settings` in quota/quota_common.py: the same checks field
+//! for field, and the same file ( `json.dumps(indent=1, sort_keys=True)` plus a newline ), so a file written by the
+//! poller's tools reads the same here, and one written here reads the same there.
 
 use serde_json::{Map, Value, json};
 use std::path::Path;

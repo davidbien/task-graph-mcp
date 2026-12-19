@@ -221,7 +221,7 @@
         return el;
     }
 
-    // The page's order ( David, 2026-12-17 ): Antigravity's Claude and GPT, the smallest quota, last.
+    // The page's order: Antigravity's Claude and GPT, the smallest quota, last.
     const ORDER = ["claude", "antigravity_gemini", "antigravity_claude_gpt"];
     const byOrder = (a, b) => ((ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99)) || a.localeCompare(b);
     // Which pools are folded, kept in this browser.

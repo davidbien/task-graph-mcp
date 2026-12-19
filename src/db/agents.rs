@@ -1551,7 +1551,7 @@ impl Database {
     }
 }
 
-/// Whether a seat belongs to a project: named `<project>` or ending `-<project>` ( orc-linux-task is `task`'s ) ( P1 ).
+/// Whether a seat belongs to a project: named `<project>` or ending `-<project>` ( orc-alpha is `alpha`'s ) ( P1 ).
 pub fn seat_in_project(seat: &str, project: &str) -> bool {
     seat == project || seat.ends_with(&format!("-{}", project))
 }

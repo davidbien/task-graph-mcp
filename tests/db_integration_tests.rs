@@ -9518,7 +9518,7 @@ mod update_prompts_param_tests {
     }
 
     /// A task is never dealt to a seat that is down ( no heartbeat for 5 minutes ): the update is refused
-    /// and the task stays as it was ( David, 2026-12-18 ).
+    /// and the task stays as it was.
     #[test]
     fn update_refuses_assignee_that_is_down() {
         let (db, worker_id, task_id) = setup_worker_and_task();
@@ -9626,16 +9626,16 @@ mod update_prompts_param_tests {
         assert_eq!(done["status"], "completed");
     }
 
-    /// task-GATES-1: invalid's overlay. A fix goes working -> testing ( commit and report attached ), and leaves
+    /// task-GATES-1: a project overlay ( alpha ). A fix goes working -> testing ( commit and report attached ), and leaves
     /// testing for completed only when every gate/* has passed: its newest attachment begins `pass` or `n/a`.
     /// A failed run sends it back to pending, not held by the test gates.
     #[test]
-    fn invalid_overlay_testing_completes_only_when_test_gates_pass() {
+    fn project_overlay_testing_completes_only_when_test_gates_pass() {
         let (db, worker_id, task_id) = setup_worker_and_task();
         let config = default_app_config();
         let mut workflows = WorkflowsConfig::default();
         let overlay: WorkflowsConfig =
-            serde_yaml::from_str(include_str!("../task-graph/overlay-invalid.yaml"))
+            serde_yaml::from_str(include_str!("fixtures/overlay-alpha.yaml"))
                 .expect("overlay parses");
         workflows.apply_overlay(&overlay);
         let up = |args: serde_json::Value| {
@@ -9975,14 +9975,14 @@ mod gate_run_tests {
         (dir, a, b, c)
     }
 
-    /// The live config: invalid's overlay as a named overlay, as the server loads it.
-    fn config_with_invalid_overlay() -> AppConfig {
+    /// The live config: a project's overlay ( alpha ) as a named overlay, as the server loads it.
+    fn config_with_alpha_overlay() -> AppConfig {
         let overlay: WorkflowsConfig =
-            serde_yaml::from_str(include_str!("../task-graph/overlay-invalid.yaml")).unwrap();
+            serde_yaml::from_str(include_str!("fixtures/overlay-alpha.yaml")).unwrap();
         let mut workflows = WorkflowsConfig::default();
         workflows
             .named_overlays
-            .insert("invalid".into(), Arc::new(overlay));
+            .insert("alpha".into(), Arc::new(overlay));
         AppConfig::new(
             Arc::new(StatesConfig::default()),
             Arc::new(PhasesConfig::default()),
@@ -10050,8 +10050,8 @@ mod gate_run_tests {
     #[test]
     fn gate_run_records_covered_findings_and_completes_when_all_gates_pass() {
         let db = setup_db();
-        let config = config_with_invalid_overlay();
-        for seat in ["seat1-x-invalid", "coord-invalid"] {
+        let config = config_with_alpha_overlay();
+        for seat in ["worker1-alpha", "orc-alpha"] {
             db.register_worker(
                 Some(seat.into()),
                 vec![],
@@ -10065,9 +10065,9 @@ mod gate_run_tests {
         }
         let (dir, a, b, c) = repo();
         let repo_path = dir.path().to_str().unwrap();
-        let on_a = finding_in_testing(&db, &config, "seat1-x-invalid", "invalid", &a);
-        let on_c = finding_in_testing(&db, &config, "seat1-x-invalid", "invalid_ios", &c);
-        let other = finding_in_testing(&db, &config, "seat1-x-invalid", "pente", &a);
+        let on_a = finding_in_testing(&db, &config, "worker1-alpha", "alpha", &a);
+        let on_c = finding_in_testing(&db, &config, "worker1-alpha", "alpha_ios", &c);
+        let other = finding_in_testing(&db, &config, "worker1-alpha", "beta", &a);
         // The coordinator carries no overlay: the project's gates still hold.
         let wf = WorkflowsConfig::default();
         let run = |gate: &str, result: &str, note: &str| {
@@ -10075,7 +10075,7 @@ mod gate_run_tests {
                 &db,
                 &config,
                 &wf,
-                json!({ "worker_id": "coord-invalid", "project": "invalid", "gate": gate,
+                json!({ "worker_id": "orc-alpha", "project": "alpha", "gate": gate,
                         "commit": b, "result": result, "note": note, "repo": repo_path }),
             )
             .unwrap()
@@ -10105,7 +10105,7 @@ mod gate_run_tests {
             &db,
             &StatesConfig::default(),
             task_graph_mcp::format::OutputFormat::Json,
-            json!({ "project": "invalid", "format": "json" }),
+            json!({ "project": "alpha", "format": "json" }),
         )
         .unwrap();
         let rows = match chart {
@@ -10151,7 +10151,7 @@ mod gate_run_tests {
             &db,
             &config,
             &wf,
-            json!({ "worker_id": "coord-invalid", "project": "invalid", "gate": "ctest",
+            json!({ "worker_id": "orc-alpha", "project": "alpha", "gate": "ctest",
                     "commit": c, "result": "pass", "tasks": [on_c, on_a] }),
         )
         .unwrap();
@@ -10163,11 +10163,11 @@ mod gate_run_tests {
     #[test]
     fn gate_run_refuses_a_bad_commit_or_no_scope() {
         let db = setup_db();
-        let config = config_with_invalid_overlay();
+        let config = config_with_alpha_overlay();
         let wf = WorkflowsConfig::default();
         let call = |args: serde_json::Value| gates::gate_run(&db, &config, &wf, args);
         let base =
-            json!({ "worker_id": "c", "project": "invalid", "gate": "ctest", "result": "pass" });
+            json!({ "worker_id": "c", "project": "alpha", "gate": "ctest", "result": "pass" });
         let mut a = base.clone();
         a["commit"] = json!("HEAD; rm -rf /");
         a["tasks"] = json!(["x"]);

@@ -225,9 +225,7 @@ impl Database {
     /// Get active workers for dashboard display.
     /// Each worker's task in hand, as (task id, title, status): the working one first, else the newest
     /// assigned one; for every worker, fresh or stale ( the workers page lists them all ).
-    pub fn worker_active_tasks(
-        &self,
-    ) -> Result<HashMap<String, (String, Option<String>, String)>> {
+    pub fn worker_active_tasks(&self) -> Result<HashMap<String, (String, Option<String>, String)>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT worker_id, id, title, status FROM tasks

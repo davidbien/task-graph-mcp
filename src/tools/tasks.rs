@@ -956,7 +956,7 @@ pub fn update(opts: UpdateOptions<'_>, args: Value) -> Result<Value> {
     let cascade = get_bool(&args, "cascade").unwrap_or(false);
     let prompts_mode = get_string(&args, "prompts").unwrap_or_else(|| "all".to_string());
 
-    // A task is never dealt to a seat that is down ( David, 2026-12-18: after a reboot two dead seats were dealt
+    // A task is never dealt to a seat that is down ( after a reboot two dead seats were dealt
     // work nobody would start ). A seat kept registered as a tree's standby is not evicted, so its row stays;
     // its heartbeat says whether anything is listening. force=true parks the task on it anyway.
     if let Some(ref a) = assignee
@@ -1831,7 +1831,7 @@ pub fn delete(db: &Database, args: Value) -> Result<Value> {
     let obliterate = get_bool(&args, "obliterate").unwrap_or(false);
     let force = get_bool(&args, "force").unwrap_or(false);
 
-    // A finding is never deleted, soft or hard, whatever force says ( G1, David 2026-12-18 ): closed findings stay
+    // A finding is never deleted, soft or hard, whatever force says ( G1 ): closed findings stay
     // to gauge and reopen regressions. Cancel it instead.
     if let Some(graded) = db.any_graded(&task_id, cascade)? {
         return Err(anyhow::anyhow!(

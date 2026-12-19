@@ -156,7 +156,7 @@
     // A datetime-local value ( local time ) as qc.iso writes it: "2026-12-18T05:00:00Z".
     const isoOf = v => new Date(v).toISOString().replace(/\.\d{3}Z$/, "Z");
     let POOLS = [];
-    // The page's order ( David, 2026-12-17 ): Antigravity's Claude and GPT, the smallest quota, last.
+    // The page's order: Antigravity's Claude and GPT, the smallest quota, last.
     const ORDER = ["claude", "antigravity_gemini", "antigravity_claude_gpt"];
     const byOrder = (a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99);
     // Which pools are folded, kept in this browser.

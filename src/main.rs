@@ -1400,7 +1400,7 @@ async fn api_set_directive(
 enum SyncDirectivesPayload {
     /// Bare JSON array of directives.
     List(Vec<DirectiveInput>),
-    /// Full `ai_memory/quota/status.json` (or `{ "directives": [...] }`).
+    /// The quota poller's full `status.json` (or `{ "directives": [...] }`).
     Envelope { directives: Vec<DirectiveInput> },
 }
 
@@ -1584,7 +1584,7 @@ fn spawn_notice_scheduler(server: TaskGraphServer) {
 const QUESTION_WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Watch the seats' tmux screens on this machine for a client's question ( a permission prompt, a multiple-choice
-/// question ): tell the seat's coordinators by notice and David by ntfy ( `TASK_GRAPH_NTFY_URL` ), with its Remote
+/// question ): tell the seat's coordinators by notice and the owner by ntfy ( `TASK_GRAPH_NTFY_URL` ), with its Remote
 /// Control link, once a question ( task-SEAT-QUESTION-1 ).
 fn spawn_question_watch(server: TaskGraphServer) {
     let shutdown = server.shutdown_token.clone();
@@ -2893,7 +2893,7 @@ mod http_tests {
             "POST",
             "/api/worktrees",
             auth,
-            r#"{"worker_id":"gem-1","worktree":"vengeance:/data/dv/slot1","pool":"antigravity_gemini"}"#,
+            r#"{"worker_id":"gem-1","worktree":"buildbox:/srv/dv/slot1","pool":"antigravity_gemini"}"#,
         )
         .await;
         assert_eq!(st, 200);
@@ -2902,7 +2902,7 @@ mod http_tests {
             "POST",
             "/api/worktrees",
             auth,
-            r#"{"worker_id":"opus-1","worktree":"vengeance:/data/dv/slot1","pool":"claude"}"#,
+            r#"{"worker_id":"opus-1","worktree":"buildbox:/srv/dv/slot1","pool":"claude"}"#,
         )
         .await;
         assert_eq!(st, 200);
@@ -2975,7 +2975,7 @@ mod http_tests {
             "POST",
             "/api/worktrees/swap",
             auth,
-            r#"{"worktree":"vengeance:/data/dv/slot1","to_pool":"claude","reason":"swap test"}"#,
+            r#"{"worktree":"buildbox:/srv/dv/slot1","to_pool":"claude","reason":"swap test"}"#,
         )
         .await;
         assert_eq!(st, 200, "swap body={}", body);
@@ -3142,7 +3142,7 @@ mod http_tests {
             handler
                 .db
                 .register_worker(
-                    Some("linux-invalid".to_string()),
+                    Some("orc-beta".to_string()),
                     vec!["coordinator".to_string()],
                     true,
                     ids_cfg,
@@ -3164,7 +3164,7 @@ mod http_tests {
         ];
 
         // `at` keeps it for later: nothing is sent now.
-        let payload = r#"{"to":["linux-invalid"],"from":"orc8","text":"start the ASan run","at":"+2h","repeat":"daily"}"#;
+        let payload = r#"{"to":["orc-beta"],"from":"orc8","text":"start the ASan run","at":"+2h","repeat":"daily"}"#;
         let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
         assert_eq!(st, 200, "body={}", body);
         let v: Value = serde_json::from_str(&body).unwrap();
@@ -3194,7 +3194,7 @@ mod http_tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["count"], 0);
 
         // A bad time is refused.
-        let bad = r#"{"to":["linux-invalid"],"from":"orc8","text":"x","at":"whenever"}"#;
+        let bad = r#"{"to":["orc-beta"],"from":"orc8","text":"x","at":"whenever"}"#;
         let (st, _, _) = raw_http(addr, "POST", "/api/notices", auth, bad).await;
         assert_eq!(st, 400);
     }
@@ -3300,7 +3300,7 @@ mod http_tests {
         let server = test_server();
         let handler = server.tool_handler.load_full();
         let call = |name: &str, args: Value| handler.call_tool_sync(name, args).unwrap();
-        for id in ["orc-linux-task", "linux-invalid"] {
+        for id in ["orc-alpha", "orc-beta"] {
             call(
                 "connect",
                 json!({ "worker_id": id, "tags": ["coordinator"], "max_claims": 0 }),
@@ -3324,10 +3324,7 @@ mod http_tests {
         );
 
         // Two projects' seats join and each finishes a task.
-        for (seat, task) in [
-            ("linux2-task", "t-task"),
-            ("carbon1-linux-invalid", "invalid-x"),
-        ] {
+        for (seat, task) in [("worker2-alpha", "t-alpha"), ("worker1-beta", "beta-x")] {
             call("connect", json!({ "worker_id": seat }));
             call("create", json!({ "id": task, "title": task }));
             call(
@@ -3341,12 +3338,12 @@ mod http_tests {
         }
         // A notice to one project's coordinators reaches that project's alone.
         let payload =
-            r#"{"to":["coordinators:invalid"],"from":"ai-memory","text":"projects: invalid only"}"#;
+            r#"{"to":["coordinators:beta"],"from":"ai-memory","text":"projects: beta only"}"#;
         let (st, _, body) = raw_http(addr, "POST", "/api/notices", auth, payload).await;
         assert_eq!(st, 200, "body={}", body);
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["sent_to"],
-            json!(["linux-invalid"])
+            json!(["orc-beta"])
         );
 
         let wait = |q: String| async move {
@@ -3360,33 +3357,25 @@ mod http_tests {
                 .collect::<Vec<_>>()
         };
         let task_lines = wait(format!(
-            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=orc-linux-task&heartbeat_worker=orc-linux-task&project=task",
+            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=orc-alpha&heartbeat_worker=orc-alpha&project=alpha",
             c, wc
         ))
         .await;
         let joined = task_lines.join("\n");
-        assert!(joined.contains("t-task completed"), "{}", joined);
-        assert!(joined.contains("worker linux2-task joined"), "{}", joined);
-        assert!(
-            !joined.contains("invalid"),
-            "nothing of invalid: {}",
-            joined
-        );
+        assert!(joined.contains("t-alpha completed"), "{}", joined);
+        assert!(joined.contains("worker worker2-alpha joined"), "{}", joined);
+        assert!(!joined.contains("beta"), "nothing of beta: {}", joined);
 
-        let invalid_lines = wait(format!(
-            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=linux-invalid&heartbeat_worker=linux-invalid&project=invalid",
+        let beta_lines = wait(format!(
+            "/api/wait?timeout_s=0&since_id={}&since_worker_event_id={}&seat=orc-beta&heartbeat_worker=orc-beta&project=beta",
             c, wc
         ))
         .await;
-        let joined = invalid_lines.join("\n");
-        assert!(joined.contains("invalid-x completed"), "{}", joined);
-        assert!(
-            joined.contains("worker carbon1-linux-invalid joined"),
-            "{}",
-            joined
-        );
-        assert!(joined.contains("projects: invalid only"), "{}", joined);
-        assert!(!joined.contains("t-task"), "nothing of task: {}", joined);
+        let joined = beta_lines.join("\n");
+        assert!(joined.contains("beta-x completed"), "{}", joined);
+        assert!(joined.contains("worker worker1-beta joined"), "{}", joined);
+        assert!(joined.contains("projects: beta only"), "{}", joined);
+        assert!(!joined.contains("t-alpha"), "nothing of task: {}", joined);
 
         // Without a project an --all wait still sees both.
         let all_lines = wait(format!(
@@ -3396,7 +3385,7 @@ mod http_tests {
         .await;
         let joined = all_lines.join("\n");
         assert!(
-            joined.contains("t-task completed") && joined.contains("invalid-x completed"),
+            joined.contains("t-alpha completed") && joined.contains("beta-x completed"),
             "{}",
             joined
         );

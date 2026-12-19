@@ -51,7 +51,7 @@ pub struct WaitOptions {
     pub worker_ids: Option<HashSet<String>>,
     /// When set, `notice` events are delivered only if addressed to this seat (`wev.worker_id == seat`).
     pub seat: Option<String>,
-    /// A coordinator's wait for one project ( P1, David 2026-12-18 ): only seats named `<project>` or
+    /// A coordinator's wait for one project ( P1 ): only seats named `<project>` or
     /// `...-<project>` count ( their task events, joins, stale evictions, hand-offs, directives ).
     pub project: Option<String>,
     pub heartbeat_worker: Option<String>,
@@ -185,7 +185,7 @@ pub fn get_tools() -> Vec<Tool> {
             },
             "project": {
                 "type": "string",
-                "description": "Only this project's seats ( named <project> or ending -<project>, e.g. task for orc-linux-task ): their task events, joins, stale evictions, hand-offs and directives. Notices still follow `seat`."
+                "description": "Only this project's seats ( named <project> or ending -<project>, e.g. alpha for orc-alpha ): their task events, joins, stale evictions, hand-offs and directives. Notices still follow `seat`."
             },
             "include_stale": {
                 "type": "boolean",
@@ -838,7 +838,7 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
     format!("[#{}] {} updated by {}", ev.id, ev.task_id, worker)
 }
 
-/// A message's text, whole ( task-NO-TRUNCATE-1, David 2026-12-18: no message is ever cut short; keeping it short is
+/// A message's text, whole ( task-NO-TRUNCATE-1: no message is ever cut short; keeping it short is
 /// the sender's job ). Only the ends' white space goes.
 fn whole(s: &str) -> String {
     s.trim().to_string()

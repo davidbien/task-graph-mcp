@@ -5,13 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/data/dv/task-graph-mcp
+# Edit both paths below to your clone.
+WorkingDirectory=/opt/task-graph-mcp
 # Required env file (~/.config/task-graph-mcp.env). Example:
 #   TASK_GRAPH_HTTP_ADDR=100.x.y.z:31995
 #   TASK_GRAPH_TOKEN=your-secret-token
 Environment=TASK_GRAPH_HTTP_ADDR=127.0.0.1:31995
 EnvironmentFile=%h/.config/task-graph-mcp.env
-ExecStart=/data/dv/task-graph-mcp/target/release/task-graph-mcp \
+ExecStart=/opt/task-graph-mcp/target/release/task-graph-mcp \
   --http ${TASK_GRAPH_HTTP_ADDR} \
   --ui web \
   --ui-port 31994 \

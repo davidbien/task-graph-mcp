@@ -15,9 +15,9 @@ pub fn get_tools() -> Vec<Tool> {
             "bind_worktree",
             "Bind a worker seat (e.g. Gemini or Claude) to a physical repo clone/worktree on a host. Multiple seats can share one worktree; at most one holds the active lease at a time.",
             json!({
-                "worker_id": { "type": "string", "description": "Seat/worker ID (e.g. neon2-linux-invalid or worker2-linux-invalid)." },
+                "worker_id": { "type": "string", "description": "Seat/worker ID (e.g. neon2-alpha or worker2-alpha)." },
                 "worktree": { "type": "string", "description": "Worktree spec ('machine:/abs/path') or explicit worktree ID." },
-                "machine": { "type": "string", "description": "Optional machine name (e.g. vengeance, davids-mac-studio, desktop-lurp9ls)." },
+                "machine": { "type": "string", "description": "Optional machine name (e.g. buildbox, macbox, winbox)." },
                 "path": { "type": "string", "description": "Optional filesystem path on that machine." },
                 "project": { "type": "string", "description": "Optional project key grouping worktrees." },
                 "pool": { "type": "string", "description": "Quota pool for this seat (e.g. claude, antigravity_gemini, antigravity_claude_gpt)." },

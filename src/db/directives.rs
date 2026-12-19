@@ -1,6 +1,6 @@
 //! Quota and coordination directives storage.
 //!
-//! Matches the `directives` schema emitted by `ai_memory/quota/status.json`:
+//! Matches the `directives` schema of the quota poller's `status.json` ( quota/ ):
 //! `target` (`"*"` or worker ID), `pool` (`"*"` or pool name), `action`
 //! (`"WIND_DOWN"`, `"STAND_DOWN"`, `"WAIT"`, `"SWITCH_POOL"`, `"STAND_UP"`),
 //! optional `reason`, `until` (ISO-8601), and `to` (`switch_to`).

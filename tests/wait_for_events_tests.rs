@@ -778,7 +778,7 @@ async fn reconnect_after_stale_eviction_is_a_join() {
 }
 
 /// A seat kept registered ( e.g. bound to its tree as standby, so never evicted ) that went down and
-/// reconnects - linux1-task after the 2026-12-18 reboot - has joined.
+/// reconnects - as after a reboot - has joined.
 #[tokio::test]
 async fn force_reconnect_of_a_down_seat_is_a_join() {
     let (db, _notify, handler, ctx) = make_handler();
@@ -1096,7 +1096,7 @@ async fn long_notices_and_reports_arrive_whole() {
     );
 }
 
-/// The dashboard's task list with no filter shows every task, of any status ( David, 2026-12-18 ). `priority` is a
+/// The dashboard's task list with no filter shows every task, of any status. `priority` is a
 /// TEXT column: read as a number without a cast, every row failed and the list showed nothing.
 #[tokio::test]
 async fn dashboard_task_list_with_no_filter_shows_every_task() {

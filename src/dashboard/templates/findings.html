@@ -255,7 +255,7 @@ function editableCell(f, field, opts, extraCls = "") {
     `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(label)}</option>`
   ).join("");
   const pinHtml = pinned
-    ? `<button type="button" class="pin-btn" data-task="${esc(f.task_id)}" data-field="${field}" title="Pinned by David — click to unpin" aria-label="Unpin ${FIELD_LABELS[field]}">${PIN_SVG}</button>`
+    ? `<button type="button" class="pin-btn" data-task="${esc(f.task_id)}" data-field="${field}" title="Pinned from the dashboard — click to unpin" aria-label="Unpin ${FIELD_LABELS[field]}">${PIN_SVG}</button>`
     : "";
   return `<div class="cell-edit"><select class="grade-sel ${extraCls}" data-task="${esc(f.task_id)}" data-field="${field}" aria-label="${FIELD_LABELS[field]} for ${esc(f.task_id)}">${optionsHtml}</select>${pinHtml}</div>`;
 }

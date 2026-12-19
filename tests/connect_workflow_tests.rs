@@ -918,25 +918,25 @@ fn connect_seat(db: &Database, seat: &str) -> serde_json::Value {
 #[test]
 fn handoff_self_note_is_returned_once_by_the_next_connect() {
     let db = setup_db();
-    connect_seat(&db, "orc-linux-task");
+    connect_seat(&db, "orc-alpha");
     let r = agents::handoff_self(
         &db,
-        json!({ "worker_id": "orc-linux-task", "note": "true: X. next: Y. David: Z.", "session_id": "s1" }),
+        json!({ "worker_id": "orc-alpha", "note": "true: X. next: Y. owner: Z.", "session_id": "s1" }),
     )
     .unwrap();
     assert_eq!(r["ok"], true);
     assert_eq!(r["replaced_pending"], false);
 
-    let pending = db.pending_self_handoff("orc-linux-task").unwrap().unwrap();
-    assert_eq!(pending.note, "true: X. next: Y. David: Z.");
+    let pending = db.pending_self_handoff("orc-alpha").unwrap().unwrap();
+    assert_eq!(pending.note, "true: X. next: Y. owner: Z.");
     assert_eq!(pending.session_id.as_deref(), Some("s1"));
 
-    let c = connect_seat(&db, "orc-linux-task");
-    assert_eq!(c["self_handoff"]["note"], "true: X. next: Y. David: Z.");
-    assert!(db.pending_self_handoff("orc-linux-task").unwrap().is_none());
+    let c = connect_seat(&db, "orc-alpha");
+    assert_eq!(c["self_handoff"]["note"], "true: X. next: Y. owner: Z.");
+    assert!(db.pending_self_handoff("orc-alpha").unwrap().is_none());
 
     // Taken: a second connect gets nothing.
-    let c2 = connect_seat(&db, "orc-linux-task");
+    let c2 = connect_seat(&db, "orc-alpha");
     assert!(c2.get("self_handoff").is_none());
 }
 
@@ -970,7 +970,7 @@ fn known_seat_is_connected_or_has_handed_off() {
     assert!(db.is_known_seat("gone").unwrap());
 }
 
-/// A seat's Remote Control link ( David, 2026-12-18 ): given at connect, kept across a reconnect that leaves it
+/// A seat's Remote Control link: given at connect, kept across a reconnect that leaves it
 /// out, cleared by an empty string; anything but an https:// link without spaces or quotes is refused.
 #[test]
 fn connect_remote_url_is_stored_kept_and_cleared() {
@@ -990,11 +990,11 @@ fn connect_remote_url_is_stored_kept_and_cleared() {
         )
     };
     let url = "https://antigravity.google.com/r/2928a47a-v2?p=c%2F67b59f91";
-    let r = connect(json!({ "worker_id": "neon9-linux-x", "remote_url": url })).unwrap();
+    let r = connect(json!({ "worker_id": "neon9-box-x", "remote_url": url })).unwrap();
     assert_eq!(r["remote_url"], url);
-    assert_eq!(db.worker_remote_urls().unwrap()["neon9-linux-x"], url);
+    assert_eq!(db.worker_remote_urls().unwrap()["neon9-box-x"], url);
 
-    let r = connect(json!({ "worker_id": "neon9-linux-x", "force": true })).unwrap();
+    let r = connect(json!({ "worker_id": "neon9-box-x", "force": true })).unwrap();
     assert_eq!(r["remote_url"], url, "a reconnect without it keeps it");
 
     for bad in [
@@ -1004,15 +1004,15 @@ fn connect_remote_url_is_stored_kept_and_cleared() {
         "https://a.b/x y",
     ] {
         assert!(
-            connect(json!({ "worker_id": "neon9-linux-x", "force": true, "remote_url": bad }))
+            connect(json!({ "worker_id": "neon9-box-x", "force": true, "remote_url": bad }))
                 .is_err(),
             "{bad} must be refused"
         );
     }
-    assert_eq!(db.worker_remote_urls().unwrap()["neon9-linux-x"], url);
+    assert_eq!(db.worker_remote_urls().unwrap()["neon9-box-x"], url);
 
     let r =
-        connect(json!({ "worker_id": "neon9-linux-x", "force": true, "remote_url": "" })).unwrap();
+        connect(json!({ "worker_id": "neon9-box-x", "force": true, "remote_url": "" })).unwrap();
     assert!(r.get("remote_url").is_none(), "an empty string clears it");
     assert!(db.worker_remote_urls().unwrap().is_empty());
 }

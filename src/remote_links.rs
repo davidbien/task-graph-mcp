@@ -1,11 +1,11 @@
-//! Remote Control links read from the seats' tmux panes ( David, 2026-12-18 ).
+//! Remote Control links read from the seats' tmux panes.
 //!
-//! Seats run under tmux on the server's machine in a session named for the seat ( `neon1-linux-invalid` ): agy
+//! Seats run under tmux on the server's machine in a session named for the seat ( `neon1-box-alpha` ): agy
 //! prints `https://antigravity.google.com/r/...` and Claude Code `https://claude.ai/code/session_...` when remote
 //! control is on. A seat may not see its own link, and the slim worker profile has no `connect`, so the dashboard
 //! reads the panes itself: the newest link in each session's scrollback, cached for half a minute.
 //!
-//! A fallback only ( David, 2026-12-18 ): the link a seat sends wins. Claude Code redraws its screen and keeps no
+//! A fallback only: the link a seat sends wins. Claude Code redraws its screen and keeps no
 //! scrollback, so its link leaves the pane; for it the session file Claude Code keeps,
 //! `~/.claude/sessions/<pid>.json` ( `name`, `bridgeSessionId` ), gives `https://claude.ai/code/<bridgeSessionId>`
 //! while its process lives.
@@ -226,7 +226,7 @@ pub fn local_remote_links() -> HashMap<String, String> {
     links
 }
 
-/// A seat's project: its name's last part ( `neon2-linux-invalid` -> `invalid` ).
+/// A seat's project: its name's last part ( `neon2-box-alpha` -> `alpha` ).
 pub fn seat_project(seat: &str) -> &str {
     seat.rsplit_once('-').map(|(_, p)| p).unwrap_or(seat)
 }
@@ -238,7 +238,7 @@ pub struct QuestionAlerts {
     pub alerted: Vec<(String, String, Vec<String>)>,
 }
 
-/// Tell David and the coordinators of each seat whose client shows a question nobody has answered: once a question,
+/// Tell the owner and the coordinators of each seat whose client shows a question nobody has answered: once a question,
 /// again only when the seat shows another. `seen` keeps seat -> question between looks; a seat whose screen no
 /// longer asks is taken out of it. `prompts` and `links` are the screens' questions and the seats' Remote Control
 /// links; `ntfy` sends the phone notice ( title, body, link ).
@@ -290,7 +290,7 @@ pub fn alert_new_questions(
     out
 }
 
-/// Send a notice to David's phone by ntfy ( `url` the topic's, `TASK_GRAPH_NTFY_URL` ), as the Claude hooks do.
+/// Send a notice to the owner's phone by ntfy ( `url` the topic's, `TASK_GRAPH_NTFY_URL` ), as the Claude hooks do.
 pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) {
     let title = title.replace(['\n', '\r'], " ");
     let mut cmd = Command::new("curl");

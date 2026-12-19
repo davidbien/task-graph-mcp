@@ -33,8 +33,8 @@ pub fn live_workflows() -> Arc<WorkflowsConfig> {
 }
 
 /// `workflow` with the overlay named for `project` applied on top, when there is one and it is not applied already
-/// ( task-GATES-2 ). A project's gates live in the overlay of its name ( invalid: overlay-invalid.yaml ); a
-/// sub-project ( invalid_ios ) takes its root's. So a seat that records a run without the overlay cannot complete
+/// ( task-GATES-2 ). A project's gates live in the overlay of its name ( alpha: overlay-alpha.yaml ); a
+/// sub-project ( alpha_ios ) takes its root's. So a seat that records a run without the overlay cannot complete
 /// a finding past the project's gates.
 pub fn with_project_overlay(
     workflow: &WorkflowsConfig,

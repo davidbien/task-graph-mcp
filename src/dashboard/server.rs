@@ -176,7 +176,7 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
     }
 }
 
-/// A seat's name, as a link to its Remote Control page when it gave one at connect ( David, 2026-12-18 ). The link
+/// A seat's name, as a link to its Remote Control page when it gave one at connect. The link
 /// opens in a new tab and does not toggle a row it sits in.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
     match remote_url.filter(|u| crate::tools::agents::valid_remote_url(u)) {
@@ -191,7 +191,7 @@ fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
 }
 
 /// The mark of a seat whose client shows a question nobody has answered ( task-SEAT-QUESTION-1 ): its name links to
-/// its Remote Control page, where David answers it.
+/// its Remote Control page, where the owner answers it.
 fn waiting_badge_html(question: Option<&str>) -> String {
     match question {
         Some(q) => format!(
@@ -393,13 +393,13 @@ async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String
 }
 
 /// The seats with their Remote Control links, from the tmux panes where a seat sent none, and every
-/// tmux session with a link whose seat is not registered, as a row of its own ( David, 2026-12-18: every working
+/// tmux session with a link whose seat is not registered, as a row of its own ( every working
 /// seat and its link ).
 fn with_tmux_links(
     mut workers: Vec<crate::db::dashboard::DashboardWorker>,
     links: &std::collections::HashMap<String, String>,
 ) -> Vec<crate::db::dashboard::DashboardWorker> {
-    // The link a seat sent wins; the pane's is a fallback for a seat that sent none ( David, 2026-12-18 ).
+    // The link a seat sent wins; the pane's is a fallback for a seat that sent none.
     for w in workers.iter_mut() {
         if w.remote_url.is_none()
             && let Some(l) = links.get(&w.id)
@@ -1343,7 +1343,7 @@ struct TaskListParams {
     tags: Option<String>,
     parent: Option<String>,
     owner: Option<String>,
-    /// "true": only tasks in work ( timed states: working, assigned ). Absent: every task ( David, 2026-12-18: no filter
+    /// "true": only tasks in work ( timed states: working, assigned ). Absent: every task ( no filter
     /// shows everything, history included ).
     active_only: Option<String>,
     sort: Option<String>,
@@ -1364,7 +1364,7 @@ async fn api_tasks_list(
         .map(|(field, order)| (field.to_string(), order.to_string()))
         .unwrap_or_else(|| ("priority".to_string(), "desc".to_string()));
 
-    // No filter shows every task; "only in work" narrows to the timed states ( David, 2026-12-18 ).
+    // No filter shows every task; "only in work" narrows to the timed states.
     let active_only = params
         .active_only
         .as_ref()
@@ -1905,7 +1905,10 @@ async fn responsive_css() -> impl IntoResponse {
 /// The script every page links, which labels table cells for the phone layout ( templates/responsive.js ).
 async fn responsive_js() -> impl IntoResponse {
     (
-        [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
         super::templates::RESPONSIVE_JS,
     )
 }
@@ -1995,8 +1998,8 @@ struct DashboardGradeRequest {
     reason: Option<String>,
 }
 
-/// `POST /api/findings/{task_id}/grade`: David edits class / set / effort / sanitizer ( pinning each edited field
-/// and recording a grade history row graded_by "david" ) and/or releases pins via `unpin: [field...]`.
+/// `POST /api/findings/{task_id}/grade`: the owner edits class / set / effort / sanitizer ( pinning each edited field
+/// and recording a grade history row graded_by "owner" ) and/or releases pins via `unpin: [field...]`.
 async fn api_finding_grade(
     State(state): State<DashboardServer>,
     Path(task_id): Path<String>,
@@ -2013,7 +2016,7 @@ async fn api_finding_grade(
     };
     match state
         .db()
-        .grade_task_from_dashboard(&task_id, "david", &input, &body.unpin)
+        .grade_task_from_dashboard(&task_id, "owner", &input, &body.unpin)
     {
         Ok(finding) => axum::Json(finding).into_response(),
         Err(e) => {
@@ -2101,11 +2104,17 @@ async fn settings_page() -> Html<&'static str> {
 }
 
 /// What the settings page shows: the file, checked, and the defaults an empty box means. The defaults are the
-/// poller's own config ( its ai_memory clone in the state directory ), else `qc.DEFAULT_POLICY`'s.
+/// policy the poller last polled with ( `last.json` in its state directory ), else its `config.json` there, else
+/// `qc.DEFAULT_POLICY`'s.
 fn settings_view(dir: &std::path::Path, settings: serde_json::Value) -> serde_json::Value {
-    let cfg: serde_json::Value = std::fs::read_to_string(dir.join("ai_memory/quota/config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    let read = |name: &str| -> Option<serde_json::Value> {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|v| v.get("policy").is_some() || v.get("switch_to").is_some())
+    };
+    let cfg = read("last.json")
+        .or_else(|| read("config.json"))
         .unwrap_or(serde_json::Value::Null);
     let mut policy =
         serde_json::json!({"empty_pct": 1, "wind_down_minutes": 30, "stand_down_minutes": 10});
@@ -3459,16 +3468,25 @@ mod tests {
             ("quota", t::QUOTA_TEMPLATE),
             ("settings", t::SETTINGS_TEMPLATE),
         ] {
-            assert!(page.contains(r#"href="/static/responsive.css""#), "{name} lacks responsive.css");
-            assert!(page.contains(r#"src="/static/responsive.js""#), "{name} lacks responsive.js");
-            assert!(page.contains(r#"name="viewport""#), "{name} lacks the viewport meta");
+            assert!(
+                page.contains(r#"href="/static/responsive.css""#),
+                "{name} lacks responsive.css"
+            );
+            assert!(
+                page.contains(r#"src="/static/responsive.js""#),
+                "{name} lacks responsive.js"
+            );
+            assert!(
+                page.contains(r#"name="viewport""#),
+                "{name} lacks the viewport meta"
+            );
         }
     }
 
     #[test]
     fn worker_rows_carry_sort_keys_for_every_sortable_column() {
         let w = crate::types::WorkerInfo {
-            id: "Neon1-Linux-Task".into(),
+            id: "Neon1-Box-Alpha".into(),
             tags: vec!["worker".into(), "a\"b".into()],
             max_claims: 1,
             claim_count: 2,
@@ -3489,18 +3507,29 @@ mod tests {
         let a = worker_sort_attrs(&w, "Working T-1: Fix");
         assert_eq!(
             a,
-            r#"data-k-id="neon1-linux-task" data-k-co="0" data-k-project="task" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+            r#"data-k-id="neon1-box-alpha" data-k-co="0" data-k-project="alpha" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
         );
         let mut c = w.clone();
-        c.id = "orc-linux-task".into();
-        c.tags = vec!["coordinator".into(), "project:task".into()];
-        assert!(worker_sort_attrs(&c, "idle").contains(r#"data-k-co="1" data-k-project="task""#));
+        c.id = "orc-alpha".into();
+        c.tags = vec!["coordinator".into(), "project:alpha".into()];
+        assert!(worker_sort_attrs(&c, "idle").contains(r#"data-k-co="1" data-k-project="alpha""#));
         assert!(effort_rank(None) < effort_rank(Some("low")));
-        let t = |id: &str, title: Option<&str>, st: &str| (id.to_string(), title.map(String::from), st.to_string());
+        let t = |id: &str, title: Option<&str>, st: &str| {
+            (id.to_string(), title.map(String::from), st.to_string())
+        };
         assert_eq!(worker_task_text(None), "idle");
-        assert_eq!(worker_task_text(Some(&t("T-1", Some("Fix it"), "working"))), "working T-1: Fix it");
-        assert_eq!(worker_task_text(Some(&t("T-1", Some(" "), "working"))), "working T-1");
-        assert_eq!(worker_task_text(Some(&t("T-2", Some("Fix it"), "assigned"))), "assigned T-2");
+        assert_eq!(
+            worker_task_text(Some(&t("T-1", Some("Fix it"), "working"))),
+            "working T-1: Fix it"
+        );
+        assert_eq!(
+            worker_task_text(Some(&t("T-1", Some(" "), "working"))),
+            "working T-1"
+        );
+        assert_eq!(
+            worker_task_text(Some(&t("T-2", Some("Fix it"), "assigned"))),
+            "assigned T-2"
+        );
         assert!(effort_rank(Some("high")) < effort_rank(Some("xhigh")));
         assert!(effort_rank(Some("xhigh")) < effort_rank(Some("max")));
     }
@@ -3550,7 +3579,7 @@ mod tests {
         for (id, model, effort) in [
             ("orc1-linux-alpha", "claude-opus", "high"),
             ("orc2-linux-alpha", "gemini-neon", "medium"),
-            ("orc-linux-beta", "claude-opus", "low"),
+            ("orc-box-beta", "claude-opus", "low"),
         ] {
             db.register_worker(
                 Some(id.to_string()),
@@ -3573,7 +3602,7 @@ mod tests {
         ] {
             db.bind_worktree(&crate::db::worktrees::BindWorktreeInput {
                 worker_id: id.to_string(),
-                worktree: Some("vengeance:/data/dv/alpha".to_string()),
+                worktree: Some("buildbox:/srv/dv/alpha".to_string()),
                 machine: None,
                 path: None,
                 project: Some("alpha".to_string()),
@@ -3628,7 +3657,7 @@ mod tests {
         })
         .unwrap();
 
-        // A seat that gave its Remote Control link shows its name as that link ( David, 2026-12-18 ).
+        // A seat that gave its Remote Control link shows its name as that link.
         db.set_worker_remote_url(
             "w1-linux-beta",
             Some("https://antigravity.google.com/r/abc-v2?p=c%2Fdef"),
@@ -3657,7 +3686,7 @@ mod tests {
             .find("orc2-linux-alpha")
             .expect("missing orc2-linux-alpha");
         let pos_w1_a = html.find("w1-linux-alpha").expect("missing w1-linux-alpha");
-        let pos_beta = html.find("orc-linux-beta").expect("missing orc-linux-beta");
+        let pos_beta = html.find("orc-box-beta").expect("missing orc-box-beta");
         let pos_w1_b = html.find("w1-linux-beta").expect("missing w1-linux-beta");
         let pos_orphan_hdr = html
             .find("No coordinator")
@@ -3736,7 +3765,7 @@ mod tests {
                 .unwrap();
         assert_eq!(body["findings"][0]["pinned"], serde_json::json!([]));
 
-        // POST /api/findings/{task_id}/grade edits fields, pins them, and records graded_by david.
+        // POST /api/findings/{task_id}/grade edits fields, pins them, and records graded_by owner.
         let req: DashboardGradeRequest = serde_json::from_value(serde_json::json!({
             "class": "release",
             "effort": "high",
@@ -3756,7 +3785,7 @@ mod tests {
         assert_eq!(row["class"], "release");
         assert_eq!(row["effort"], "high");
         assert_eq!(row["sanitizer"], "asan+ubsan");
-        assert_eq!(row["graded_by"], "david");
+        assert_eq!(row["graded_by"], "owner");
         assert_eq!(
             row["pinned"],
             serde_json::json!(["class", "effort", "sanitizer"])
@@ -3843,9 +3872,9 @@ mod tests {
         let now = now_ms();
         let n1 = db
             .schedule_notice(
-                &["linux-invalid".to_string()],
+                &["orc-beta".to_string()],
                 &[],
-                "orc-linux-task",
+                "orc-alpha",
                 "03:00: start the ASan run",
                 true,
                 now + 3_600_000,
@@ -3856,7 +3885,7 @@ mod tests {
             .schedule_notice(
                 &["coordinators".to_string()],
                 &[],
-                "orc-linux-task",
+                "orc-alpha",
                 "daily quota review",
                 false,
                 now + 7_200_000,
@@ -3979,7 +4008,7 @@ mod tests {
         let links: std::collections::HashMap<String, String> = [
             ("opus1-linux-x", "https://claude.ai/code/session_01new"),
             (
-                "neon1-linux-x",
+                "neon1-box-x",
                 "https://antigravity.google.com/r/a-v2?p=c%2Fb",
             ),
         ]
@@ -3992,7 +4021,7 @@ mod tests {
                     "opus1-linux-x",
                     Some("https://claude.ai/code/session_01old"),
                 ),
-                w("orc-linux-x", None),
+                w("orc-box-x", None),
             ],
             &links,
         );
@@ -4003,9 +4032,9 @@ mod tests {
             "the link the seat sent wins over its pane's"
         );
         assert!(out[1].remote_url.is_none());
-        assert!(out[2].tmux_only && out[2].id == "neon1-linux-x");
+        assert!(out[2].tmux_only && out[2].id == "neon1-box-x");
         let html = render_active_workers_html(&out);
-        assert!(html.contains(">neon1-linux-x</a>") && html.contains("in tmux, not connected"));
+        assert!(html.contains(">neon1-box-x</a>") && html.contains("in tmux, not connected"));
         assert!(html.contains("https://claude.ai/code/session_01old"));
         let out = with_tmux_links(vec![w("opus1-linux-x", None)], &links);
         assert_eq!(

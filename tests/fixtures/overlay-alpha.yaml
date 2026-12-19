@@ -1,7 +1,7 @@
-name: invalid
-description: "invalid project's gates: a task leaves working only with its commit and its report attached; a finding in testing completes only when its test gates have passed"
+name: alpha
+description: "A test project's gates: a task leaves working only with its commit and its report attached; a finding in testing completes only when its test gates have passed"
 
-# Per project ( David, 2026-12-18 ): a seat connects with overlays=["invalid"] and these gates apply to the
+# Per project: a seat connects with overlays=["alpha"] and these gates apply to the
 # tasks it updates; another project's seats do not carry it and are not gated by it.
 # An exit gate on `working` is checked on every move out of working ( completed, failed, released to pending ):
 # `warn` refuses the move unless force=true, so a seat that fails or hands back a task with nothing committed
@@ -16,11 +16,11 @@ gates:
       enforcement: warn
       description: "Attach the report: attach(task, type=\"report\", content=\"what changed, the test that failed before and passes now, the probe, the release ctest count\")."
 
-# In test ( task-GATES-1, David 2026-12-18 ): a fix whose full ctest or sanitizer runs come later goes from working to
+# In test ( task-GATES-1 ): a fix whose full ctest or sanitizer runs come later goes from working to
 # `testing` ( commit and report attached, the seat's claim freed ). It is completed only when each gate below has
 # passed: an attachment of the gate's type whose content begins `pass` or `n/a` ( the newest one counts:
 # `fail ...` keeps the gate open ). The seat attaches the gates it ran ( gate/unit ); the coordinator records each
-# scheduled run on master in one call, gate_run(project="invalid", gate="asan", commit, result, note, repo), which
+# scheduled run on master in one call, gate_run(project="alpha", gate="asan", commit, result, note, repo), which
 # attaches it to every finding in testing whose commit the run covers and completes those whose gates have all
 # passed ( task-GATES-2 ); `n/a` with why for a gate a finding does not need is attached by hand. A failed run sends it back: update(status="pending"), not held by these gates.
   status:testing:

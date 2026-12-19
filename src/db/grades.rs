@@ -14,7 +14,7 @@ use std::collections::HashMap;
 pub const CLASSES: [&str; 4] = ["release", "soon", "nit", "later"];
 /// Effort levels, lowest first.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// Grade fields that David can pin independently from the dashboard.
+/// Grade fields that the owner can pin independently from the dashboard.
 pub const PINNABLE_FIELDS: [&str; 4] = ["class", "set", "effort", "sanitizer"];
 /// The medium-end set ( Opus, Neon ) and the high-end set ( Fable, Carbon ).
 pub const SET_MEDIUM: &str = "opus/neon";
@@ -124,8 +124,8 @@ pub fn normalise_pin_field(field: &str) -> Result<&'static str> {
 }
 
 fn pin_owner_display(by: &str) -> &str {
-    if by.eq_ignore_ascii_case("david") {
-        "David"
+    if by.eq_ignore_ascii_case("owner") {
+        "the owner"
     } else {
         by
     }

@@ -195,7 +195,7 @@ pub struct HandoffReadyInput {
 /// Parse `(id, machine, path)` from flexible `BindWorktreeInput` combinations.
 ///
 /// Accepts either explicit `(machine, path)` or compact `"machine:/abs/path"` /
-/// `"desktop-lurp9ls:C:\\dv\\sdo1"` strings. Bare paths without a host prefix
+/// `"winbox:C:\\dv\\alpha"` strings. Bare paths without a host prefix
 /// default `machine` to `"local"`.
 pub fn parse_worktree_spec(
     worktree: Option<&str>,
