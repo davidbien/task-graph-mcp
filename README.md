@@ -1,124 +1,111 @@
 # Task Graph MCP Server
 
-**Agent task workflows that actually work.**
+**One coordinator, many AI coding seats, one shared task graph.**
 
-When you have AI agents working on complex tasks, things go wrong fast. Agents lose context, skip steps, forget to coordinate. Task Graph solves this with structured workflows: phases to guide work, prompts for automatic guidance, gates to enforce quality, and coordination primitives for multi-agent scenarios—all through the Model Context Protocol.
+This is a fork of [Oortonaut/task-graph-mcp](https://github.com/Oortonaut/task-graph-mcp), with thanks to its author
+for the original server: the task graph, phases, prompts, gates, claiming and file coordination below are theirs.
+This fork turns it into the hub of a team of AI coding sessions run side by side for days: one coordinator session
+deals work to worker seats, every seat waits on the server instead of polling, findings are kept and graded like a
+bug database, quota is watched and spent rather than hoarded, and a web dashboard shows it all, on a desktop or a
+phone. See [Changes from upstream](#changes-from-upstream).
 
-## Why Task Graph?
+**Supported clients: Claude Code and Antigravity ( Gemini ).** That pairing is the design: a Claude subscription and
+a Gemini subscription side by side, each used for what it is best at. The server itself speaks plain MCP; supporting
+another client would mostly mean a seat-starting script and its quota reading.
 
-**The problem**: You've got complex tasks that need structured execution. Maybe a single agent working through phases, or multiple agents coordinating in parallel. Without proper workflows, agents lose track, skip steps, and produce inconsistent results.
+## How a team runs on it
 
-**What you get**:
+- **A coordinator** ( a Claude Code session ) writes the work as tasks, deals each to a seat, reads what comes back,
+  and files what it finds as graded findings.
+- **Worker seats** ( Claude Code or Antigravity sessions, often in tmux ) each hold one task at a time, in their own
+  clone, and report the commit and what they ran on the task.
+- **Every seat waits on the server** with `tools/tg-wait` in the background: a long poll that wakes it when a task is
+  dealt to it, a notice arrives, or ( for a coordinator ) a seat of its project changes. No polling, no idle tokens.
+- **The quota poller** ( `quota/` ) reads each subscription pool every 2 minutes, judges whether it lasts to its
+  reset at the rate it is being spent, and tells the seats to wind down, stand down, or switch pools.
+- **The dashboard** ( `--ui web` ) shows the team: who works on what, in which project and tree, the tasks, the
+  findings, the notices, the quota and its settings.
 
-- **Structured workflows** — Phases (explore, implement, review, test) guide agents through work. Transition prompts provide automatic guidance at each step.
-- **Quality gates** — Require tests to pass, code to be committed, or reviews to complete before transitions. Enforce your standards automatically.
-- **Ready-to-use topologies** — Pre-built workflows for solo work, parallel swarms, specialist relays, or hierarchical delegation. Start immediately, customize later.
-- **Configurable workflows** — Define your own states, phases, prompts, and gates. Match your process, not ours.
-- **Multi-agent coordination** — Advisory file locks, DAG dependencies, atomic claiming. No more conflicts or duplicate work.
-- **Token-efficient** — Designed for LLM context limits. Compact queries, minimal round-trips, structured outputs.
-- **Built-in accounting** — Track tokens, cost, and time per task. Know exactly what your agents are spending.
-- **Zero infrastructure** — SQLite with WAL mode. No database server to run. Just point at a file.
+## What this fork adds
 
-## Features
+| Area | What |
+|---|---|
+| **Transport** | Streamable HTTP ( `--http` ) with an optional bearer token: one server shared by every seat on a machine or a tailnet; `/mcp` ( full tools ), `/mcp/worker` ( a slim 4-tool profile: `my_task`, `report`, `files`, `ask` ), and plain HTTP endpoints for scripts |
+| **Waiting** | `wait_for_events` and `/api/wait`: a seat sleeps until something concerns it; `tools/tg-wait` keeps one armed in the background |
+| **Notices** | `/api/notices`: a one-line message to a seat or to a project's coordinators; held until a seat is idle when asked; scheduled notices ( once or daily, local time ) |
+| **Hand-offs** | `handoff_self`: a session leaves a note for its own next context; `tools/tg-session-start` gives it back after `/clear` ( a Claude Code SessionStart hook ) |
+| **Findings** | Any task can be graded as a finding: project, class ( release, soon, nit, later ), who it suits, effort, estimate, what it waits on; regraded, never deleted; `findings` is the chart; test gates for findings in testing |
+| **Seats and trees** | Seats bound to worktrees ( `machine:/path` ), one active lease per tree, hot swaps between pools; model and effort per seat; a seat that is down is marked and not dealt to |
+| **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down / switch directives that reach every seat on its next call |
+| **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
+| **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |
+| **Dashboard** | Team view by coordinator, a sortable Workers table ( task, project, coordinator, model, effort, workspace ), Tasks, Findings, Notices, Quota, Settings; works on a phone |
+| **Gates** | Per-project overlays: a task leaves `working` only with its commit and report attached |
 
-| Feature | Description |
-|---------|-------------|
-| **Task Hierarchy** | Unlimited nesting with parent/child relationships |
-| **DAG Dependencies** | Typed edges (blocks, follows, contains) with cycle detection |
-| **Phases** | Categorize work type (explore, implement, review, test, deploy) |
-| **Workflows** | Named workflow topologies (solo, swarm, relay, hierarchical) |
-| **Transition Prompts** | Automatic agent guidance on status/phase changes |
-| **Gates** | Exit requirements for status/phase transitions |
-| **Atomic Claiming** | Strict locking with limits and tag-based routing |
-| **File Coordination** | Advisory locks with reasons and change polling |
-| **Cost Tracking** | Token usage and USD cost per task |
-| **Time Tracking** | Automatic accumulation from state transitions |
-| **Live Status** | Real-time "current thought" visible to other agents |
-| **Full-text Search** | FTS5-powered search across tasks and attachments |
-| **Attachments** | Inline content, file references, or media storage |
-| **Agent Feedback** | Inter-agent communication with categorized feedback (conditional on config) |
-| **Dynamic Overlays** | Runtime workflow customization via add/remove overlay tools |
-
-## Quick Start
-
-```bash
-# Install
-cargo install task-graph-mcp
-
-# Add to your MCP client (Claude Code, etc.)
-```
-
-```json
-{
-  "mcpServers": {
-    "task-graph": {
-      "command": "task-graph-mcp"
-    }
-  }
-}
-```
-
-```
-# Agent workflow (worker_id auto-generated if omitted)
-connect(workflow="swarm", tags=["code"])                 → "bright-lunar-swift-fox"
-list_tasks(ready=true, agent="bright-lunar-swift-fox")   → claimable work
-claim(worker_id="bright-lunar-swift-fox", task="add-auth")  → you own it
-update(..., phase="implement")                           → enter implementation phase
-thinking(agent="bright-lunar-swift-fox", thought="Adding JWT...")  → visible to others
-update(worker_id="bright-lunar-swift-fox", task="add-auth",
-       status="completed",
-       attachments=[{type:"commit", content:"abc123"}])  → done
-```
-
-## Installation
-
-### From crates.io (Recommended)
+## Quick start
 
 ```bash
-cargo install task-graph-mcp
-```
-
-### Pre-built Binaries
-
-Download the latest release for your platform from [GitHub Releases](https://github.com/Oortonaut/task-graph-mcp/releases):
-
-| Platform | Download |
-|----------|----------|
-| Linux (x64) | `task-graph-mcp-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `task-graph-mcp-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `task-graph-mcp-aarch64-apple-darwin.tar.gz` |
-| Windows (x64) | `task-graph-mcp-x86_64-pc-windows-msvc.zip` |
-
-Extract and place the binary in your PATH.
-
-### From Source
-
-```bash
-git clone https://github.com/Oortonaut/task-graph-mcp.git
+git clone https://github.com/davidbien/task-graph-mcp.git
 cd task-graph-mcp
 cargo build --release
+# the server, with the dashboard, for every seat on this machine:
+./target/release/task-graph-mcp --http 127.0.0.1:31995 --ui web --ui-port 31994
 ```
 
-The binary will be at `target/release/task-graph-mcp`.
+Add it to each client as an HTTP MCP server, e.g. Claude Code:
 
-## Usage
-
-### As an MCP Server
-
-Add to your MCP client configuration:
-
-```json
-{
-  "mcpServers": {
-    "task-graph": {
-      "command": "task-graph-mcp",
-      "args": []
-    }
-  }
-}
+```bash
+claude mcp add --transport http task-graph http://127.0.0.1:31995/mcp
+# a worker seat that should see only the slim tools:
+claude mcp add --transport http task-graph http://127.0.0.1:31995/mcp/worker
 ```
 
-### CLI Options
+Then install the client tools ( [tools/README.md](tools/README.md) ) and, if you want the Quota page, the quota
+poller ( [quota/README.md](quota/README.md) ). The dashboard is at http://127.0.0.1:31994/.
+
+A seat's first moves:
+
+```
+connect(worker_id="worker1-alpha", tags=["worker"], model="opus", effort="high")
+# in the background, all the time:  tg-wait worker1-alpha
+list_tasks(ready=true) / claim(...) / update(status="working") ... update(status="completed", attachments=[commit, report])
+```
+
+The original stdio mode still works ( `task-graph-mcp --stdio` ), one server process per client.
+
+## Security
+
+The HTTP API refuses a non-loopback address without a token ( `--http-token` / `TASK_GRAPH_TOKEN` ). **The
+dashboard has no login, and its SQL page and bulk routes can change the database**: keep it on loopback, or reach it
+over a private network you trust ( a tailnet ), never the open internet.
+
+## Optional parts
+
+| Part | Needs | Without it |
+|---|---|---|
+| Quota page and directives | `quota/` running, with Claude Code's status line hook and/or `agy` | the Quota page is empty; no wind-down orders |
+| Remote Control links | Claude Code or agy with Remote Control on | names are plain text |
+| Questions seen on screen | seats in tmux on the server's machine | `ask` still works |
+| Phone alerts | `TASK_GRAPH_NTFY_URL` ( an ntfy topic ) | questions show on the dashboard only |
+| Starting seats | `tools/tg-start-seat`, tmux ( psmux on Windows ) | start sessions by hand |
+
+## Changes from upstream
+
+Forked from Oortonaut/task-graph-mcp at `75f71d6` ( March 2026 ). Besides the additions above:
+
+- Fixes: worker details on the dashboard that never loaded; reconnects that lost a seat's claim or tags; hardened
+  HTTP, SQL and path handling; sessions revived across a server restart.
+- New migrations V009 to V019 ( directives, shared worktrees, held and scheduled notices, grades and pins, remote
+  links ). An upstream database upgrades in place.
+- Upstream's published crate and release binaries are the original server, not this fork: build from source.
+
+The full list is in `git log 75f71d6..`.
+
+## Reference
+
+The sections below document the server's core, much of it from upstream.
+
+### CLI options ( see `task-graph-mcp --help` for all )
 
 ```
 task-graph-mcp [OPTIONS]
@@ -592,29 +579,19 @@ Worker B: mark_file("worker-b", "src/main.rs", "adding tests")
 ## Architecture
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Agent A    │     │  Agent B    │     │  Agent C    │
-│  (Claude)   │     │  (GPT-4)    │     │  (Worker)   │
-└──────┬──────┘     └──────┬──────┘     └──────┬──────┘
-       │ stdio             │ stdio             │ stdio
-       ▼                   ▼                   ▼
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│ task-graph  │     │ task-graph  │     │ task-graph  │
-│    MCP      │     │    MCP      │     │    MCP      │
-└──────┬──────┘     └──────┬──────┘     └──────┬──────┘
-       │                   │                   │
-       └───────────────────┼───────────────────┘
-                           ▼
-                  ┌─────────────────┐
-                  │   SQLite + WAL  │
-                  │  .task-graph/   │
-                  │    tasks.db     │
-                  └─────────────────┘
+ coordinator ( Claude Code )     worker seats ( Claude Code, Antigravity )      quota poller   dashboard ( browser, phone )
+          |  /mcp                        |  /mcp/worker or /mcp                      | /api           | :31994
+          +------------------------------+-------------------------------------------+----------------+
+                                         |
+                              task-graph-mcp --http  ( one process )
+                                         |
+                                  SQLite ( WAL )  tasks.db
 ```
 
-- **Transport**: Stdio — each worker spawns its own server process
-- **Database**: SQLite with WAL mode for concurrent access across processes
-- **Deployment**: Single binary, no external dependencies, works offline
+- **Transport**: Streamable HTTP shared by every seat ( or stdio, one process per client, as upstream )
+- **Waking**: long polls on `/api/wait`; each seat keeps `tg-wait` armed
+- **Database**: SQLite with WAL mode
+- **Deployment**: one binary plus Python 3 scripts ( standard library only ) for the tools and the poller
 
 ## Compared to Alternatives
 
@@ -641,10 +618,12 @@ Worker B: mark_file("worker-b", "src/main.rs", "adding tests")
 | [GATES.md](docs/GATES.md) | Workflow gate conditions and enforcement |
 | [METRICS.md](docs/METRICS.md) | Experiment metrics definitions and SQL examples |
 | [IDEAS.md](docs/IDEAS.md) | Ideas raised but not yet decided |
+| [tools/README.md](tools/README.md) | The client tools: tg-wait, tg-session-start, tg-start-seat |
+| [quota/README.md](quota/README.md) | The quota poller: pools, states, directives, config |
 
 ## License
 
-Apache 2.0
+Apache 2.0, as upstream. The original work is Oortonaut's ( [Oortonaut/task-graph-mcp](https://github.com/Oortonaut/task-graph-mcp) ); the changes listed above are this fork's.
 
 ---
 
