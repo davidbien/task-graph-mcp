@@ -309,11 +309,15 @@ impl Database {
             for cur in &current {
                 let key = (cur.target.clone(), cur.pool.clone(), cur.action.clone());
                 match desired_map.get(&key) {
-                    Some(d)
-                        if d.reason == cur.reason
-                            && d.until == cur.until
-                            && d.switch_to == cur.switch_to =>
-                    {
+                    Some(d) if d.until == cur.until && d.switch_to == cur.switch_to => {
+                        // Only the reason moved ( "0.59% left" -> "0.48% left" ): update it in place, with no new
+                        // row, so no wait wakes for the same directive.
+                        if d.reason != cur.reason {
+                            tx.execute(
+                                "UPDATE directives SET reason = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![d.reason, now, cur.id],
+                            )?;
+                        }
                         matched_keys.insert(key);
                     }
                     _ => {

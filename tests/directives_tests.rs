@@ -104,3 +104,27 @@ fn sync_directives_is_idempotent() {
     assert_eq!(db.sync_directives(&[]).unwrap(), 2);
     assert!(db.list_directives(None, None, false).unwrap().is_empty());
 }
+
+#[test]
+fn sync_with_only_the_reason_changed_wakes_no_one() {
+    let db = Database::open_in_memory().expect("in-memory db");
+    let sd = |reason: &str| DirectiveInput {
+        target: "*".into(),
+        pool: "antigravity_gemini".into(),
+        action: "STAND_DOWN".into(),
+        reason: Some(reason.into()),
+        until: Some("2026-12-19T23:47:47Z".into()),
+        switch_to: None,
+    };
+    assert_eq!(db.sync_directives(&[sd("weekly: 0.59% left")]).unwrap(), 1);
+    let cursor = db.get_max_directive_id().unwrap();
+    assert_eq!(db.sync_directives(&[sd("weekly: 0.48% left")]).unwrap(), 0);
+    assert_eq!(
+        db.get_max_directive_id().unwrap(),
+        cursor,
+        "no new directive row"
+    );
+    let active = db.list_directives(None, None, false).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].reason.as_deref(), Some("weekly: 0.48% left"));
+}
