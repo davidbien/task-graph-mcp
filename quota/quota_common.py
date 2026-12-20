@@ -43,6 +43,9 @@ DEFAULT_POLICY = {
     "no_rate_wind_down_pct": 10,     # with no rate to judge by: WIND_DOWN under this
     "no_rate_stand_down_pct": 3,     # ... and STAND_DOWN under this
     "stale_minutes": 30,             # a reading older than this is STALE
+    "ease_polls": 3,                 # a pool's WIND_DOWN or STAND_DOWN eases only after this many polls in a row
+                                     # judge it milder: Antigravity's figure bounces ( 1.54, 0.55, 1.31 % in four
+                                     # minutes, 2026-12-19 ). Getting stricter takes one poll
     "stand_up_hold_minutes": 60,     # a STAND_UP directive stays listed this long after the pool recovers
     "signal_default_hours": 5,       # a reported quota error counts this long unless it says until when
     "history_days": 8,               # the poller keeps its readings this long ( history.jsonl )
@@ -460,6 +463,27 @@ def judge_pool(pool, windows, signals, override, now, policy, history=None):
         if r is not None:
             out[w].update(judged[w][2])
     return out
+
+
+def hold_easing(cur, prev, now, polls):
+    """`cur`, a pool's status this poll, held at `prev`'s WIND_DOWN or STAND_DOWN until `polls` polls in a row judge
+    it milder ( David, 2026-12-19 ). Getting stricter is at once; so is easing on a manual override, or once the
+    window that caused the state has reset. `cur["easing"]`: the milder polls counted so far."""
+    cur = dict(cur)
+    cur.pop("easing", None)
+    if not prev or cur.get("forced") or polls <= 1:
+        return cur
+    held = prev.get("state")
+    if held not in ("WIND_DOWN", "STAND_DOWN") or SEVERITY[cur["state"]] >= SEVERITY[held]:
+        return cur
+    if prev.get("until") and prev["until"] <= now:
+        return cur
+    n = int(prev.get("easing") or 0) + 1
+    if n >= polls:
+        return cur
+    cur.update({"state": held, "until": prev.get("until"), "until_iso": iso(prev.get("until")), "easing": n,
+                "reason": "%s - held at %s: %d of %d polls milder" % (cur["reason"], held, n, polls)})
+    return cur
 
 
 def directives(pools, previous_pools, now, policy, settings=None, workers=None):

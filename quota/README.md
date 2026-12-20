@@ -49,6 +49,10 @@ decides what each of its seats does - let it finish, hand its tree over ( `swap_
 stop.
 
 - `WIND_DOWN` / `STAND_DOWN`, with `until`: the reset of the window that caused it.
+- **Stricter at once, milder after three polls** ( David, 2026-12-19; policy `ease_polls` ): a `STAND_DOWN` or
+  `WIND_DOWN` eases only when three polls in a row ( about six minutes ) judge the pool milder - Antigravity's
+  figure bounces ( 1.54, 0.55, 1.31 % in four minutes ). Meanwhile the reason says `held at STAND_DOWN: 1 of 3
+  polls milder`. A manual override, or the reset of the window that caused it, eases at once.
 - `STAND_UP`: the pool is OK again; listed for an hour after it recovers.
 - **The worker reserve** ( Settings page, `worker_reserve_pct`; Claude's default 25 % ): at or under it, each seat
   of the pool that is not a coordinator is named in a `STAND_DOWN` ( delivered to the coordinators ), so the

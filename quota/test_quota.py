@@ -357,6 +357,29 @@ class Hook(unittest.TestCase):
 
 
 class Scripts(unittest.TestCase):
+    def test_a_stand_down_eases_only_after_three_milder_polls(self):
+        # David, 2026-12-19: Antigravity's figure bounced 1.54, 0.55, 1.31 % - one low reading may stand down at
+        # once, but easing back waits for three polls in a row.
+        sd = {"state": "STAND_DOWN", "reason": "weekly: 0.55% left", "until": NOW + 3600, "forced": False}
+        wd = {"state": "WIND_DOWN", "reason": "weekly: 1.31% left", "until": NOW + 3600, "forced": False}
+        a = qc.hold_easing(wd, sd, NOW, 3)
+        self.assertEqual((a["state"], a["easing"]), ("STAND_DOWN", 1))
+        self.assertIn("1.31% left - held at STAND_DOWN: 1 of 3", a["reason"])
+        b = qc.hold_easing(wd, a, NOW, 3)
+        self.assertEqual((b["state"], b["easing"]), ("STAND_DOWN", 2))
+        c = qc.hold_easing(wd, b, NOW, 3)
+        self.assertEqual(c["state"], "WIND_DOWN")
+        self.assertNotIn("easing", c)
+        # A stricter poll resets the count; so does staying put.
+        self.assertNotIn("easing", qc.hold_easing(sd, b, NOW, 3))
+        # Stricter is at once.
+        self.assertEqual(qc.hold_easing(sd, wd, NOW, 3)["state"], "STAND_DOWN")
+        # The window that caused it has reset: ease at once.
+        ok = {"state": "OK", "reason": "100.00% left", "until": None, "forced": False}
+        self.assertEqual(qc.hold_easing(ok, dict(sd, until=NOW - 1), NOW, 3)["state"], "OK")
+        # A manual override is never held.
+        self.assertEqual(qc.hold_easing(dict(ok, forced=True), sd, NOW, 3)["state"], "OK")
+
     def test_statusline_writes_the_reading(self):
         with tempfile.TemporaryDirectory() as d:
             qn = os.path.join(d, "quota-now.json")

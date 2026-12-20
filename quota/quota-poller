@@ -267,7 +267,7 @@ def load_seats(cfg, command=None, sdir=None, runner=None):
 # ---------------------------------------------------------------- status
 
 def build_status(cfg, reports, readings, signals, overrides, previous, now, history=None, settings=None,
-                 seats=None):
+                 seats=None, last=None):
     policy = qc.effective_policy(cfg)
     seats = seats if seats is not None else qc.clean_seats(cfg.get("seats"))
     patterns = cfg.get("coordinator_patterns") or []
@@ -283,6 +283,10 @@ def build_status(cfg, reports, readings, signals, overrides, previous, now, hist
         pools[p] = qc.judge_pool(p, {w: best.get((p, w)) for w in qc.WINDOWS}, signals, ov, now,
                                  qc.pool_policy(policy, settings, p), history)
     prev_pools = (previous or {}).get("pools") or {}
+    # Easing is counted against the last poll ( last.json, every poll ), not the last published status.
+    last_pools = (last if last is not None else previous or {}).get("pools") or {}
+    for p in qc.POOLS:
+        pools[p] = qc.hold_easing(pools[p], last_pools.get(p), now, int(policy.get("ease_polls", 1)))
     reports = [dict(r) for r in reports]
     sessions = sessions_of(cfg, reports, seats)
     dirs = qc.directives(pools, prev_pools, now, policy, settings,
@@ -549,7 +553,8 @@ def poll(args):
     history = qc.record_history(os.path.join(sdir, "history.jsonl"), readings, now, policy["history_days"], write)
     settings = qc.load_settings(os.path.join(sdir, qc.SETTINGS_FILE))
     seats = load_seats(cfg, args.seats_command, sdir)
-    status = build_status(cfg, reports, readings, signals, overrides, previous, now, history, settings, seats)
+    status = build_status(cfg, reports, readings, signals, overrides, previous, now, history, settings, seats,
+                          last=prev_poll)
     reason = meaningful_change(status, previous, cfg)
     if write:
         text = json.dumps(status, indent=1) + "\n"
