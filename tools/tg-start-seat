@@ -586,11 +586,13 @@ def main():
         elif answer_terms(a.seat):
             print("accepted agy's terms, the data-use opt-in left unticked")
             wait_settled(a.seat, timeout=30)
+        elif answer_trust_prompt(a.seat):
+            # In the loop, not after it: the Bypass Permissions screen can come after the trust prompt, and Enter
+            #  there chooses "No, exit" ( opus1-mac-pente, 2026-12-19: the start sentence's Enter quit the seat ).
+            print("trusted %s for Claude Code" % tree)
+            wait_settled(a.seat, timeout=30)
         else:
             break
-    if answer_trust_prompt(a.seat):
-        print("trusted %s for Claude Code" % tree)
-        wait_settled(a.seat, timeout=30)
     if label:
         shown = agy_model_shown(a.seat, label, models)
         if shown is False:
