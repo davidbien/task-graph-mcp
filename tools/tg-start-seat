@@ -143,13 +143,20 @@ def find_link(text):
     return found[-1].rstrip(".,;:") if found else None
 
 
+# agy's turbo mode, as VS Code runs it ( agy's own word, David 2026-12-20; sessions.md ): edits accepted, no terminal
+#  sandbox, work outside the workspace, artifacts never held for review.
+AGY_TURBO = {"agentMode": "accept-edits", "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
+             "artifactReviewPolicy": "always-proceed"}
+
+
 def client_command(client, seat, model, effort):
     if client == "claude":
         exe = shutil.which("claude") or os.path.expanduser("~/.npm-global/bin/claude")
         return [exe, "-n", seat, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
     if client == "agy":
         exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
-        return [exe, "--model", model, "--dangerously-skip-permissions"]
+        return [exe, "--model", model, "--dangerously-skip-permissions",
+                "--settings", json.dumps(AGY_TURBO, separators=(",", ":"))]
     raise SystemExit("tg-start-seat: client must be claude or agy, not %r" % client)
 
 
@@ -442,8 +449,19 @@ def _version(name):
 
 
 def remote_client_command(client, model, effort, home):
-    if client == "agy":
-        return [home + "\\.gemini\\bin\\agy.exe", "--model", model, "--dangerously-skip-permissions"]
+    if client == "agy":   # cmd.exe cannot be given the settings' quotes: they go in a file there, named by its path
+        path = home + "\\.gemini\\tg-turbo-settings.json"
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(AGY_TURBO, f)
+        try:
+            r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f.name, "%s:%s" % (HOST, path.replace("\\", "/"))],
+                               capture_output=True, text=True)
+        finally:
+            os.unlink(f.name)
+        if r.returncode != 0:
+            raise SystemExit("tg-start-seat: could not copy agy's settings to %s: %s" % (HOST, r.stderr.strip()[-300:]))
+        return [home + "\\.gemini\\bin\\agy.exe", "--model", model, "--dangerously-skip-permissions",
+                "--settings", path]
     if client == "claude":   # no CLI install assumed on Windows: the newest VS Code extension's own claude.exe
         ext = home + "\\.vscode\\extensions"
         dirs = [d for d in ssh('dir /b /ad "%s"' % ext).stdout.split() if d.startswith("anthropic.claude-code-")]
