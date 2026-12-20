@@ -147,6 +147,20 @@ impl fmt::Display for SnapshotDiff {
     }
 }
 
+/// `s` cut to `max_len` characters with "..." at the end, counting characters, never bytes.
+fn truncate_chars(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        s.to_string()
+    } else {
+        format!(
+            "{}...",
+            s.chars()
+                .take(max_len.saturating_sub(3))
+                .collect::<String>()
+        )
+    }
+}
+
 /// Format a record for brief display (showing key fields).
 fn format_record_brief(record: &Value) -> String {
     if let Some(obj) = record.as_object() {
@@ -155,13 +169,7 @@ fn format_record_brief(record: &Value) -> String {
         let title = obj
             .get("title")
             .and_then(|v| v.as_str())
-            .map(|s| {
-                if s.len() > 40 {
-                    format!("{}...", &s[..37])
-                } else {
-                    s.to_string()
-                }
-            })
+            .map(|s| truncate_chars(s, 40))
             .unwrap_or_default();
 
         if !title.is_empty() {

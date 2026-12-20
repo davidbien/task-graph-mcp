@@ -907,11 +907,7 @@ async fn api_activity_list(
         let description = match event.event_type {
             crate::db::dashboard::ActivityEventType::TaskTransition => {
                 let task_id = event.task_id.as_deref().unwrap_or("unknown");
-                let task_short = if task_id.len() > 30 {
-                    format!("{}...", &task_id[..27])
-                } else {
-                    task_id.to_string()
-                };
+                let task_short = truncate_string(task_id, 30);
                 let status = event.to_status.as_deref().unwrap_or("unknown");
                 format!(
                     r#"Task <a href="/tasks/{}" class="task-link">{}</a> transitioned to <span class="badge badge-{}">{}</span>"#,
@@ -931,11 +927,7 @@ async fn api_activity_list(
             }
             crate::db::dashboard::ActivityEventType::FileClaim => {
                 let file_path = event.file_path.as_deref().unwrap_or("unknown");
-                let file_short = if file_path.len() > 40 {
-                    format!("...{}", &file_path[file_path.len() - 37..])
-                } else {
-                    file_path.to_string()
-                };
+                let file_short = truncate_start(file_path, 40);
                 format!(
                     r#"File <span class="file-path">{}</span> was marked"#,
                     html_escape(&file_short)
@@ -943,11 +935,7 @@ async fn api_activity_list(
             }
             crate::db::dashboard::ActivityEventType::FileRelease => {
                 let file_path = event.file_path.as_deref().unwrap_or("unknown");
-                let file_short = if file_path.len() > 40 {
-                    format!("...{}", &file_path[file_path.len() - 37..])
-                } else {
-                    file_path.to_string()
-                };
+                let file_short = truncate_start(file_path, 40);
                 format!(
                     r#"File <span class="file-path">{}</span> was unmarked"#,
                     html_escape(&file_short)
@@ -1446,13 +1434,7 @@ async fn api_tasks_list(
             .title
             .as_deref()
             .filter(|t| !t.is_empty())
-            .map(|t| {
-                if t.len() > 50 {
-                    format!("{}...", &t[..47])
-                } else {
-                    t.to_string()
-                }
-            })
+            .map(|t| truncate_string(t, 50))
             .unwrap_or_else(|| "-".to_string());
 
         // Parse tags (stored as JSON array string)
@@ -1488,7 +1470,7 @@ async fn api_tasks_list(
                 <td>{owner}</td>
             </tr>"#,
             id = html_escape(&task.id),
-            id_short = if task.id.len() > 20 { format!("{}...", &task.id[..17]) } else { task.id.clone() },
+            id_short = truncate_string(&task.id, 20),
             title = html_escape(&title_display),
             title_full = html_escape(task.title.as_deref().unwrap_or("")),
             badge_class = badge_class,
@@ -1624,13 +1606,7 @@ async fn api_tasks_search(
                 .title
                 .as_deref()
                 .filter(|t| !t.is_empty())
-                .map(|t| {
-                    if t.len() > 60 {
-                        format!("{}...", &t[..57])
-                    } else {
-                        t.to_string()
-                    }
-                })
+                .map(|t| truncate_string(t, 60))
                 .unwrap_or_else(|| "-".to_string());
 
             html.push_str(&format!(
@@ -1641,11 +1617,7 @@ async fn api_tasks_search(
                     <td>{priority}</td>
                 </tr>"#,
                 id = html_escape(&task.id),
-                id_short = if task.id.len() > 20 {
-                    format!("{}...", &task.id[..17])
-                } else {
-                    task.id.clone()
-                },
+                id_short = truncate_string(&task.id, 20),
                 title = html_escape(&title_display),
                 badge_class = badge_class,
                 status = task.status,
@@ -1747,11 +1719,7 @@ async fn api_tasks_search(
                 <td class="search-score">{score}</td>
             </tr>"#,
             id = html_escape(&result.task_id),
-            id_short = if result.task_id.len() > 20 {
-                format!("{}...", &result.task_id[..17])
-            } else {
-                result.task_id.clone()
-            },
+            id_short = truncate_string(&result.task_id, 20),
             title = title_display,
             badge_class = badge_class,
             status = result.status,
@@ -2335,11 +2303,7 @@ async fn api_file_marks_list(State(state): State<DashboardServer>) -> Html<Strin
                 format!(
                     r#"<a href="/tasks/{}" class="task-link">{}</a>"#,
                     html_escape(t),
-                    if t.len() > 20 {
-                        format!("{}...", &t[..17])
-                    } else {
-                        t.clone()
-                    }
+                    truncate_string(t, 20)
                 )
             })
             .unwrap_or_else(|| "-".to_string());
@@ -2875,11 +2839,25 @@ fn sanitize_mermaid_id(id: &str) -> String {
 }
 
 /// Truncate a string to a maximum length, adding ellipsis if needed.
+/// Counts characters, never bytes: a byte cut inside a character ( "λ" ) panics, and a panic in a dashboard
+/// handler leaves the page at "Loading tasks..." for good.
 fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+        let head: String = s.chars().take(max_len.saturating_sub(3)).collect();
+        format!("{}...", head)
+    }
+}
+
+/// The last characters of `s`, led by "...", when it is longer than `max_len` characters ( a file path ).
+fn truncate_start(s: &str, max_len: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_len {
+        s.to_string()
+    } else {
+        let tail: String = s.chars().skip(n - max_len.saturating_sub(3)).collect();
+        format!("...{}", tail)
     }
 }
 
@@ -4172,5 +4150,24 @@ mod tests {
         .0;
         assert!(bulk_plain.success);
         assert_eq!(bulk_plain.affected, 1);
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::{truncate_start, truncate_string};
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let title =
+            "Q2 - the λ-calculus reading: every rule, its reason, and the day it was learned";
+        let t = truncate_string(title, 50);
+        assert_eq!(t.chars().count(), 50);
+        assert!(t.ends_with("..."));
+        assert_eq!(truncate_string("short", 50), "short");
+        let path = "/data/dv/λ/ünïcode/a/very/long/path/to/some/file/in/the/tree.rs";
+        let p = truncate_start(path, 40);
+        assert_eq!(p.chars().count(), 40);
+        assert!(p.starts_with("...") && p.ends_with("tree.rs"));
     }
 }
