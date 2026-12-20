@@ -6,6 +6,9 @@ use crate::types::TaskSequenceEvent;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
+/// The `reason` a `record_report_event` row begins with; a coordinator's wait passes it.
+pub const REPORT_EVENT: &str = "report attached";
+
 /// Record a state transition and accumulate time if transitioning from a timed state.
 ///
 /// Uses snapshot pattern: only records the new status value. Previous status
@@ -498,6 +501,31 @@ impl Database {
     ) -> Result<i64> {
         let now = now_ms();
         let reason = format!("question: {}", question);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO task_sequence (task_id, worker_id, status, phase, reason, timestamp)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
+                params![task_id, worker_id, reason, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Record that a `report` was attached to a task ( David, 2026-12-20, asked by linux-invalid ): a report
+    /// added after the task left `working` - an addendum - must wake the coordinator as a state change does,
+    /// whatever the seat remembers to do next. `reason` is `report attached` ( and the attachment's name ).
+    pub fn record_report_event(
+        &self,
+        task_id: &str,
+        worker_id: Option<&str>,
+        name: &str,
+    ) -> Result<i64> {
+        let now = now_ms();
+        let reason = if name.trim().is_empty() {
+            REPORT_EVENT.to_string()
+        } else {
+            format!("{}: {}", REPORT_EVENT, name.trim())
+        };
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO task_sequence (task_id, worker_id, status, phase, reason, timestamp)

@@ -666,6 +666,63 @@ async fn completed_row_in_history_and_dashboard_names_worker() {
     );
 }
 
+/// A `report` attached to a task already past `working` ( a late addendum ) wakes the coordinator's wait, as a
+/// state change does ( David, 2026-12-20: invalid-APP-CLOUDTEST-MAC's second report woke no one ). The seat's own
+/// wait is not woken by its own report; another attachment type wakes no one.
+#[tokio::test]
+async fn report_attachment_wakes_the_coordinator_not_the_seat() {
+    let (db, _notify, handler, ctx) = make_handler();
+    call_json(&handler, &ctx, "connect", json!({ "worker_id": "seat1" })).await;
+    call_json(&handler, &ctx, "create", json!({ "id": "t1", "title": "One" })).await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "seat1", "task": "t1", "status": "working" }),
+    )
+    .await;
+    call_json(
+        &handler,
+        &ctx,
+        "update",
+        json!({ "worker_id": "seat1", "task": "t1", "status": "completed", "force": true }),
+    )
+    .await;
+    let start = db.get_max_sequence_id().unwrap();
+
+    call_json(
+        &handler,
+        &ctx,
+        "attach",
+        json!({ "agent": "seat1", "task": "t1", "type": "note", "content": "a note" }),
+    )
+    .await;
+    let all = call_json(&handler, &ctx, "wait_for_events", json!({ "since_id": start, "timeout_s": 0 })).await;
+    assert_eq!(all["timed_out"], true, "a note wakes no one: {:?}", all);
+
+    call_json(
+        &handler,
+        &ctx,
+        "attach",
+        json!({ "agent": "seat1", "task": "t1", "type": "report", "name": "addendum", "content": "more found" }),
+    )
+    .await;
+    let all = call_json(&handler, &ctx, "wait_for_events", json!({ "since_id": start, "timeout_s": 0 })).await;
+    let ev = all["events"].as_array().unwrap();
+    assert_eq!(ev.len(), 1, "the coordinator wakes once: {:?}", ev);
+    let line = ev[0].as_str().unwrap();
+    assert!(line.contains("t1 report attached: addendum by seat1"), "{}", line);
+
+    let mine = call_json(
+        &handler,
+        &ctx,
+        "wait_for_events",
+        json!({ "since_id": start, "timeout_s": 0, "worker_ids": ["seat1"] }),
+    )
+    .await;
+    assert_eq!(mine["timed_out"], true, "the seat is not woken by its own report: {:?}", mine);
+}
+
 /// Cursors now, so a following wait sees only what happens after this call.
 async fn cursors_now(handler: &ToolHandler, ctx: &ToolContext) -> Value {
     let res = call_json(handler, ctx, "wait_for_events", json!({ "timeout_s": 0 })).await;

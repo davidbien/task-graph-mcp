@@ -874,6 +874,15 @@ fn matches_event(ev: &TaskSequenceEvent, worker: Option<&str>, opts: &WaitOption
         return true;
     }
 
+    // A report attached: for a coordinator's wait ( no seat filter ), never the seat's own.
+    if ev
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(crate::db::state_transitions::REPORT_EVENT))
+    {
+        return opts.worker_ids.is_none();
+    }
+
     false
 }
 

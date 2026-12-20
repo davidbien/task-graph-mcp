@@ -400,6 +400,13 @@ pub fn attach(
             final_file_path.clone(),
         )?;
 
+        if attachment_type == "report" {
+            let seat = _agent_id
+                .clone()
+                .or_else(|| db.get_task(task_id).ok().flatten().and_then(|t| t.worker_id));
+            db.record_report_event(task_id, seat.as_deref(), &name)?;
+        }
+
         let mut result = json!({
             "task_id": task_id,
             "type": &attachment_type,
