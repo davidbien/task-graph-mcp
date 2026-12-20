@@ -448,9 +448,12 @@ def _version(name):
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
-def remote_client_command(client, model, effort, home):
+def remote_client_command(client, model, effort, home, copy_settings=True):
     if client == "agy":   # cmd.exe cannot be given the settings' quotes: they go in a file there, named by its path
         path = home + "\\.gemini\\tg-turbo-settings.json"
+        if not copy_settings:   # a dry run touches nothing on the host ( no ssh )
+            return [home + "\\.gemini\\bin\\agy.exe", "--model", model, "--dangerously-skip-permissions",
+                    "--settings", path]
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(AGY_TURBO, f)
         try:
@@ -549,7 +552,7 @@ def main():
             models = agy_models(home)
             a.effort, label = check_agy_model(a.model, a.effort, models)
         a.effort = a.effort or "medium"
-        cmd = remote_client_command(a.client, a.model, a.effort, home)
+        cmd = remote_client_command(a.client, a.model, a.effort, home, copy_settings=not a.dry_run)
         start_sentence = render_start_sentence(template, a.seat, home, "\\")
     else:
         a.machine = a.machine or default_machine()
