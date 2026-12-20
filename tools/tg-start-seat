@@ -97,18 +97,6 @@ def agy_models(home=None):
         except (OSError, subprocess.TimeoutExpired) as e:
             raise SystemExit("tg-start-seat: could not run `%s models` to check the model: %s" % (exe, e))
     models = parse_agy_models(r.stdout)
-    if not models and HOST and "sign in" in (r.stderr + r.stdout).lower():
-        # agy over a plain ssh login has no sign-in ( machines.md, the cabin PC ); the seat itself runs in the
-        #  desktop logon, where it is signed in. Check the model against this machine's agy, which offers the same
-        #  ids ( linux-invalid, 2026-12-20 ).
-        print("tg-start-seat: `agy models` on %s needs a sign-in over ssh; the model is checked against this "
-              "machine's agy" % HOST, file=sys.stderr)
-        exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
-        try:
-            r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise SystemExit("tg-start-seat: could not run `%s models` to check the model: %s" % (exe, e))
-        models = parse_agy_models(r.stdout)
     if not models:
         raise SystemExit("tg-start-seat: `agy models` listed no model%s, so the model cannot be checked: %s"
                          % (" on %s" % HOST if HOST else "", (r.stderr or r.stdout).strip()[-300:]))
