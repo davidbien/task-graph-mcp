@@ -29,6 +29,7 @@ pub struct GradeInput {
     pub effort: Option<String>,
     pub estimate_ms: Option<i64>,
     pub sanitizer: Option<String>,
+    pub version: Option<String>,
     pub waits_on: Option<String>,
     pub reason: Option<String>,
 }
@@ -50,6 +51,8 @@ pub struct Grade {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sanitizer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub waits_on: Option<String>,
     pub graded_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,7 @@ fn row_to_grade(r: &rusqlite::Row<'_>) -> rusqlite::Result<Grade> {
         effort: r.get("effort")?,
         estimate_ms: r.get("estimate_ms")?,
         sanitizer: r.get("sanitizer")?,
+        version: r.get("version")?,
         waits_on: r.get("waits_on")?,
         graded_by: r.get("graded_by")?,
         reason: r.get("reason")?,
@@ -156,6 +160,9 @@ pub fn normalise(input: &GradeInput) -> Result<GradeInput> {
     }
     if let Some(s) = g.sanitizer.as_mut() {
         *s = s.trim().to_ascii_lowercase();
+    }
+    if let Some(v) = g.version.as_mut() {
+        *v = v.trim().to_string();
     }
     if let Some(p) = g.project.as_mut() {
         *p = p.trim().to_string();
@@ -288,6 +295,7 @@ fn same_grade_values(a: &Grade, b: &Grade) -> bool {
         && a.effort == b.effort
         && a.estimate_ms == b.estimate_ms
         && a.sanitizer == b.sanitizer
+        && a.version == b.version
         && a.waits_on == b.waits_on
 }
 
@@ -345,6 +353,7 @@ impl Database {
                     &pins,
                     &mut pinned_skipped,
                 ),
+                version: pick(&g.version, o(|x| x.version.clone())),
                 waits_on: pick(&g.waits_on, o(|x| x.waits_on.clone())),
                 graded_by: by.to_string(),
                 reason: g.reason.clone(),
@@ -362,8 +371,8 @@ impl Database {
             }
             tx.execute(
                 "INSERT INTO task_grades (task_id, project, class, grade_set, effort, estimate_ms, sanitizer,
-                     waits_on, graded_by, reason, graded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     waits_on, graded_by, reason, graded_at, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     row.task_id,
                     row.project,
@@ -375,7 +384,8 @@ impl Database {
                     row.waits_on,
                     row.graded_by,
                     row.reason,
-                    row.graded_at
+                    row.graded_at,
+                    row.version
                 ],
             )?;
             if let Some(ms) = row.estimate_ms {
@@ -436,6 +446,7 @@ impl Database {
                 || g.effort.is_some()
                 || g.estimate_ms.is_some()
                 || g.sanitizer.is_some()
+                || g.version.is_some()
                 || g.waits_on.is_some();
 
             if has_grade_edit {
@@ -448,6 +459,7 @@ impl Database {
                     effort: pick(&g.effort, o(|x| x.effort.clone())),
                     estimate_ms: g.estimate_ms.or(old.as_ref().and_then(|x| x.estimate_ms)),
                     sanitizer: pick(&g.sanitizer, o(|x| x.sanitizer.clone())),
+                    version: pick(&g.version, o(|x| x.version.clone())),
                     waits_on: pick(&g.waits_on, o(|x| x.waits_on.clone())),
                     graded_by: by.to_string(),
                     reason: g.reason.clone(),
@@ -455,8 +467,8 @@ impl Database {
                 };
                 tx.execute(
                     "INSERT INTO task_grades (task_id, project, class, grade_set, effort, estimate_ms, sanitizer,
-                         waits_on, graded_by, reason, graded_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         waits_on, graded_by, reason, graded_at, version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         row.task_id,
                         row.project,
@@ -468,7 +480,8 @@ impl Database {
                         row.waits_on,
                         row.graded_by,
                         row.reason,
-                        row.graded_at
+                        row.graded_at,
+                        row.version
                     ],
                 )?;
                 if let Some(ms) = row.estimate_ms {

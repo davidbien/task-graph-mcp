@@ -1000,7 +1000,7 @@ async fn finding_filed_regraded_and_charted() {
             "create",
             json!({ "id": "F1", "title": "Parser drops a field", "worker_id": "carbon1-alpha",
                     "grade": { "project": "alpha", "class": "soon", "set": "carbon", "effort": "medium",
-                               "estimate_ms": 1_800_000, "sanitizer": "asan" } }),
+                               "estimate_ms": 1_800_000, "sanitizer": "asan", "version": " v1.0.x " } }),
             &ctx,
         )
         .await
@@ -1030,6 +1030,11 @@ async fn finding_filed_regraded_and_charted() {
     assert_eq!(g.grade_set.as_deref(), Some("opus/neon"));
     assert_eq!(g.effort.as_deref(), Some("medium"), "carried over");
     assert_eq!(g.sanitizer.as_deref(), Some("asan"), "carried over");
+    assert_eq!(
+        g.version.as_deref(),
+        Some("v1.0.x"),
+        "trimmed, carried over"
+    );
     assert_eq!(g.graded_by, "orc8");
     let h = db.grade_history("F1").unwrap();
     assert_eq!(h.len(), 2);
@@ -1042,7 +1047,7 @@ async fn finding_filed_regraded_and_charted() {
             .await
             .unwrap(),
     );
-    assert!(chart.contains("| F1 | Parser drops a field | release | Opus / Neon | medium | 30m | asan | pending | owner |"), "{}", chart);
+    assert!(chart.contains("| F1 | Parser drops a field | release | v1.0.x | Opus / Neon | medium | 30m | asan | pending | owner |"), "{}", chart);
     assert!(!chart.contains("F2"), "{}", chart);
     assert!(chart.contains("Opus / Neon: 1 medium"), "{}", chart);
 
@@ -1061,6 +1066,22 @@ async fn finding_filed_regraded_and_charted() {
             .unwrap(),
     );
     assert!(nits.contains("F2") && !nits.contains("| F1 |"), "{}", nits);
+
+    // A version filter narrows; "-" lists findings with none.
+    let v1 = text_of(
+        handler
+            .call_tool("findings", json!({ "version": "v1.0.x" }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(v1.contains("| F1 |") && !v1.contains("F2"), "{}", v1);
+    let none = text_of(
+        handler
+            .call_tool("findings", json!({ "version": ["-"] }), &ctx)
+            .await
+            .unwrap(),
+    );
+    assert!(none.contains("F2") && !none.contains("| F1 |"), "{}", none);
 
     // A bad class is refused, and create makes no task with a bad grade.
     assert!(

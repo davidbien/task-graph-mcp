@@ -21,6 +21,7 @@ pub fn grade_properties() -> Value {
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "The effort level that set runs it at." },
         "estimate_ms": { "type": "integer", "description": "Estimated session time in milliseconds ( also sets the task's time_estimate_ms )." },
         "sanitizer": { "type": "string", "description": "The sanitizer run needed after it lands: none, asan, ubsan, asan+ubsan, ..." },
+        "version": { "type": "string", "description": "Which release it is for: v1, v1.0.x, v1.x, ... Empty string clears." },
         "waits_on": { "type": "string", "description": "What it waits on besides its blocking tasks ( e.g. the owner ). Empty string clears." },
         "reason": { "type": "string", "description": "Why this grade ( kept in the grading history )." }
     })
@@ -40,17 +41,18 @@ pub fn get_tools() -> Vec<Tool> {
     vec![
         make_tool(
             "grade",
-            "File or regrade a finding: give a task its project, class ( release/soon/nit/later ), set ( opus/neon or fable/carbon ), effort, estimate, sanitizer run and waits-on. A reader grades what it files; the coordinator regrades. Fields left out keep their current value; each grade is kept in the task's grading history. A graded task is never deleted ( cancel it instead ); reopen a regression with update(status=\"pending\").",
+            "File or regrade a finding: give a task its project, class ( release/soon/nit/later ), set ( opus/neon or fable/carbon ), effort, estimate, sanitizer run, version ( the release it is for ) and waits-on. A reader grades what it files; the coordinator regrades. Fields left out keep their current value; each grade is kept in the task's grading history. A graded task is never deleted ( cancel it instead ); reopen a regression with update(status=\"pending\").",
             grade_props,
             vec!["worker_id", "task"],
         ),
         make_tool(
             "findings",
-            "The chart: a project's findings, one row each ( Id, What, Class, Deal to, Effort, Estimate, Sanitizer, Status, Waits on ) with counts by set and effort. Filter by project, class, set, open/closed, and a closed-date range ( closed_since=\"today\" ).",
+            "The chart: a project's findings, one row each ( Id, What, Class, Version, Deal to, Effort, Estimate, Sanitizer, Status, Waits on ) with counts by set and effort. Filter by project, class, version, set, open/closed, and a closed-date range ( closed_since=\"today\" ).",
             json!({
                 "project": { "type": "string", "description": "Project ( seat-name suffix ); also lists its sub-projects ( parts join with an underscore, never a dash: beta lists beta_ui ). Omit for all." },
                 "class": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "release, soon, nit, later, or several." },
                 "set": { "type": "string", "description": "opus/neon or fable/carbon." },
+                "version": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "The release it is for ( v1, v1.0.x, ... ), or several; \"-\" for findings with none." },
                 "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "open ( default ): not completed or cancelled. closed: completed or cancelled." },
                 "closed_since": { "type": "string", "description": "Closed on or after: today, yesterday, YYYY-MM-DD or an RFC 3339 time ( local day )." },
                 "closed_until": { "type": "string", "description": "Closed before the end of this day ( same forms )." },
@@ -72,6 +74,7 @@ pub fn grade_input(args: &Value) -> GradeInput {
         effort: get_string(args, "effort"),
         estimate_ms: get_i64(args, "estimate_ms"),
         sanitizer: get_string(args, "sanitizer"),
+        version: get_string(args, "version"),
         waits_on: get_string(args, "waits_on"),
         reason: get_string(args, "reason"),
     }
@@ -137,7 +140,7 @@ fn fmt_estimate(ms: Option<i64>) -> String {
 
 fn chart(rows: &[Finding], states: &StatesConfig) -> String {
     let mut out = String::from(
-        "| Id | What ( one line ) | Class | Deal to | Effort | Estimate | Sanitizer | Status | Waits on |\n|---|---|---|---|---|---|---|---|---|\n",
+        "| Id | What ( one line ) | Class | Version | Deal to | Effort | Estimate | Sanitizer | Status | Waits on |\n|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for f in rows {
         let g = &f.grade;
@@ -146,10 +149,11 @@ fn chart(rows: &[Finding], states: &StatesConfig) -> String {
             (_, s) => s.to_string(),
         };
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             f.grade.task_id,
             f.title.replace('|', "/"),
             g.class.as_deref().unwrap_or("-"),
+            g.version.as_deref().unwrap_or("-"),
             g.grade_set.as_deref().map(set_label).unwrap_or("-"),
             g.effort.as_deref().unwrap_or("-"),
             fmt_estimate(g.estimate_ms),
@@ -265,6 +269,11 @@ pub fn findings(
             .collect::<Vec<_>>()
     });
     let set = get_string(&args, "set").and_then(|s| crate::db::grades::set_of(&s));
+    let versions = get_string_or_array(&args, "version").map(|v| {
+        v.into_iter()
+            .map(|x| x.trim().to_string())
+            .collect::<Vec<_>>()
+    });
     let state = get_string(&args, "state").unwrap_or_else(|| "open".into());
     let since = get_string(&args, "closed_since")
         .map(|s| day_bound(&s, false))
@@ -293,6 +302,12 @@ pub fn findings(
                 .is_none_or(|cs| f.grade.class.as_ref().is_some_and(|c| cs.contains(c)))
         })
         .filter(|f| set.is_none_or(|s| f.grade.grade_set.as_deref() == Some(s)))
+        .filter(|f| {
+            versions.as_ref().is_none_or(|vs| {
+                vs.iter()
+                    .any(|v| f.grade.version.as_deref().unwrap_or("-") == v.as_str())
+            })
+        })
         .filter(|f| {
             let closed = is_closed(&f.status, states);
             match state.as_str() {
