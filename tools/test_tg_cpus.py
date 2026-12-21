@@ -194,6 +194,17 @@ class TgCpus(unittest.TestCase):
         self.assertEqual(rc, 69)
         self.assertIn("not connected", err)
 
+    def test_a_job_that_is_no_seat_runs_under_its_own_name(self):
+        k = self.tool("run", "--job", "nightly", "--min", "2", *self.sleeper(), seat="")
+        pids = [int(x) for x in self.file("pids").split()]
+        self.assertEqual([(r["worker_id"], r["job"]) for r in self.rows()], [("nightly", True)])
+        self.assertIn("nightly ( job )", self.done(self.tool("list"))[1])
+        k.kill()
+        self.ends_clean(pids)
+        rc, _, err = self.done(self.tool("run", "--job", "a-t", "--min", "1", "--", "true", seat=""))
+        self.assertEqual(rc, 69)
+        self.assertIn("not a seat's", err)
+
     # ---- the gaps: every way it can end
 
     def ends_clean(self, pids):

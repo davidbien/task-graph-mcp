@@ -4,6 +4,7 @@
   tg-cpus run --min 8 --max 16 -- ninja -j {n}          any CPUs: efficiency ones first, then performance ones
   tg-cpus run --kind p --min 2 --max 4 -- CMD           whole performance cores, both threads of each
   tg-cpus run --kind timing --min 4 --max 6 -- CMD      the same, and your other processes are moved off them
+  tg-cpus run --job pente-daily --min 4 --max 8 -- CMD  a job that is no seat ( a nightly service ), under its own name
   tg-cpus list                                          who holds and who waits for what
   tg-cpus keep ID                                       "yes, still using them", to the server's question
 
@@ -13,6 +14,9 @@ number of cores ( --kind p, timing ), {cpus} their list; the same are in the env
 and TG_CPUS, and CMAKE_BUILD_PARALLEL_LEVEL and CTEST_PARALLEL_LEVEL are {n} unless already set.
 
   --seat S      your seat ( default: $TG_SEAT, else the name of the tmux session you run in )
+  --job NAME    in place of --seat, for what is no seat: a service, a script run by hand. The name is yours to
+                choose; it is what `list` shows. The server's address and token are found as tg-wait finds them
+                ( ~/.config/task-graph-mcp.env ), so a service of the same user needs nothing more
   --task T      your task: the reservation also ends when it is no longer working
   --note TEXT   shown in `list`
   --wait SECS   give up ( exit 75 ) if not granted by then; default: wait for ever
@@ -544,7 +548,10 @@ def run(a):
     if not 1 <= a.min <= (a.max or a.min):
         say("give 1 <= --min <= --max")
         return 2
-    seat = seat_name(a.seat)
+    if a.job and a.seat:
+        say("--job or --seat, not both")
+        return 2
+    seat = a.job or seat_name(a.seat)
     server = Server.find()
     if LINUX:
         Moved.restore_orphans()
@@ -557,7 +564,7 @@ def run(a):
         for s in signals:
             signal.signal(s, on_signal)
         r = reserve(server, {"machine": machine_name(), "worker_id": seat, "task": a.task, "kind": a.kind,
-                             "min": a.min, "max": a.max or a.min, "note": a.note or " ".join(command)[:120]})
+                             "min": a.min, "max": a.max or a.min, "job": bool(a.job), "note": a.note or " ".join(command)[:120]})
         rid = r["id"]
         guard_.tell(url=server.url, token=server.token, id=rid, seat=seat)
         started, told = time.monotonic(), False
@@ -663,7 +670,7 @@ def show(_a):
             cpu_list(m["e_cpus"]) or "none"))
         for r in rows:
             print("  %d %s %s: %s %d-%d%s  %s" % (
-                r["id"], r["status"], r["worker_id"], r["kind"], r["min"], r["max"],
+                r["id"], r["status"], r["worker_id"] + (" ( job )" if r.get("job") else ""), r["kind"], r["min"], r["max"],
                 ", CPUs " + cpu_list(r["cpus"]) if r["cpus"] else "", r.get("note") or ""))
     return 0
 
@@ -678,6 +685,7 @@ def main():
     p.add_argument("--max", type=int)
     p.add_argument("--kind", choices=("any", "p", "timing"), default="any")
     p.add_argument("--seat")
+    p.add_argument("--job")
     p.add_argument("--task")
     p.add_argument("--note")
     p.add_argument("--wait", type=float)

@@ -11,6 +11,8 @@
 //! - It ends on release, when `tg-cpus` has been silent for `SILENT_MS` ( it was killed ), when its seat is gone, when
 //!   its task is no longer `working`, or when it is reclaimed: someone waits, the command has used under a tenth of
 //!   it for `IDLE_MS`, its seat was asked, and `ANSWER_MS` later it is still idle.
+//! - A job that is no seat ( a nightly service ) reserves under a name of its own ( `job` ): the same life, but no
+//!   seat to end with and none to ask - idle while another waits, it is taken back after the same nine minutes.
 //! - A `tg-cpus` the server could not hear ( a network fault ) gets the same CPUs back if they are still free.
 
 use super::worktrees::resolve_machine_in_tx;
@@ -41,6 +43,8 @@ pub struct CpuReservation {
     pub id: i64,
     pub machine: String,
     pub worker_id: String,
+    /// Not a seat: a job under a name of its own.
+    pub job: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub kind: String,
@@ -71,6 +75,7 @@ pub struct ReserveInput {
     pub min: u32,
     pub max: u32,
     pub note: Option<String>,
+    pub job: bool,
 }
 
 /// What one look at a holder's use led to.
@@ -127,7 +132,7 @@ pub fn allocate(
 }
 
 const COLS: &str = "id, machine, worker_id, task_id, kind, min_count, max_count, note, status, cpus, end_reason, \
-                    created_at, granted_at, idle_since, asked_at";
+                    created_at, granted_at, idle_since, asked_at, job";
 
 fn row(r: &Row) -> rusqlite::Result<CpuReservation> {
     let cpus: String = r.get(9)?;
@@ -147,6 +152,7 @@ fn row(r: &Row) -> rusqlite::Result<CpuReservation> {
         granted_at: r.get(12)?,
         idle_since: r.get(13)?,
         asked_at: r.get(14)?,
+        job: r.get(15)?,
     })
 }
 
@@ -201,7 +207,7 @@ fn end(conn: &Connection, id: i64, reason: &str, now: i64) -> Result<bool> {
 fn settle(conn: &Connection, machine: &str, now: i64) -> Result<()> {
     conn.execute(
         "UPDATE cpu_reservations SET status = 'ended', end_reason = 'seat gone', ended_at = ?2
-         WHERE machine = ?1 AND status != 'ended' AND worker_id NOT IN (SELECT id FROM workers)",
+         WHERE machine = ?1 AND status != 'ended' AND job = 0 AND worker_id NOT IN (SELECT id FROM workers)",
         params![machine, now],
     )?;
     conn.execute(
@@ -327,8 +333,14 @@ impl Database {
                 params![i.worker_id],
                 |r| r.get(0),
             )?;
-            if !seat {
-                bail!("seat {} is not connected", i.worker_id);
+            if i.job && (seat || i.worker_id.trim().is_empty()) {
+                bail!("a job's name is its own, not a seat's ( '{}' )", i.worker_id);
+            }
+            if !i.job && !seat {
+                bail!(
+                    "seat {} is not connected ( a job that is no seat: tg-cpus run --job <name> )",
+                    i.worker_id
+                );
             }
             if let Some(t) = &i.task_id {
                 let status: Option<String> = tx
@@ -346,9 +358,9 @@ impl Database {
             }
             tx.execute(
                 "INSERT INTO cpu_reservations
-                    (machine, worker_id, task_id, kind, min_count, max_count, note, status, created_at, seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8, ?8)",
-                params![machine, i.worker_id, i.task_id, i.kind, i.min, i.max, i.note, now],
+                    (machine, worker_id, task_id, kind, min_count, max_count, note, status, created_at, seen_at, job)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8, ?8, ?9)",
+                params![machine, i.worker_id, i.task_id, i.kind, i.min, i.max, i.note, now, i.job],
             )?;
             let id = tx.last_insert_rowid();
             settle(&tx, &machine, now)?;
@@ -640,6 +652,7 @@ mod tests {
                 min: 2,
                 max: 2,
                 note: None,
+                job: false,
             })
             .unwrap();
         db.with_conn(|c| {
@@ -744,6 +757,41 @@ mod tests {
         assert!(db.keep_cpus(h.id, "b").is_err());
         db.release_cpus(h.id, "a").unwrap();
         assert_eq!(db.release_cpus(h.id, "a").unwrap().status, "ended");
+    }
+
+    #[test]
+    fn a_job_that_is_no_seat_reserves_under_its_own_name_and_is_taken_back_unasked() {
+        let db = setup();
+        let job = |name: &str| {
+            db.reserve_cpus(&ReserveInput {
+                machine: "box".into(),
+                worker_id: name.into(),
+                kind: "p".into(),
+                min: 8,
+                max: 8,
+                job: true,
+                ..Default::default()
+            })
+        };
+        assert!(job("a").is_err(), "a seat's name is not a job's");
+        let j = job("nightly").unwrap();
+        assert_eq!((j.status.as_str(), j.job), ("held", true));
+        assert_eq!(
+            db.open_cpu_reservations(None).unwrap().len(),
+            1,
+            "no seat to end with"
+        );
+        let w = ask(&db, "b", "p", 1, 1);
+        let t0 = now_ms();
+        let steps: Vec<IdleStep> = (0..20)
+            .map(|k| {
+                let now = t0 + k * 30_000;
+                db.poll_cpus(w.id, "b", None, now).unwrap();
+                db.poll_cpus(j.id, "nightly", Some(0.0), now).unwrap().1
+            })
+            .filter(|s| *s != IdleStep::Nothing)
+            .collect();
+        assert_eq!(steps, vec![IdleStep::Ask, IdleStep::Reclaimed]);
     }
 
     #[test]

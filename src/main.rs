@@ -1591,6 +1591,9 @@ struct CpuReservePayload {
     max: u32,
     #[serde(default)]
     note: Option<String>,
+    /// The asker is no seat: `worker_id` is the job's own name.
+    #[serde(default)]
+    job: bool,
 }
 
 /// `POST /api/cpus`: ask for CPUs. The answer is `held` with its CPUs, or `waiting`.
@@ -1607,6 +1610,7 @@ async fn api_reserve_cpus(
             min: p.min,
             max: p.max,
             note: p.note,
+            job: p.job,
         })?;
         Ok(json!({ "reservation": r }))
     })
@@ -1647,7 +1651,7 @@ async fn api_cpu_word(
                         id, r.machine
                     )),
                 };
-                if let Some(text) = text {
+                if let Some(text) = text.filter(|_| !r.job) {
                     db.post_notice(std::slice::from_ref(&p.worker_id), &[], "task-graph", &text)?;
                     notify.broadcast_mutations(&[MutationKind::AgentChanged], "cpu_notice");
                 }
