@@ -60,8 +60,9 @@
         table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.6rem; }
         th, td { text-align: left; padding: 0.45rem 0.65rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
         th { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+        tr.who td { padding-top: 0.9rem; }
         td a { color: var(--info); }
-        td.num { font-variant-numeric: tabular-nums; }
+        td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
         td code { font-size: 0.8rem; overflow-wrap: anywhere; }
         .pill { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0.1rem 0.45rem; border-radius: 1rem; border: 1px solid; }
         .held-pill { color: var(--success); }
@@ -150,29 +151,41 @@ function cpusHtml(m) {
   return `<div class="cpus">${p}${e}</div>`;
 }
 
-function holder(r) {
+// One task may hold several reservations at once, each for one command: they are shown together under it.
+function holder(rs) {
+  const r = rs[0];
+  const seats = [...new Set(rs.map(x => x.worker_id))].join(", ");
+  const held = rs.filter(x => x.status === "held");
+  const cpus = held.reduce((n, x) => n + x.cpus.length, 0);
+  const sum = rs.length > 1 ? `<div><b>${cpus} CPUs in all</b>, in ${held.length} separate reservations${
+    held.length < rs.length ? `, ${rs.length - held.length} more waiting` : ""}</div>` : "";
   if (r.task_id) return `<a href="/tasks/${encodeURIComponent(r.task_id)}">${esc(r.task_id)}</a>`
     + (r.task_title && r.task_title !== r.task_id ? ` ${esc(r.task_title)}` : "")
-    + `<div class="muted">${esc(r.worker_id)}</div>`;
-  return `${esc(r.worker_id)}<div class="muted">${r.job ? "job" : "seat, no task named"}</div>`;
+    + `<div class="muted">${esc(seats)}</div>${sum}`;
+  return `${esc(r.worker_id)}<div class="muted">${r.job ? "job" : "seat, no task named"}</div>${sum}`;
 }
 
 function reservationsHtml(m, now) {
   if (!m.reservations.length) return "";
-  const rows = m.reservations.map(r => {
+  const groups = new Map();
+  for (const r of m.reservations) {
+    const key = r.task_id ? "task " + r.task_id : "name " + r.worker_id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const rows = [...groups.values()].map(rs => `<tr class="who"><td colspan="5">${holder(rs)}</td></tr>` + rs.map(r => {
     const unit = r.kind === "any" ? "CPUs" : "performance cores";
     const want = r.min === r.max ? r.min : `${r.min} to ${r.max}`;
     const got = r.status === "held" ? `${r.cpus.length} CPUs` : "-";
     return `<tr>
-      <td>${holder(r)}</td>
       <td><span class="pill ${r.status === "held" ? "held-pill" : "waiting-pill"}">${esc(r.status)}</span></td>
       <td class="num">${got}</td>
       <td class="num">${want} ${unit}${r.kind === "timing" ? ", for timing" : ""}</td>
       <td class="num">${span(now - (r.granted_at ?? r.created_at))}${r.idle_since ? `<div class="stale">idle ${span(now - r.idle_since)}</div>` : ""}</td>
       <td><code>${esc(r.note)}</code></td>
     </tr>`;
-  }).join("");
-  return `<table><thead><tr><th>Task or job</th><th>Status</th><th>Has</th><th>Asked for</th><th>For</th><th>Command</th></tr></thead>
+  }).join("")).join("");
+  return `<table><thead><tr><th>Status</th><th>Has</th><th>Asked for</th><th>For</th><th>Command</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
 }
 
