@@ -372,7 +372,7 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 /// Resolve `raw` against registered machines (case-insensitive match on canonical `name` or
 /// `aliases`). When no machine is registered at all, returns `raw.trim()` unchanged so installs
 /// that do not use the registry keep working as before.
-fn resolve_machine_in_tx(conn: &Connection, raw: &str, field: &str) -> Result<String> {
+pub(crate) fn resolve_machine_in_tx(conn: &Connection, raw: &str, field: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ToolError::missing_field(field).into());

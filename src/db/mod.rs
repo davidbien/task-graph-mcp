@@ -16,6 +16,7 @@
 
 pub mod agents;
 pub mod attachments;
+pub mod cpus;
 pub mod dashboard;
 pub mod deps;
 pub mod directives;

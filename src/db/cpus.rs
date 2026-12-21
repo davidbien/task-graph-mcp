@@ -1,0 +1,768 @@
+//! CPU reservations ( task-CPU-RESERVE, V025, David 2026-12-21 ). A seat reserves processors on a machine right
+//! before a heavy step, as a range ( "8 to 16" ), and releases them right after.
+//!
+//! - `any` counts CPUs: the efficiency ones first, performance ones only when those run out.
+//! - `p` and `timing` count whole performance cores, every thread of each. `timing` also asks the machine's side
+//!   ( `tg-cpus` ) to move other processes off them; the server grants both alike.
+//! - Too few free: the request waits. First come, first served, but one that waits for performance cores does not
+//!   hold up a request the efficiency CPUs can serve.
+//! - A reservation lives as long as one command: `tools/tg-cpus run` takes it, starts the command on it, says every
+//!   half minute what the command uses, and releases it when the command ends. No daemon, no ssh.
+//! - It ends on release, when `tg-cpus` has been silent for `SILENT_MS` ( it was killed ), when its seat is gone, when
+//!   its task is no longer `working`, or when it is reclaimed: someone waits, the command has used under a tenth of
+//!   it for `IDLE_MS`, its seat was asked, and `ANSWER_MS` later it is still idle.
+//! - A `tg-cpus` the server could not hear ( a network fault ) gets the same CPUs back if they are still free.
+
+use super::worktrees::resolve_machine_in_tx;
+use super::{Database, now_ms};
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Idle this long while someone waits: the holder is asked.
+pub const IDLE_MS: i64 = 6 * 60 * 1000;
+/// Asked this long ago and still idle: the CPUs are taken back.
+pub const ANSWER_MS: i64 = 3 * 60 * 1000;
+/// No word from a reservation's `tg-cpus` for this long: it is dead.
+pub const SILENT_MS: i64 = 2 * 60 * 1000;
+const SILENT: &str = "silent";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuLayout {
+    pub machine: String,
+    pub p_cores: Vec<Vec<u32>>,
+    pub e_cpus: Vec<u32>,
+    pub can_pin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CpuReservation {
+    pub id: i64,
+    pub machine: String,
+    pub worker_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub min: u32,
+    pub max: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// waiting, held or ended.
+    pub status: String,
+    pub cpus: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReserveInput {
+    pub machine: String,
+    pub worker_id: String,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub min: u32,
+    pub max: u32,
+    pub note: Option<String>,
+}
+
+/// What one look at a holder's use led to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleStep {
+    Nothing,
+    /// Ask the holder now.
+    Ask,
+    /// It was taken back.
+    Reclaimed,
+}
+
+/// The CPUs a request gets from `free`, or None when it must wait.
+pub fn allocate(
+    layout: &CpuLayout,
+    free: &BTreeSet<u32>,
+    kind: &str,
+    min: u32,
+    max: u32,
+) -> Option<Vec<u32>> {
+    let (min, max) = (min as usize, max as usize);
+    let whole: Vec<&Vec<u32>> = layout
+        .p_cores
+        .iter()
+        .filter(|c| c.iter().all(|t| free.contains(t)))
+        .collect();
+    let mut got: Vec<u32> = if kind == "any" {
+        // The efficiency CPUs, then what is left of broken performance cores, then whole ones from the last.
+        let e = layout.e_cpus.iter().copied();
+        let broken = layout
+            .p_cores
+            .iter()
+            .filter(|c| !whole.contains(c))
+            .flatten()
+            .copied();
+        let p = whole.iter().rev().flat_map(|c| c.iter().copied());
+        let all: Vec<u32> = e
+            .chain(broken)
+            .chain(p)
+            .filter(|c| free.contains(c))
+            .collect();
+        if all.len() < min {
+            return None;
+        }
+        all.into_iter().take(max).collect()
+    } else {
+        if whole.len() < min {
+            return None;
+        }
+        whole.into_iter().take(max).flatten().copied().collect()
+    };
+    got.sort_unstable();
+    Some(got)
+}
+
+const COLS: &str = "id, machine, worker_id, task_id, kind, min_count, max_count, note, status, cpus, end_reason, \
+                    created_at, granted_at, idle_since, asked_at";
+
+fn row(r: &Row) -> rusqlite::Result<CpuReservation> {
+    let cpus: String = r.get(9)?;
+    Ok(CpuReservation {
+        id: r.get(0)?,
+        machine: r.get(1)?,
+        worker_id: r.get(2)?,
+        task_id: r.get(3)?,
+        kind: r.get(4)?,
+        min: r.get(5)?,
+        max: r.get(6)?,
+        note: r.get(7)?,
+        status: r.get(8)?,
+        cpus: serde_json::from_str(&cpus).unwrap_or_default(),
+        end_reason: r.get(10)?,
+        created_at: r.get(11)?,
+        granted_at: r.get(12)?,
+        idle_since: r.get(13)?,
+        asked_at: r.get(14)?,
+    })
+}
+
+fn open_rows(conn: &Connection, machine: Option<&str>) -> Result<Vec<CpuReservation>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM cpu_reservations
+         WHERE status != 'ended' AND (?1 IS NULL OR machine = ?1) ORDER BY id"
+    ))?;
+    let rows = stmt
+        .query_map(params![machine], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn one(conn: &Connection, id: i64) -> Result<CpuReservation> {
+    conn.query_row(
+        &format!("SELECT {COLS} FROM cpu_reservations WHERE id = ?1"),
+        params![id],
+        row,
+    )
+    .optional()?
+    .ok_or_else(|| anyhow!("no CPU reservation {}", id))
+}
+
+fn layout_of(conn: &Connection, machine: &str) -> Result<Option<CpuLayout>> {
+    Ok(conn
+        .query_row(
+            "SELECT machine, p_cores, e_cpus, can_pin FROM cpu_layouts WHERE machine = ?1",
+            params![machine],
+            |r| {
+                let (p, e): (String, String) = (r.get(1)?, r.get(2)?);
+                Ok(CpuLayout {
+                    machine: r.get(0)?,
+                    p_cores: serde_json::from_str(&p).unwrap_or_default(),
+                    e_cpus: serde_json::from_str(&e).unwrap_or_default(),
+                    can_pin: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn end(conn: &Connection, id: i64, reason: &str, now: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE cpu_reservations SET status = 'ended', end_reason = ?2, ended_at = ?3
+         WHERE id = ?1 AND status != 'ended'",
+        params![id, reason, now],
+    )? > 0)
+}
+
+/// End what no longer has a seat or a working task, then grant what fits, oldest first.
+fn settle(conn: &Connection, machine: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE cpu_reservations SET status = 'ended', end_reason = 'seat gone', ended_at = ?2
+         WHERE machine = ?1 AND status != 'ended' AND worker_id NOT IN (SELECT id FROM workers)",
+        params![machine, now],
+    )?;
+    conn.execute(
+        "UPDATE cpu_reservations SET status = 'ended', end_reason = 'task no longer working', ended_at = ?2
+         WHERE machine = ?1 AND status != 'ended' AND task_id IS NOT NULL
+           AND task_id NOT IN (SELECT id FROM tasks WHERE status = 'working' AND deleted_at IS NULL)",
+        params![machine, now],
+    )?;
+    conn.execute(
+        "UPDATE cpu_reservations SET status = 'ended', end_reason = ?3, ended_at = ?2
+         WHERE machine = ?1 AND status != 'ended' AND seen_at < ?4",
+        params![machine, now, SILENT, now - SILENT_MS],
+    )?;
+    let Some(layout) = layout_of(conn, machine)? else {
+        return Ok(());
+    };
+    let rows = open_rows(conn, Some(machine))?;
+    let mut free: BTreeSet<u32> = layout
+        .p_cores
+        .iter()
+        .flatten()
+        .chain(&layout.e_cpus)
+        .copied()
+        .collect();
+    for c in rows.iter().flat_map(|r| &r.cpus) {
+        free.remove(c);
+    }
+    for r in rows.iter().filter(|r| r.status == "waiting") {
+        if let Some(cpus) = allocate(&layout, &free, &r.kind, r.min, r.max) {
+            for c in &cpus {
+                free.remove(c);
+            }
+            conn.execute(
+                "UPDATE cpu_reservations SET status = 'held', cpus = ?2, granted_at = ?3 WHERE id = ?1",
+                params![r.id, serde_json::to_string(&cpus)?, now],
+            )?;
+        } else if r.kind == "any" {
+            break; // nothing later may overtake it
+        } else {
+            for c in layout.p_cores.iter().flatten() {
+                free.remove(c); // kept for it as they come free; the efficiency CPUs go on being dealt
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Database {
+    /// Register or replace a machine's CPUs.
+    pub fn set_cpu_layout(&self, l: &CpuLayout) -> Result<CpuLayout> {
+        let all: Vec<u32> = l
+            .p_cores
+            .iter()
+            .flatten()
+            .chain(&l.e_cpus)
+            .copied()
+            .collect();
+        if all.is_empty() || l.p_cores.iter().any(Vec::is_empty) {
+            bail!("a layout names at least one CPU, and no empty core");
+        }
+        if all.iter().collect::<BTreeSet<_>>().len() != all.len() {
+            bail!("a CPU is named twice in the layout");
+        }
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = resolve_machine_in_tx(&tx, &l.machine, "machine")?;
+            tx.execute(
+                "INSERT INTO cpu_layouts (machine, p_cores, e_cpus, can_pin, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(machine) DO UPDATE SET p_cores = ?2, e_cpus = ?3, can_pin = ?4, updated_at = ?5",
+                params![
+                    machine,
+                    serde_json::to_string(&l.p_cores)?,
+                    serde_json::to_string(&l.e_cpus)?,
+                    l.can_pin,
+                    now_ms()
+                ],
+            )?;
+            let out = layout_of(&tx, &machine)?.ok_or_else(|| anyhow!("layout not stored"))?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    pub fn cpu_layouts(&self) -> Result<Vec<CpuLayout>> {
+        self.with_conn(|conn| {
+            let names = conn
+                .prepare("SELECT machine FROM cpu_layouts ORDER BY machine")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names
+                .iter()
+                .filter_map(|m| layout_of(conn, m).transpose())
+                .collect()
+        })
+    }
+
+    /// Ask for CPUs: held at once when enough are free, else waiting.
+    pub fn reserve_cpus(&self, i: &ReserveInput) -> Result<CpuReservation> {
+        if !matches!(i.kind.as_str(), "any" | "p" | "timing") {
+            bail!("kind is any, p or timing, not '{}'", i.kind);
+        }
+        if i.min == 0 || i.max < i.min {
+            bail!("give 1 <= min <= max ( got {} to {} )", i.min, i.max);
+        }
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = resolve_machine_in_tx(&tx, &i.machine, "machine")?;
+            let layout = layout_of(&tx, &machine)?
+                .ok_or_else(|| anyhow!("{} has no CPU layout: register it first", machine))?;
+            let cores = layout.p_cores.len();
+            let (most, unit) = if i.kind == "any" {
+                (layout.p_cores.iter().flatten().count() + layout.e_cpus.len(), "CPUs")
+            } else {
+                (cores, "performance cores")
+            };
+            if i.min as usize > most {
+                bail!("{} has {} {}: {} can never be granted", machine, most, unit, i.min);
+            }
+            let seat: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workers WHERE id = ?1)",
+                params![i.worker_id],
+                |r| r.get(0),
+            )?;
+            if !seat {
+                bail!("seat {} is not connected", i.worker_id);
+            }
+            if let Some(t) = &i.task_id {
+                let status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                        params![t],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match status.as_deref() {
+                    Some("working") => {}
+                    Some(s) => bail!("task {} is {}, not working", t, s),
+                    None => bail!("no task {}", t),
+                }
+            }
+            tx.execute(
+                "INSERT INTO cpu_reservations
+                    (machine, worker_id, task_id, kind, min_count, max_count, note, status, created_at, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8, ?8)",
+                params![machine, i.worker_id, i.task_id, i.kind, i.min, i.max, i.note, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            settle(&tx, &machine, now)?;
+            let out = one(&tx, id)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// One reservation as it stands now ( a waiting one is granted here if it has come to fit ).
+    pub fn cpu_reservation(&self, id: i64) -> Result<CpuReservation> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = one(&tx, id)?.machine;
+            settle(&tx, &machine, now_ms())?;
+            let out = one(&tx, id)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// Give CPUs back ( or stop waiting ). Only the seat that holds them may; releasing twice is no error.
+    pub fn release_cpus(&self, id: i64, worker_id: &str) -> Result<CpuReservation> {
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let r = one(&tx, id)?;
+            if r.worker_id != worker_id {
+                bail!(
+                    "CPU reservation {} is {}'s, not {}'s",
+                    id,
+                    r.worker_id,
+                    worker_id
+                );
+            }
+            end(&tx, id, "released", now)?;
+            settle(&tx, &r.machine, now)?;
+            let out = one(&tx, id)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// The holder's answer to "are you still using them?": yes. Its idle time starts again.
+    pub fn keep_cpus(&self, id: i64, worker_id: &str) -> Result<CpuReservation> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let r = one(&tx, id)?;
+            if r.worker_id != worker_id {
+                bail!(
+                    "CPU reservation {} is {}'s, not {}'s",
+                    id,
+                    r.worker_id,
+                    worker_id
+                );
+            }
+            if r.status != "held" {
+                bail!("CPU reservation {} is {}: reserve again", id, r.status);
+            }
+            tx.execute(
+                "UPDATE cpu_reservations SET idle_since = NULL, asked_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            let out = one(&tx, id)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// Everything held or waiting, oldest first, each machine settled first.
+    pub fn open_cpu_reservations(&self, machine: Option<&str>) -> Result<Vec<CpuReservation>> {
+        let now = now_ms();
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = machine
+                .map(|m| resolve_machine_in_tx(&tx, m, "machine"))
+                .transpose()?;
+            let names: BTreeSet<String> = open_rows(&tx, machine.as_deref())?
+                .into_iter()
+                .map(|r| r.machine)
+                .collect();
+            for m in &names {
+                settle(&tx, m, now)?;
+            }
+            let out = open_rows(&tx, machine.as_deref())?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// A word from the reservation's `tg-cpus`: it is alive, and its command uses `busy` CPUs' worth ( None while it
+    /// waits, or when it cannot tell ). Returns the reservation as it now stands and what to do about idleness.
+    pub fn poll_cpus(
+        &self,
+        id: i64,
+        worker_id: &str,
+        busy: Option<f64>,
+        now: i64,
+    ) -> Result<(CpuReservation, IdleStep)> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut r = one(&tx, id)?;
+            if r.worker_id != worker_id {
+                bail!("CPU reservation {} is {}'s, not {}'s", id, r.worker_id, worker_id);
+            }
+            if r.status != "ended" {
+                tx.execute(
+                    "UPDATE cpu_reservations SET seen_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+            }
+            settle(&tx, &r.machine, now)?; // whoever else is silent by now holds nothing
+            if r.status == "ended" && r.end_reason.as_deref() == Some(SILENT) {
+                // It was not dead, only unheard: it has its CPUs again if no one else got one, or its place.
+                let taken = open_rows(&tx, Some(&r.machine))?
+                    .iter()
+                    .any(|o| o.cpus.iter().any(|c| r.cpus.contains(c)));
+                if !taken {
+                    tx.execute(
+                        "UPDATE cpu_reservations SET status = ?2, end_reason = NULL, ended_at = NULL WHERE id = ?1",
+                        params![id, if r.cpus.is_empty() { "waiting" } else { "held" }],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE cpu_reservations SET seen_at = ?2 WHERE id = ?1 AND status != 'ended'",
+                params![id, now],
+            )?;
+            settle(&tx, &r.machine, now)?;
+            r = one(&tx, id)?;
+            let mut step = IdleStep::Nothing;
+            if let (Some(busy), "held") = (busy, r.status.as_str()) {
+                let idle = busy < r.cpus.len() as f64 * 0.1;
+                let since = idle.then(|| r.idle_since.unwrap_or(now));
+                let wanted = open_rows(&tx, Some(&r.machine))?
+                    .iter()
+                    .any(|o| o.status == "waiting");
+                let mut asked = if idle && wanted { r.asked_at } else { None };
+                if let Some(a) = asked {
+                    if now - a >= ANSWER_MS {
+                        end(&tx, id, "reclaimed: idle, no answer", now)?;
+                        settle(&tx, &r.machine, now)?;
+                        step = IdleStep::Reclaimed;
+                    }
+                } else if wanted && since.is_some_and(|s| now - s >= IDLE_MS) {
+                    asked = Some(now);
+                    step = IdleStep::Ask;
+                }
+                tx.execute(
+                    "UPDATE cpu_reservations SET idle_since = ?2, asked_at = ?3 WHERE id = ?1",
+                    params![id, since, asked],
+                )?;
+                r = one(&tx, id)?;
+            }
+            tx.commit()?;
+            Ok((r, step))
+        })
+    }
+
+    /// At the server's start: no `tg-cpus` could be heard while it was down, so none is silent yet.
+    pub fn hear_cpus_afresh(&self) -> Result<usize> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE cpu_reservations SET seen_at = ?1 WHERE status != 'ended'",
+                params![now_ms()],
+            )?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> Database {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO machines (name, created_at, updated_at) VALUES ('box', 0, 0)",
+                [],
+            )?;
+            for w in ["a", "b", "c"] {
+                c.execute(
+                    "INSERT INTO workers (id, registered_at, last_heartbeat) VALUES (?1, 0, 0)",
+                    params![w],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // 8 performance cores of two threads ( 0-15 ), 16 efficiency CPUs ( 16-31 ), as VENGEANCE.
+        db.set_cpu_layout(&CpuLayout {
+            machine: "box".into(),
+            p_cores: (0..8).map(|c| vec![2 * c, 2 * c + 1]).collect(),
+            e_cpus: (16..32).collect(),
+            can_pin: true,
+        })
+        .unwrap();
+        db
+    }
+
+    fn ask(db: &Database, who: &str, kind: &str, min: u32, max: u32) -> CpuReservation {
+        db.reserve_cpus(&ReserveInput {
+            machine: "box".into(),
+            worker_id: who.into(),
+            kind: kind.into(),
+            min,
+            max,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn any_takes_efficiency_cpus_first_then_performance_ones() {
+        let db = setup();
+        assert_eq!(
+            ask(&db, "a", "any", 4, 12).cpus,
+            (16..28).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ask(&db, "b", "any", 4, 6).cpus,
+            vec![14, 15, 28, 29, 30, 31]
+        );
+    }
+
+    #[test]
+    fn performance_cores_come_whole_and_as_many_as_are_free_in_the_range() {
+        let db = setup();
+        assert_eq!(
+            ask(&db, "a", "timing", 4, 6).cpus,
+            (0..12).collect::<Vec<_>>()
+        );
+        assert_eq!(ask(&db, "b", "p", 1, 4).cpus, vec![12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn a_wait_for_performance_cores_lets_efficiency_work_pass_but_not_onto_them() {
+        let db = setup();
+        let held = ask(&db, "a", "p", 5, 5);
+        let waits = ask(&db, "b", "timing", 6, 6);
+        assert_eq!(waits.status, "waiting");
+        assert_eq!(
+            ask(&db, "c", "any", 4, 32).cpus,
+            (16..32).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ask(&db, "c", "any", 1, 2).status,
+            "waiting",
+            "the last cores are kept for b"
+        );
+        db.release_cpus(held.id, "a").unwrap();
+        assert_eq!(db.cpu_reservation(waits.id).unwrap().cpus.len(), 12);
+    }
+
+    #[test]
+    fn a_waiting_any_request_is_not_overtaken() {
+        let db = setup();
+        let big = ask(&db, "a", "any", 30, 30);
+        let b = ask(&db, "b", "any", 8, 8);
+        let c = ask(&db, "c", "any", 1, 1);
+        assert_eq!(
+            (b.status.as_str(), c.status.as_str()),
+            ("waiting", "waiting")
+        );
+        db.release_cpus(big.id, "a").unwrap();
+        assert_eq!(db.cpu_reservation(b.id).unwrap().status, "held");
+        assert_eq!(db.cpu_reservation(c.id).unwrap().status, "held");
+    }
+
+    #[test]
+    fn a_hold_ends_with_its_seat_and_with_its_task() {
+        let db = setup();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('t', 't', 'working', 0, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let gone = ask(&db, "a", "any", 2, 2);
+        let tied = db
+            .reserve_cpus(&ReserveInput {
+                machine: "box".into(),
+                worker_id: "b".into(),
+                task_id: Some("t".into()),
+                kind: "any".into(),
+                min: 2,
+                max: 2,
+                note: None,
+            })
+            .unwrap();
+        db.with_conn(|c| {
+            c.execute("DELETE FROM workers WHERE id = 'a'", [])?;
+            c.execute("UPDATE tasks SET status = 'testing' WHERE id = 't'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.open_cpu_reservations(None).unwrap().is_empty());
+        let why = |id| db.cpu_reservation(id).unwrap().end_reason.unwrap();
+        assert_eq!(why(gone.id), "seat gone");
+        assert_eq!(why(tied.id), "task no longer working");
+    }
+
+    #[test]
+    fn an_idle_holder_is_asked_then_loses_them_only_when_someone_waits_and_it_stays_idle() {
+        let db = setup();
+        let h = ask(&db, "a", "p", 8, 8);
+        let t0 = now_ms();
+        let waiter = std::cell::Cell::new(None);
+        // Every half minute, as tg-cpus does; returns the minutes ( from t0 ) at which something happened.
+        let run = |from: i64, to: i64, busy: f64| -> Vec<(f64, IdleStep)> {
+            (from * 2..to * 2)
+                .filter_map(|k| {
+                    let now = t0 + k * 30_000;
+                    if let Some(w) = waiter.get() {
+                        db.poll_cpus(w, "b", None, now).unwrap();
+                    }
+                    let (_, s) = db.poll_cpus(h.id, "a", Some(busy), now).unwrap();
+                    (s != IdleStep::Nothing).then_some((k as f64 / 2.0, s))
+                })
+                .collect()
+        };
+        assert_eq!(run(0, 20, 0.1), vec![], "no one waits");
+        waiter.set(Some(ask(&db, "b", "p", 1, 1).id));
+        assert_eq!(run(20, 22, 0.1), vec![(20.0, IdleStep::Ask)]);
+        assert_eq!(run(22, 24, 9.0), vec![], "busy at the check: it keeps them");
+        assert_eq!(
+            run(24, 31, 0.1),
+            vec![(30.0, IdleStep::Ask)],
+            "six minutes again"
+        );
+        db.keep_cpus(h.id, "a").unwrap();
+        assert_eq!(
+            run(31, 41, 0.1),
+            vec![(37.0, IdleStep::Ask), (40.0, IdleStep::Reclaimed)],
+            "an answer starts it again; then six and three"
+        );
+        let w = waiter.get().unwrap();
+        assert_eq!(
+            db.poll_cpus(w, "b", None, t0 + 41 * 60_000)
+                .unwrap()
+                .0
+                .status,
+            "held"
+        );
+    }
+
+    #[test]
+    fn a_silent_one_is_taken_for_dead_and_gets_its_cpus_back_only_if_they_are_free() {
+        let db = setup();
+        let t0 = now_ms();
+        let h = ask(&db, "a", "p", 8, 8);
+        let w = ask(&db, "b", "p", 8, 8);
+        let at = |id, who: &str, s: i64| db.poll_cpus(id, who, None, t0 + s * 1000).unwrap().0;
+        assert_eq!(at(w.id, "b", 110).status, "waiting");
+        assert_eq!(
+            at(w.id, "b", 125).status,
+            "held",
+            "a said nothing for two minutes"
+        );
+        let late = at(h.id, "a", 130);
+        assert_eq!(
+            (late.status.as_str(), late.end_reason.as_deref()),
+            ("ended", Some("silent"))
+        );
+        // b falls silent, and no one took its CPUs: it has them again.
+        assert_eq!(
+            at(h.id, "a", 400).status,
+            "held",
+            "b is silent too by now, so a's are free"
+        );
+        assert_eq!(at(w.id, "b", 410).status, "ended");
+    }
+
+    #[test]
+    fn a_server_restart_ends_nothing() {
+        let db = setup();
+        let h = ask(&db, "a", "p", 8, 8);
+        db.with_conn(|c| Ok(c.execute("UPDATE cpu_reservations SET seen_at = 0", [])?))
+            .unwrap();
+        db.hear_cpus_afresh().unwrap();
+        assert_eq!(db.cpu_reservation(h.id).unwrap().status, "held");
+    }
+
+    #[test]
+    fn only_the_seat_that_holds_them_may_speak_for_them() {
+        let db = setup();
+        let h = ask(&db, "a", "any", 1, 1);
+        assert!(db.release_cpus(h.id, "b").is_err());
+        assert!(db.poll_cpus(h.id, "b", None, now_ms()).is_err());
+        assert!(db.keep_cpus(h.id, "b").is_err());
+        db.release_cpus(h.id, "a").unwrap();
+        assert_eq!(db.release_cpus(h.id, "a").unwrap().status, "ended");
+    }
+
+    #[test]
+    fn what_can_never_be_granted_is_refused() {
+        let db = setup();
+        let r = |kind: &str, min, max, who: &str| {
+            db.reserve_cpus(&ReserveInput {
+                machine: "box".into(),
+                worker_id: who.into(),
+                kind: kind.into(),
+                min,
+                max,
+                ..Default::default()
+            })
+        };
+        assert!(r("p", 9, 9, "a").is_err());
+        assert!(r("any", 33, 40, "a").is_err());
+        assert!(r("any", 4, 2, "a").is_err());
+        assert!(r("fast", 1, 1, "a").is_err());
+        assert!(r("any", 1, 1, "nobody").is_err());
+    }
+}

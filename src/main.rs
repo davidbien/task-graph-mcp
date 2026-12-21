@@ -1541,6 +1541,127 @@ async fn api_cancel_scheduled_notice(
     }
 }
 
+/// Run a CPU-reservation call off the async threads: its JSON, or 400 with the reason.
+async fn cpu_call<F>(server: &TaskGraphServer, f: F) -> Response
+where
+    F: FnOnce(&Database) -> Result<Value> + Send + 'static,
+{
+    let db = Arc::clone(&server.tool_handler.load().db);
+    match tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+        .and_then(|r| r)
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/cpus`: each machine's CPUs, and every reservation held or waiting ( task-CPU-RESERVE ).
+async fn api_list_cpus(State(server): State<TaskGraphServer>) -> Response {
+    cpu_call(&server, |db| {
+        Ok(json!({ "machines": db.cpu_layouts()?, "reservations": db.open_cpu_reservations(None)? }))
+    })
+    .await
+}
+
+/// `POST /api/cpus/layout`: a machine's CPUs, sent by its first `tg-cpus`.
+async fn api_set_cpu_layout(
+    State(server): State<TaskGraphServer>,
+    Json(l): Json<task_graph_mcp::db::cpus::CpuLayout>,
+) -> Response {
+    cpu_call(&server, move |db| {
+        Ok(json!({ "layout": db.set_cpu_layout(&l)? }))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct CpuReservePayload {
+    machine: String,
+    worker_id: String,
+    #[serde(default)]
+    task: Option<String>,
+    kind: String,
+    min: u32,
+    max: u32,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// `POST /api/cpus`: ask for CPUs. The answer is `held` with its CPUs, or `waiting`.
+async fn api_reserve_cpus(
+    State(server): State<TaskGraphServer>,
+    Json(p): Json<CpuReservePayload>,
+) -> Response {
+    cpu_call(&server, move |db| {
+        let r = db.reserve_cpus(&task_graph_mcp::db::cpus::ReserveInput {
+            machine: p.machine,
+            worker_id: p.worker_id,
+            task_id: p.task,
+            kind: p.kind,
+            min: p.min,
+            max: p.max,
+            note: p.note,
+        })?;
+        Ok(json!({ "reservation": r }))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct CpuWordPayload {
+    worker_id: String,
+    /// poll ( alive; `busy` says what the command uses ), keep ( still using them ) or release.
+    action: String,
+    #[serde(default)]
+    busy: Option<f64>,
+}
+
+/// `POST /api/cpus/{id}`: a word on one reservation from the seat that holds it.
+async fn api_cpu_word(
+    State(server): State<TaskGraphServer>,
+    Path(id): Path<i64>,
+    Json(p): Json<CpuWordPayload>,
+) -> Response {
+    use task_graph_mcp::db::cpus::IdleStep;
+    let notify = server.clone();
+    cpu_call(&server, move |db| {
+        let r = match p.action.as_str() {
+            "poll" => {
+                let _ = db.touch_worker_heartbeat(&p.worker_id); // a seat whose build runs is alive
+                let (r, step) =
+                    db.poll_cpus(id, &p.worker_id, p.busy, task_graph_mcp::db::now_ms())?;
+                let text = match step {
+                    IdleStep::Nothing => None,
+                    IdleStep::Ask => Some(format!(
+                        "Your command on {} holds {} CPUs, has used almost none for 6 minutes, and another seat waits for them ( CPU reservation {} ). Still need them: run `tg-cpus keep {}`. Hung: stop it. With no answer in 3 minutes, and still idle, they go to the other seat.",
+                        r.machine, r.cpus.len(), id, id
+                    )),
+                    IdleStep::Reclaimed => Some(format!(
+                        "CPU reservation {} on {} was taken back: idle, and no answer. Look whether that command hangs.",
+                        id, r.machine
+                    )),
+                };
+                if let Some(text) = text {
+                    db.post_notice(std::slice::from_ref(&p.worker_id), &[], "task-graph", &text)?;
+                    notify.broadcast_mutations(&[MutationKind::AgentChanged], "cpu_notice");
+                }
+                r
+            }
+            "keep" => db.keep_cpus(id, &p.worker_id)?,
+            "release" => db.release_cpus(id, &p.worker_id)?,
+            other => anyhow::bail!("action is poll, keep or release, not '{}'", other),
+        };
+        Ok(json!({ "reservation": r }))
+    })
+    .await
+}
+
 /// How often the scheduler looks for scheduled notices that are due ( N1 ).
 const NOTICE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2278,6 +2399,9 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
             "/api/notices/scheduled/{id}",
             axum::routing::delete(api_cancel_scheduled_notice),
         )
+        .route("/api/cpus", get(api_list_cpus).post(api_reserve_cpus))
+        .route("/api/cpus/layout", post(api_set_cpu_layout))
+        .route("/api/cpus/{id}", post(api_cpu_word))
         .route("/api/self-handoff", get(api_self_handoff))
         .route(
             "/api/overlays",
@@ -2345,6 +2469,9 @@ async fn run_http_server(
     let shutdown_token = server.shutdown_token.clone();
     let shutdown_notify = Arc::clone(&server.event_notify);
     spawn_notice_scheduler(server.clone());
+    if let Err(e) = server.tool_handler.load().db.hear_cpus_afresh() {
+        warn!("CPU reservations: {}", e);
+    }
     spawn_question_watch(server.clone());
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;

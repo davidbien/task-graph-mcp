@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""tg-cpus: run one heavy command on processors reserved through task-graph ( task-CPU-RESERVE, David 2026-12-21 ).
+
+  tg-cpus run --min 8 --max 16 -- ninja -j {n}          any CPUs: efficiency ones first, then performance ones
+  tg-cpus run --kind p --min 2 --max 4 -- CMD           whole performance cores, both threads of each
+  tg-cpus run --kind timing --min 4 --max 6 -- CMD      the same, and your other processes are moved off them
+  tg-cpus list                                          who holds and who waits for what
+  tg-cpus keep ID                                       "yes, still using them", to the server's question
+
+`run` waits for its turn, starts CMD on what it got, and gives it back when CMD ends, however it ends. The reservation
+is the life of the command: there is nothing to release by hand. In CMD, {n} is the number of CPUs granted, {cores} the
+number of cores ( --kind p, timing ), {cpus} their list; the same are in the environment as TG_CPUS_N, TG_CPUS_CORES
+and TG_CPUS, and CMAKE_BUILD_PARALLEL_LEVEL and CTEST_PARALLEL_LEVEL are {n} unless already set.
+
+  --seat S      your seat ( default: $TG_SEAT, else the name of the tmux session you run in )
+  --task T      your task: the reservation also ends when it is no longer working
+  --note TEXT   shown in `list`
+  --wait SECS   give up ( exit 75 ) if not granted by then; default: wait for ever
+
+How it ends ( nothing is left held ):
+  CMD ends                     released at once; the exit code is CMD's ( 128 + n for signal n )
+  Ctrl-C, SIGTERM, SIGHUP      passed on to CMD and all it started, then released
+  tg-cpus itself is killed     its guard process stops CMD, puts moved processes back and releases ( Windows: the
+                               system stops CMD; the server releases after two minutes of silence )
+  the machine goes down        the server releases after two minutes of silence
+  the server goes down         CMD runs on; the CPUs are held again when the server is back
+  CMD hangs while others wait  the seat gets a notice after 6 idle minutes, and loses the CPUs 3 minutes later
+
+A `tg-cpus run` inside another runs on what the outer one holds: it never waits for CPUs its own parent has.
+Pinning: Linux and Windows. A Mac cannot pin: there the count alone keeps the machine from being overloaded.
+Exit: 2 usage, 69 the server cannot be reached or refuses, 75 --wait ran out. Standard library only.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+WINDOWS, LINUX, MAC = os.name == "nt", sys.platform.startswith("linux"), sys.platform == "darwin"
+POLL_S = float(os.environ.get("TG_CPUS_POLL_S") or 30)        # how often a running command's use is told
+WAIT_POLL_S = float(os.environ.get("TG_CPUS_WAIT_POLL_S") or 3)
+REACH_S = float(os.environ.get("TG_CPUS_REACH_S") or 120)     # how long an unreachable server is tried at the start
+
+
+def say(text):
+    print("tg-cpus: " + text, file=sys.stderr, flush=True)
+
+
+# ---- the server -----------------------------------------------------------------------------------------------------
+
+def load_tg_wait():
+    for path in (os.path.join(HERE, "tg-wait"), shutil.which("tg-wait")):
+        if path and os.path.isfile(path):
+            ld = importlib.machinery.SourceFileLoader("tg_wait", path)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_wait", ld))
+            ld.exec_module(mod)
+            return mod
+    raise SystemExit("tg-cpus: tg-wait not found beside this script or on PATH")
+
+
+class Refused(Exception):
+    """The server heard the request and said no."""
+
+
+class Server:
+    def __init__(self, url, token):
+        self.url, self.token = url, token
+
+    @classmethod
+    def find(cls):
+        return cls(*load_tg_wait().resolve_connection())
+
+    def call(self, path, body=None, timeout=10):
+        """The answer; Refused when the server says no; OSError when it cannot be reached."""
+        req = urllib.request.Request(self.url + path, headers={"Content-Type": "application/json"},
+                                     data=None if body is None else json.dumps(body).encode())
+        if self.token:
+            req.add_header("Authorization", "Bearer " + self.token)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")
+            if e.code >= 500:
+                raise OSError("HTTP %d %s" % (e.code, text[:200]))
+            try:
+                text = json.loads(text)["error"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            raise Refused(text or "HTTP %d" % e.code)
+        except (ValueError, TimeoutError) as e:
+            raise OSError(str(e))
+
+    def word(self, rid, seat, action, busy=None, timeout=10):
+        return self.call("/api/cpus/%d" % rid, {"worker_id": seat, "action": action, "busy": busy},
+                         timeout)["reservation"]
+
+    def release(self, rid, seat):
+        for pause in (0, 1, 3):
+            time.sleep(pause)
+            try:
+                self.word(rid, seat, "release", timeout=5)
+                return True
+            except Refused:
+                return True
+            except OSError:
+                pass
+        return False   # the silence will release it
+
+
+def machine_name():
+    if os.environ.get("TG_MACHINE"):
+        return os.environ["TG_MACHINE"]
+    tg = load_tg_wait()
+    return tg.parse_env_file(tg.ENV_FILE).get("TG_MACHINE") or socket.gethostname().lower().split(".", 1)[0]
+
+
+def seat_name(flag):
+    seat = flag or os.environ.get("TG_SEAT")
+    if not seat and os.environ.get("TMUX"):
+        try:
+            args = ["tmux", "display-message", "-p"]
+            if os.environ.get("TMUX_PANE"):
+                args += ["-t", os.environ["TMUX_PANE"]]
+            seat = subprocess.run(args + ["#S"], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not seat:
+        say("say who you are: --seat <your seat name>")
+        sys.exit(2)
+    return seat
+
+
+# ---- this machine's CPUs --------------------------------------------------------------------------------------------
+
+def parse_cpu_list(text):
+    """ "0-3,8" -> [0, 1, 2, 3, 8]"""
+    out = []
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        a, _, b = part.partition("-")
+        out.extend(range(int(a), int(b or a) + 1))
+    return out
+
+
+def cpu_list(cpus):
+    """ [0, 1, 2, 3, 8] -> "0-3,8" """
+    out, cpus = [], sorted(cpus)
+    for c in cpus:
+        if out and c == out[-1][1] + 1:
+            out[-1][1] = c
+        else:
+            out.append([c, c])
+    return ",".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in out)
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def layout_linux(sys_dir="/sys/devices"):
+    online = parse_cpu_list(_read(sys_dir + "/system/cpu/online"))
+    slow = set(parse_cpu_list(_read(sys_dir + "/cpu_atom/cpus")))
+    cores = {}
+    for c in online:
+        if c not in slow:
+            sib = _read("%s/system/cpu/cpu%d/topology/thread_siblings_list" % (sys_dir, c)) or str(c)
+            cores.setdefault(min(parse_cpu_list(sib)), []).append(c)
+    return [cores[k] for k in sorted(cores)], sorted(slow & set(online))
+
+
+def layout_mac():
+    def n(key):
+        r = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True)
+        return int(r.stdout) if r.returncode == 0 and r.stdout.strip().isdigit() else 0
+    fast, slow = n("hw.perflevel0.logicalcpu"), n("hw.perflevel1.logicalcpu")
+    if not fast:
+        fast, slow = n("hw.logicalcpu"), 0
+    return [[c] for c in range(fast)], list(range(fast, fast + slow))
+
+
+def layout_windows():
+    import ctypes
+    import struct
+    size = ctypes.c_ulong(0)
+    k = ctypes.windll.kernel32
+    k.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+    buf = ctypes.create_string_buffer(size.value)
+    if not k.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
+        raise SystemExit("tg-cpus: Windows does not say what CPUs it has")
+    cores, at = [], 0
+    while at < size.value:
+        _, length, _, klass = struct.unpack_from("<IIBB", buf.raw, at)
+        mask, group = struct.unpack_from("<QH", buf.raw, at + 32)
+        if group == 0:
+            cores.append((klass, [b for b in range(64) if mask >> b & 1]))
+        at += length
+    top = max(c for c, _ in cores)
+    return [t for c, t in cores if c == top], sorted(x for c, t in cores if c != top for x in t)
+
+
+def this_layout(machine):
+    p, e = layout_windows() if WINDOWS else layout_mac() if MAC else layout_linux()
+    return {"machine": machine, "p_cores": p, "e_cpus": e, "can_pin": not MAC}
+
+
+# ---- processes ( Linux: /proc ) -------------------------------------------------------------------------------------
+
+def proc_table():
+    """pid -> ( parent, session, CPU seconds of it and of its waited-for children, start time )"""
+    out, tick = {}, os.sysconf("SC_CLK_TCK")
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            text = _read("/proc/%s/stat" % d)
+            if text:
+                f = text[text.rindex(")") + 2:].split()
+                out[int(d)] = (int(f[1]), int(f[3]), sum(map(int, f[11:15])) / tick, int(f[19]))
+    return out
+
+
+def tree_of(table, root):
+    """root, all it started that still runs, and whatever else is in its session"""
+    kids = {}
+    for pid, row in table.items():
+        kids.setdefault(row[0], []).append(pid)
+    out, todo = set(), [root] + [p for p, row in table.items() if row[1] == root]
+    while todo:
+        p = todo.pop()
+        if p in table and p not in out:
+            out.add(p)
+            todo.extend(kids.get(p, []))
+    return out
+
+
+def threads(pid):
+    try:
+        return [int(t) for t in os.listdir("/proc/%d/task" % pid)]
+    except OSError:
+        return []
+
+
+def get_mask(tid):
+    try:
+        return set(os.sched_getaffinity(tid))
+    except OSError:
+        return None
+
+
+def set_mask(tid, cpus):
+    try:
+        os.sched_setaffinity(tid, cpus)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def is_held(pid):
+    """Started by a tg-cpus: its CPUs are its reservation's, whatever they look like."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return b"TG_CPUS_HELD=" in f.read()
+    except OSError:
+        return False
+
+
+def pin_tree(root, cpus):
+    for pid in tree_of(proc_table(), root):
+        for t in threads(pid):
+            set_mask(t, cpus)
+
+
+class Moved:
+    """The processes a timing run moved off its CPUs: written down before they are moved, so that they can be put back
+    by whoever comes next if this process and its guard both die."""
+
+    def __init__(self, cpus, path):
+        self.cpus, self.path, self.rows = set(cpus), path, {}
+
+    @staticmethod
+    def folder():
+        return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "tg-cpus")
+
+    def sweep(self, spare):
+        """Move every process of this user that may run on the CPUs off them, but not `spare`'s."""
+        only = os.environ.get("TG_CPUS_SWEEP_ONLY")   # the tests': these pids and no others
+        only = None if only is None else {int(p) for p in only.split(",") if p}
+        table, uid, new = proc_table(), os.getuid(), []
+        for pid in table:
+            if pid in spare or (only is not None and pid not in only):
+                continue
+            try:
+                if os.stat("/proc/%d" % pid).st_uid != uid:
+                    continue
+            except OSError:
+                continue
+            for t in threads(pid):
+                mask = get_mask(t)
+                if mask and mask & self.cpus and mask - self.cpus:
+                    new.append((t, mask))
+        for t, mask in new:
+            self.rows.setdefault(str(t), sorted(mask))
+        self.save()
+        for t, mask in new:
+            set_mask(t, mask - self.cpus)
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path + ".tmp", "w") as f:
+            json.dump({"pid": os.getpid(), "start": proc_table().get(os.getpid(), (0,) * 4)[3],
+                       "cpus": sorted(self.cpus), "rows": self.rows}, f)
+        os.replace(self.path + ".tmp", self.path)
+
+    @classmethod
+    def load(cls, path):
+        with open(path) as f:
+            d = json.load(f)
+        m = cls(d["cpus"], path)
+        m.rows, m.owner = d["rows"], (d["pid"], d["start"])
+        return m
+
+    def restore(self):
+        """Give the CPUs back to all that were moved, and to what those started meanwhile ( it has their mask )."""
+        given = {}
+        for mask in self.rows.values():
+            given[frozenset(set(mask) - self.cpus)] = set(mask)
+        uid = os.getuid()
+        for pid in proc_table():
+            try:
+                if os.stat("/proc/%d" % pid).st_uid != uid:
+                    continue
+            except OSError:
+                continue
+            for t in threads(pid):
+                now = get_mask(t)
+                if now is None or now & self.cpus:
+                    continue
+                before = self.rows.get(str(t)) or given.get(frozenset(now))
+                if before and str(t) not in self.rows and is_held(pid):
+                    continue
+                if before and now <= set(before):
+                    set_mask(t, now | (set(before) & self.cpus))
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    @classmethod
+    def restore_orphans(cls):
+        """What a timing run that died whole ( its guard too ) left moved."""
+        try:
+            names = os.listdir(cls.folder())
+        except OSError:
+            return
+        table = proc_table()
+        for n in names:
+            if re.fullmatch(r"moved-\d+\.json", n):
+                try:
+                    m = cls.load(os.path.join(cls.folder(), n))
+                except (OSError, ValueError, KeyError):
+                    continue
+                if table.get(m.owner[0], (0,) * 4)[3] != m.owner[1]:
+                    m.restore()
+
+
+class Use:
+    """How many CPUs' worth the command and all it started has used since the last look."""
+
+    def __init__(self, root, job=None):
+        self.root, self.job, self.last, self.at = root, job, 0.0, time.monotonic()
+
+    def busy(self):
+        if MAC:
+            r = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,%cpu="], capture_output=True, text=True)
+            rows = [x.split() for x in r.stdout.splitlines()]
+            table = {int(x[0]): (int(x[1]), int(x[2]), float(x[3].replace(",", "."))) for x in rows if len(x) == 4}
+            return sum(table[p][2] for p in tree_of(table, self.root)) / 100
+        if WINDOWS:
+            total = self.job.cpu_seconds()
+        else:
+            table = proc_table()
+            total = sum(table[p][2] for p in tree_of(table, self.root))
+        now = time.monotonic()
+        out = max(0.0, total - self.last) / max(now - self.at, 0.001)
+        self.last, self.at = total, now
+        return out
+
+
+class Job:
+    """Windows: this process and all it starts, in one job: pinned together, stopped together when it dies."""
+
+    def __init__(self, cpus):
+        import ctypes
+        from ctypes import wintypes as w
+        self.c, self.k = ctypes, ctypes.WinDLL("kernel32", use_last_error=True)
+        k = self.k
+        k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = w.HANDLE
+        k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+        k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+        k.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
+        k.SetProcessAffinityMask.argtypes = [w.HANDLE, ctypes.c_size_t]
+        self.h = k.CreateJobObjectW(None, None)
+        info = (ctypes.c_uint64 * 18)()                       # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes
+        ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32))[4] = 0x2000   # LimitFlags: KILL_ON_JOB_CLOSE
+        if not (self.h and k.SetInformationJobObject(self.h, 9, info, 144)
+                and k.AssignProcessToJobObject(self.h, k.GetCurrentProcess())):
+            say("no job object ( error %d ): CMD would outlive a killed tg-cpus" % ctypes.get_last_error())
+        if cpus and not k.SetProcessAffinityMask(k.GetCurrentProcess(), sum(1 << c for c in cpus)):
+            say("could not pin to CPUs %s ( error %d )" % (cpu_list(cpus), ctypes.get_last_error()))
+
+    def cpu_seconds(self):
+        info = (self.c.c_uint64 * 6)()                        # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, 48 bytes
+        self.k.QueryInformationJobObject(self.h, 1, info, 48, None)
+        return (info[0] + info[1]) / 1e7
+
+
+# ---- the guard ------------------------------------------------------------------------------------------------------
+
+def stop_group(pgid):
+    for sig, pause in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            return
+        until = time.monotonic() + pause
+        while time.monotonic() < until:
+            time.sleep(0.1)
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+
+
+def guard():
+    """Reads what tg-cpus does, a JSON line each time it changes. "done": nothing to do. The pipe closed without it:
+    tg-cpus was killed, so do what it would have done."""
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    state = {}
+    for line in sys.stdin:
+        state.update(json.loads(line))
+    if state.get("done"):
+        return 0
+    if state.get("pgid"):
+        stop_group(state["pgid"])
+    if state.get("moved") and os.path.exists(state["moved"]):
+        Moved.load(state["moved"]).restore()
+    if state.get("id"):
+        Server(state["url"], state["token"]).release(state["id"], state["seat"])
+    return 0
+
+
+class Guard:
+    def __init__(self):
+        self.p = None
+        if not WINDOWS:
+            self.p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "guard"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                      start_new_session=True)
+
+    def tell(self, **state):
+        if self.p:
+            try:
+                self.p.stdin.write(json.dumps(state) + "\n")
+                self.p.stdin.flush()
+            except OSError:
+                pass
+
+    def done(self):
+        if self.p:
+            self.tell(done=True)
+            try:
+                self.p.stdin.close()
+            except OSError:
+                pass
+            self.p.wait()
+
+
+# ---- run ------------------------------------------------------------------------------------------------------------
+
+class Stopped(Exception):
+    def __init__(self, sig):
+        self.sig = sig
+
+
+def reserve(server, want):
+    """The reservation as first answered. Registers this machine's CPUs when the server does not know them."""
+    until, told = time.monotonic() + REACH_S, False
+    while True:
+        try:
+            try:
+                return server.call("/api/cpus", want)["reservation"]
+            except Refused as e:
+                if "has no CPU layout" not in str(e):
+                    raise
+                server.call("/api/cpus/layout", this_layout(want["machine"]))
+                return server.call("/api/cpus", want)["reservation"]
+        except Refused as e:
+            say(str(e))
+            sys.exit(69)
+        except OSError as e:
+            if time.monotonic() > until:
+                say("the server at %s cannot be reached: %s" % (server.url, e))
+                sys.exit(69)
+            if not told:
+                say("the server cannot be reached ( %s ): trying for %d s" % (e, REACH_S))
+                told = True
+            time.sleep(min(2, REACH_S))
+
+
+def fill(command, env):
+    words = {"{n}": env["TG_CPUS_N"], "{cores}": env["TG_CPUS_CORES"], "{cpus}": env["TG_CPUS"]}
+    out = []
+    for a in command:
+        for k, v in words.items():
+            a = a.replace(k, v)
+        out.append(a)
+    return out
+
+
+def code_of(rc):
+    return 128 - rc if rc < 0 else rc
+
+
+def run(a):
+    command = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not command:
+        say("give the command after --")
+        return 2
+    if os.environ.get("TG_CPUS_HELD"):
+        return code_of(subprocess.run(fill(command, os.environ)).returncode)
+    if not 1 <= a.min <= (a.max or a.min):
+        say("give 1 <= --min <= --max")
+        return 2
+    seat = seat_name(a.seat)
+    server = Server.find()
+    if LINUX:
+        Moved.restore_orphans()
+
+    def on_signal(sig, _frame):
+        raise Stopped(sig)
+    signals = [signal.SIGINT, signal.SIGTERM] + ([] if WINDOWS else [signal.SIGHUP])
+    guard_, rid, child, moved, rc = Guard(), None, None, None, 1
+    try:
+        for s in signals:
+            signal.signal(s, on_signal)
+        r = reserve(server, {"machine": machine_name(), "worker_id": seat, "task": a.task, "kind": a.kind,
+                             "min": a.min, "max": a.max or a.min, "note": a.note or " ".join(command)[:120]})
+        rid = r["id"]
+        guard_.tell(url=server.url, token=server.token, id=rid, seat=seat)
+        started, told = time.monotonic(), False
+        while r["status"] == "waiting":
+            if a.wait is not None and time.monotonic() - started > a.wait:
+                say("no CPUs within %d s" % a.wait)
+                return 75
+            if not told:
+                say("waiting for CPUs ( reservation %d; `tg-cpus list` shows who holds them )" % rid)
+                told = True
+            time.sleep(WAIT_POLL_S)
+            try:
+                r = server.word(rid, seat, "poll")
+            except OSError:
+                pass   # tried again; the place in the line is given back when the server hears it
+        if r["status"] != "held":
+            say("reservation %d ended while waiting: %s" % (rid, r.get("end_reason")))
+            return 69
+        cpus = r["cpus"]
+        layout = next((m for m in server.call("/api/cpus")["machines"] if m["machine"] == r["machine"]), None)
+        pin = bool(layout and layout["can_pin"]) and not MAC
+        cores = sum(set(c) <= set(cpus) for c in layout["p_cores"]) if layout else 0
+        env = dict(os.environ, TG_CPUS_HELD=str(rid), TG_CPUS=cpu_list(cpus), TG_CPUS_N=str(len(cpus)),
+                   TG_CPUS_CORES=str(cores))
+        for k in ("CMAKE_BUILD_PARALLEL_LEVEL", "CTEST_PARALLEL_LEVEL"):
+            env.setdefault(k, str(len(cpus)))
+        say("%d CPUs%s: %s" % (len(cpus), " ( %s )" % cpu_list(cpus) if pin else "", " ".join(fill(command, env))))
+        timing = a.kind == "timing"
+        if timing and LINUX:
+            moved = Moved(cpus, os.path.join(Moved.folder(), "moved-%d.json" % rid))
+            guard_.tell(moved=moved.path)
+            moved.sweep(set())
+        elif timing:
+            say("note: on this system other processes are not moved off the cores")
+
+        job = Job(cpus if pin else None) if WINDOWS else None
+
+        def before_exec():
+            if pin:
+                os.sched_setaffinity(0, cpus)
+            if not timing:
+                os.nice(19)
+        how = {"creationflags": 0 if timing else 0x4000} if WINDOWS else {
+            "start_new_session": True, "preexec_fn": before_exec}
+        try:
+            child = subprocess.Popen(fill(command, env), env=env, **how)
+        except OSError as e:
+            say("cannot start %s: %s" % (command[0], e))
+            return 127
+        guard_.tell(pgid=child.pid)
+        use, held, heard = Use(child.pid, job), True, True
+        while True:
+            try:
+                rc = code_of(child.wait(POLL_S))
+                return rc
+            except subprocess.TimeoutExpired:
+                pass
+            if moved and held:
+                moved.sweep(tree_of(proc_table(), child.pid))
+            try:
+                r = server.word(rid, seat, "poll", use.busy())
+                heard = True
+            except (OSError, Refused) as e:
+                if heard:
+                    say("the server does not answer ( %s ): the command runs on" % e)
+                heard = False
+                continue
+            if (r["status"] == "held") != held:
+                held = not held
+                if held:
+                    say("the CPUs are held again")
+                else:
+                    say("the CPUs are no longer held: %s. The command runs on" % r.get("end_reason"))
+                if pin and LINUX:
+                    pin_tree(child.pid, cpus if held else layout["e_cpus"] or cpus)
+    except Stopped as e:
+        rc = 128 + e.sig
+        return rc
+    finally:
+        for s in signals:
+            signal.signal(s, signal.SIG_IGN)
+        if child and child.poll() is None:
+            if WINDOWS:
+                child.kill()
+            else:
+                stop_group(child.pid)
+            child.wait()
+        if moved:
+            moved.restore()
+        if rid:
+            server.release(rid, seat)
+        guard_.done()
+
+
+def show(_a):
+    d = Server.find().call("/api/cpus")
+    for m in d["machines"]:
+        rows = [r for r in d["reservations"] if r["machine"] == m["machine"]]
+        used = sum(len(r["cpus"]) for r in rows)
+        total = sum(map(len, m["p_cores"])) + len(m["e_cpus"])
+        print("%s: %d of %d CPUs free ( performance cores %s; efficiency %s )" % (
+            m["machine"], total - used, total, " ".join(cpu_list(c) for c in m["p_cores"]),
+            cpu_list(m["e_cpus"]) or "none"))
+        for r in rows:
+            print("  %d %s %s: %s %d-%d%s  %s" % (
+                r["id"], r["status"], r["worker_id"], r["kind"], r["min"], r["max"],
+                ", CPUs " + cpu_list(r["cpus"]) if r["cpus"] else "", r.get("note") or ""))
+    return 0
+
+
+def main():
+    if sys.argv[1:] == ["guard"]:
+        return guard()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="do", required=True)
+    p = sub.add_parser("run", help="run a command on reserved CPUs")
+    p.add_argument("--min", type=int, required=True)
+    p.add_argument("--max", type=int)
+    p.add_argument("--kind", choices=("any", "p", "timing"), default="any")
+    p.add_argument("--seat")
+    p.add_argument("--task")
+    p.add_argument("--note")
+    p.add_argument("--wait", type=float)
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(f=run)
+    sub.add_parser("list", help="who holds and who waits").set_defaults(f=show)
+    p = sub.add_parser("keep", help="still using them")
+    p.add_argument("id", type=int)
+    p.add_argument("--seat")
+    p.set_defaults(f=lambda a: print("kept: %s" % Server.find().word(a.id, seat_name(a.seat), "keep")["id"]) or 0)
+    a = ap.parse_args()
+    try:
+        return a.f(a)
+    except Refused as e:
+        say(str(e))
+        return 69
+    except OSError as e:
+        say("the server cannot be reached: %s" % e)
+        return 69
+
+
+if __name__ == "__main__":
+    sys.exit(main())
