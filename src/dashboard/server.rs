@@ -1998,6 +1998,28 @@ async fn api_finding_grade(
     }
 }
 
+/// Machines page: each machine's load, memory and disks, and who holds its CPUs.
+async fn machines_page() -> Html<&'static str> {
+    Html(templates::MACHINES_TEMPLATE)
+}
+
+/// `GET /api/machines`: each machine's CPUs, last stats and open reservations. `now` is the server's clock.
+async fn api_machines(State(state): State<DashboardServer>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.db().machines_overview() {
+        Ok(machines) => axum::Json(serde_json::json!({
+            "now": crate::db::now_ms(),
+            "machines": machines,
+        }))
+        .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Scheduled notices page ( S1 ): list and cancel scheduled notices.
 async fn notices_page() -> Html<&'static str> {
     Html(templates::NOTICES_TEMPLATE)
@@ -3183,6 +3205,8 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/api/findings", get(api_findings))
         .route("/api/findings/{task_id}/grade", post(api_finding_grade))
         .route("/notices", get(notices_page))
+        .route("/machines", get(machines_page))
+        .route("/api/machines", get(api_machines))
         .route("/api/notices/scheduled", get(api_list_scheduled_notices))
         .route(
             "/api/notices/scheduled/{id}",
@@ -3443,6 +3467,7 @@ mod tests {
             ("activity", t::ACTIVITY_TEMPLATE),
             ("findings", t::FINDINGS_TEMPLATE),
             ("notices", t::NOTICES_TEMPLATE),
+            ("machines", t::MACHINES_TEMPLATE),
             ("file_marks", t::FILE_MARKS_TEMPLATE),
             ("metrics", t::METRICS_TEMPLATE),
             ("dep_graph", t::DEP_GRAPH_TEMPLATE),
@@ -3912,6 +3937,7 @@ mod tests {
             ("activity", templates::ACTIVITY_TEMPLATE),
             ("findings", templates::FINDINGS_TEMPLATE),
             ("notices", templates::NOTICES_TEMPLATE),
+            ("machines", templates::MACHINES_TEMPLATE),
             ("file_marks", templates::FILE_MARKS_TEMPLATE),
             ("metrics", templates::METRICS_TEMPLATE),
             ("dep_graph", templates::DEP_GRAPH_TEMPLATE),
@@ -3928,6 +3954,11 @@ mod tests {
             let pg = tpl
                 .find("href=\"/graph\"")
                 .unwrap_or_else(|| panic!("{} missing /graph nav link", name));
+            assert!(
+                tpl.contains("href=\"/machines\""),
+                "{} missing /machines nav link",
+                name
+            );
             assert!(
                 pf < pn && pn < pg,
                 "{}: /notices must sit between /findings and /graph",

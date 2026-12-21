@@ -159,6 +159,21 @@ class TgCpus(unittest.TestCase):
         self.assertEqual((rc, out.strip()), (7, "%s 3 3 19" % want), err)
         self.assertEqual(self.rows(), [])
 
+    def test_a_run_tells_the_machines_stats(self):
+        def row():
+            with sqlite3.connect(self.home + "/tasks.db") as c:
+                return c.execute("SELECT machine, stats FROM machine_stats").fetchone()
+        self.assertIsNone(row())
+        self.tool("run", "--min", "1", "--", "sleep", "20")
+        machine, stats = until("the stats", row)
+        stats = json.loads(stats)
+        self.assertEqual(machine, "box")
+        self.assertEqual(len(stats["load"]), 3)
+        self.assertTrue(0 <= stats["cpu_percent"] <= 100)
+        self.assertTrue(0 < stats["memory"]["available"] < stats["memory"]["total"])
+        self.assertGreater(stats["uptime_s"], 0)
+        self.assertTrue(all(0 <= d["free"] <= d["total"] for d in stats["disks"]))
+
     def test_a_second_run_waits_for_the_first(self):
         a = self.tool("run", "--min", "4", *self.sleeper())
         self.file("pids")

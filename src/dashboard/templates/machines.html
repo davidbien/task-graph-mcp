@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Machines - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #0c0a16;
+            --bg-secondary: #141127;
+            --bg-tertiary: #2b2452;
+            --text-primary: #9a97a3;
+            --text-secondary: #6c6878;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #a5b4fc;
+            --series-1: #338ced;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
+        #err { color: var(--accent); margin-bottom: 0.5rem; }
+        .card {
+            background: var(--bg-secondary); border: 1px solid var(--bg-tertiary);
+            border-radius: 0.5rem; padding: 1.25rem; margin-bottom: 1rem;
+        }
+        .head { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: baseline; margin-bottom: 0.9rem; }
+        .head h2 { font-size: 1.2rem; }
+        .muted { color: var(--text-secondary); font-size: 0.85rem; }
+        .stale { color: var(--warning); }
+        .meters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 0.75rem 1.5rem; }
+        .meter .top { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.875rem; }
+        .meter .top span:first-child { overflow-wrap: anywhere; }
+        .meter .top span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .track { height: 6px; border-radius: 3px; background: var(--bg-tertiary); margin-top: 0.3rem; overflow: hidden; }
+        .fill { height: 100%; border-radius: 3px; background: var(--series-1); }
+        .fill.high { background: var(--warning); }
+        .fill.full { background: var(--accent); }
+        h3 { font-size: 0.95rem; margin: 1.1rem 0 0.5rem; }
+        .cpus { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+        .core { display: flex; gap: 2px; }
+        .cpu { width: 14px; height: 14px; border-radius: 3px; background: var(--bg-tertiary); }
+        .cpu.held { background: var(--series-1); }
+        .cpu.e { border-radius: 50%; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.6rem; }
+        th, td { text-align: left; padding: 0.45rem 0.65rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
+        th { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+        td a { color: var(--info); }
+        td.num { font-variant-numeric: tabular-nums; }
+        td code { font-size: 0.8rem; overflow-wrap: anywhere; }
+        .pill { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0.1rem 0.45rem; border-radius: 1rem; border: 1px solid; }
+        .held-pill { color: var(--success); }
+        .waiting-pill { color: var(--warning); }
+    </style>
+    <link rel="stylesheet" href="/static/responsive.css">
+    <script src="/static/responsive.js"></script>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/findings">Findings</a>
+            <a href="/notices">Notices</a>
+            <a href="/machines" class="active">Machines</a>
+            <a href="/graph">Graph</a>
+            <a href="/activity">Activity</a>
+            <a href="/file-marks">File Marks</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota">Quota</a>
+            <a href="/settings">Settings</a>
+            <a href="/sql">SQL</a>
+        </div>
+    </nav>
+    <main>
+        <h1>Machines</h1>
+        <div class="sub">Load ( over 1, 5 and 15 minutes ), memory and disks are as each machine last sent them, which it does while a tg-cpus command runs there. Reservations are live.</div>
+        <div id="err"></div>
+        <div id="machines"></div>
+    </main>
+<script type="module">
+const REFRESH_MS = 5000;
+const STALE_MS = 2 * 60 * 1000;   // a running tg-cpus sends every 30 s
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function span(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  if (m < 1) return "under a minute";
+  if (m < 60) return `${m} min`;
+  if (m < 48 * 60) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  return `${Math.floor(m / 1440)} days`;
+}
+
+function size(b) {
+  const g = b / 1e9;
+  return g >= 1000 ? `${(g / 1000).toFixed(1)} TB` : g >= 10 ? `${Math.round(g)} GB` : `${g.toFixed(1)} GB`;
+}
+
+function meter(name, percent, text) {
+  const p = Math.min(100, Math.max(0, percent));
+  const cls = p >= 95 ? "full" : p >= 85 ? "high" : "";
+  return `<div class="meter"><div class="top"><span>${esc(name)}</span><span>${esc(text)}</span></div>
+    <div class="track"><div class="fill ${cls}" style="width:${p}%"></div></div></div>`;
+}
+
+function statsHtml(m, now) {
+  const s = m.stats;
+  if (!s) return `<div class="muted">No stats yet: none have been sent from this machine.</div>`;
+  const out = [];
+  const cpus = m.layout ? m.layout.p_cores.flat().length + m.layout.e_cpus.length : 0;
+  if (s.cpu_percent != null) out.push(meter("CPU in use", s.cpu_percent, `${Math.round(s.cpu_percent)}%`));
+  if (s.load) out.push(meter("Load", cpus ? 100 * s.load[0] / cpus : 0,
+    s.load.map(x => x.toFixed(1)).join(" / ") + (cpus ? ` on ${cpus} CPUs` : "")));
+  if (s.memory && s.memory.total) out.push(meter("Memory", 100 * (1 - s.memory.available / s.memory.total),
+    `${size(s.memory.available)} free of ${size(s.memory.total)}`));
+  for (const d of s.disks || []) if (d.total) out.push(meter(`Disk ${d.path}`, 100 * (1 - d.free / d.total),
+    `${size(d.free)} free of ${size(d.total)}`));
+  return `<div class="meters">${out.join("")}</div>`;
+}
+
+function cpusHtml(m) {
+  const l = m.layout;
+  if (!l) return `<div class="muted">CPUs not known yet: tg-cpus has not run on this machine.</div>`;
+  const by = new Map();
+  for (const r of m.reservations) for (const c of r.cpus) by.set(c, r);
+  const cell = (c, cls) => {
+    const r = by.get(c);
+    const tip = `CPU ${c}: ${r ? (r.task_id || r.worker_id) : "free"}`;
+    return `<span class="cpu ${cls} ${r ? "held" : ""}" title="${esc(tip)}"></span>`;
+  };
+  const p = l.p_cores.map(core => `<span class="core">${core.map(c => cell(c, "")).join("")}</span>`).join("");
+  const e = l.e_cpus.map(c => cell(c, "e")).join("");
+  return `<div class="cpus">${p}${e}</div>`;
+}
+
+function holder(r) {
+  if (r.task_id) return `<a href="/tasks/${encodeURIComponent(r.task_id)}">${esc(r.task_id)}</a>`
+    + (r.task_title && r.task_title !== r.task_id ? ` ${esc(r.task_title)}` : "")
+    + `<div class="muted">${esc(r.worker_id)}</div>`;
+  return `${esc(r.worker_id)}<div class="muted">${r.job ? "job" : "seat, no task named"}</div>`;
+}
+
+function reservationsHtml(m, now) {
+  if (!m.reservations.length) return "";
+  const rows = m.reservations.map(r => {
+    const unit = r.kind === "any" ? "CPUs" : "performance cores";
+    const want = r.min === r.max ? r.min : `${r.min} to ${r.max}`;
+    const got = r.status === "held" ? `${r.cpus.length} CPUs` : "-";
+    return `<tr>
+      <td>${holder(r)}</td>
+      <td><span class="pill ${r.status === "held" ? "held-pill" : "waiting-pill"}">${esc(r.status)}</span></td>
+      <td class="num">${got}</td>
+      <td class="num">${want} ${unit}${r.kind === "timing" ? ", for timing" : ""}</td>
+      <td class="num">${span(now - (r.granted_at ?? r.created_at))}${r.idle_since ? `<div class="stale">idle ${span(now - r.idle_since)}</div>` : ""}</td>
+      <td><code>${esc(r.note)}</code></td>
+    </tr>`;
+  }).join("");
+  return `<table><thead><tr><th>Task or job</th><th>Status</th><th>Has</th><th>Asked for</th><th>For</th><th>Command</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function card(m, now) {
+  const l = m.layout;
+  const total = l ? l.p_cores.flat().length + l.e_cpus.length : 0;
+  const used = m.reservations.reduce((n, r) => n + r.cpus.length, 0);
+  const age = m.stats_at == null ? null : now - m.stats_at;
+  const when = age == null ? "" : `<span class="muted ${age > STALE_MS ? "stale" : ""}">stats from ${age < 60000 ? "under a minute" : span(age)} ago</span>`;
+  const up = m.stats && m.stats.uptime_s != null ? `<span class="muted">up ${span(m.stats.uptime_s * 1000)}</span>` : "";
+  return `<section class="card">
+    <div class="head"><h2>${esc(m.name)}</h2>
+      ${m.aliases.length ? `<span class="muted">${esc(m.aliases.join(", "))}</span>` : ""}${up}${when}</div>
+    ${statsHtml(m, now)}
+    <h3>CPU reservations${l ? `: ${used} of ${total} CPUs held` : ""}</h3>
+    ${cpusHtml(m)}
+    ${reservationsHtml(m, now)}
+  </section>`;
+}
+
+async function load() {
+  const err = document.getElementById("err");
+  try {
+    const r = await fetch("/api/machines");
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `Failed to load (${r.status})`);
+    document.getElementById("machines").innerHTML = j.machines.map(m => card(m, j.now)).join("")
+      || `<div class="muted">No machines are registered.</div>`;
+    err.textContent = "";
+  } catch (e) {
+    err.textContent = String(e.message || e);
+  }
+}
+
+load();
+setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+</script>
+</body>
+</html>

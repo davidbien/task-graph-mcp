@@ -1596,6 +1596,24 @@ struct CpuReservePayload {
     job: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct MachineStatsPayload {
+    machine: String,
+    stats: serde_json::Value,
+}
+
+/// `POST /api/machines/stats`: a machine's load, memory and disks, sent by the `tg-cpus` that runs there.
+async fn api_set_machine_stats(
+    State(server): State<TaskGraphServer>,
+    Json(p): Json<MachineStatsPayload>,
+) -> Response {
+    cpu_call(&server, move |db| {
+        db.set_machine_stats(&p.machine, &p.stats)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+}
+
 /// `POST /api/cpus`: ask for CPUs. The answer is `held` with its CPUs, or `waiting`.
 async fn api_reserve_cpus(
     State(server): State<TaskGraphServer>,
@@ -2405,6 +2423,7 @@ fn build_http_router(server: TaskGraphServer, http_token: Option<String>) -> Rou
         )
         .route("/api/cpus", get(api_list_cpus).post(api_reserve_cpus))
         .route("/api/cpus/layout", post(api_set_cpu_layout))
+        .route("/api/machines/stats", post(api_set_machine_stats))
         .route("/api/cpus/{id}", post(api_cpu_word))
         .route("/api/self-handoff", get(api_self_handoff))
         .route(

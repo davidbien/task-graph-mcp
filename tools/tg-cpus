@@ -6,6 +6,7 @@
   tg-cpus run --kind timing --min 4 --max 6 -- CMD      the same, and your other processes are moved off them
   tg-cpus run --job pente-daily --min 4 --max 8 -- CMD  a job that is no seat ( a nightly service ), under its own name
   tg-cpus list                                          who holds and who waits for what
+  tg-cpus stats                                         tell the server this machine's CPUs, load, memory and free disk space
   tg-cpus keep ID                                       "yes, still using them", to the server's question
 
 `run` waits for its turn, starts CMD on what it got, and gives it back when CMD ends, however it ends. The reservation
@@ -30,6 +31,8 @@ How it ends ( nothing is left held ):
   the server goes down         CMD runs on; the CPUs are held again when the server is back
   CMD hangs while others wait  the seat gets a notice after 6 idle minutes, and loses the CPUs 3 minutes later
 
+While CMD runs, the machine's load, memory and free disk space go to the server too, for its Machines page.
+
 A `tg-cpus run` inside another runs on what the outer one holds: it never waits for CPUs its own parent has.
 Pinning: Linux and Windows. A Mac cannot pin: there the count alone keeps the machine from being overloaded.
 Exit: 2 usage, 69 the server cannot be reached or refuses, 75 --wait ran out. Standard library only.
@@ -45,6 +48,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -219,6 +223,126 @@ def layout_windows():
 def this_layout(machine):
     p, e = layout_windows() if WINDOWS else layout_mac() if MAC else layout_linux()
     return {"machine": machine, "p_cores": p, "e_cpus": e, "can_pin": not MAC}
+
+
+# ---- this machine's load, memory and disks --------------------------------------------------------------------------
+
+def output(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=20).stdout
+
+
+def cpu_ticks():
+    """( idle, all ) CPU time since the start of the system: Linux and Windows"""
+    if LINUX:
+        f = [int(x) for x in _read("/proc/stat").split("\n", 1)[0].split()[1:9]]
+        return f[3] + f[4], sum(f)
+    import ctypes
+    idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
+    ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+    return idle.value, kernel.value + user.value   # Windows counts idle time as kernel time
+
+
+def cpu_percent():
+    """How busy all the CPUs together are, over one second"""
+    if MAC:
+        idle = re.findall(r"([\d.,]+)% idle", output("top", "-l", "2", "-n", "0", "-s", "1"))[-1]
+        return round(100 - float(idle.replace(",", ".")), 1)
+    idle, total = cpu_ticks()
+    time.sleep(1)
+    idle2, total2 = cpu_ticks()
+    return round(100 * (1 - (idle2 - idle) / max(total2 - total, 1)), 1)
+
+
+def memory():
+    """( all, available ) in bytes"""
+    if LINUX:
+        kb = {k: int(v) for k, v in re.findall(r"(\w+):\s+(\d+) kB", _read("/proc/meminfo"))}
+        return kb["MemTotal"] * 1024, kb["MemAvailable"] * 1024
+    if MAC:
+        total = int(output("sysctl", "-n", "hw.memsize"))
+        return total, total * int(output("sysctl", "-n", "kern.memorystatus_level")) // 100
+    import ctypes
+    m = (ctypes.c_uint64 * 8)()                               # MEMORYSTATUSEX, 64 bytes, its length first
+    m[0] = 64
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return m[1], m[2]
+
+
+def uptime():
+    if LINUX:
+        return float(_read("/proc/uptime").split()[0])
+    if MAC:
+        return time.time() - int(re.search(r"sec = (\d+)", output("sysctl", "-n", "kern.boottime")).group(1))
+    import ctypes
+    ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_uint64
+    return ctypes.windll.kernel32.GetTickCount64() / 1000
+
+
+def disk_paths():
+    """( name shown, path ) of each local disk: no network drive, no snap, no system image"""
+    if WINDOWS:
+        import ctypes
+        k = ctypes.windll.kernel32
+        drives = [chr(65 + i) + ":\\" for i in range(26) if k.GetLogicalDrives() >> i & 1]
+        return [(d[:2], d) for d in drives if k.GetDriveTypeW(ctypes.c_wchar_p(d)) == 3]
+    if MAC:
+        mounts = re.findall(r"^/dev/\S+ on (.+) \(", output("mount"), re.M)
+        return [("/", "/System/Volumes/Data")] + [(m, m) for m in mounts if m.startswith("/Volumes/")]
+    out, seen = [], set()
+    for line in _read("/proc/mounts").splitlines():
+        dev, path, kind = line.split()[:3]
+        path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+        if (dev.startswith("/dev/") and not dev.startswith(("/dev/loop", "/dev/fuse")) and dev not in seen
+                and kind != "squashfs" and not path.startswith(("/boot", "/snap/", "/mnt/wslg"))):
+            seen.add(dev)
+            out.append((path, path))
+    return out
+
+
+def machine_stats():
+    """What this machine can say of itself; what it cannot is left out."""
+    def disks():
+        out = []
+        for name, path in disk_paths():
+            try:
+                u = shutil.disk_usage(path)
+            except OSError:
+                continue
+            out.append({"path": name, "total": u.total, "free": u.free})
+        return out
+    out = {}
+    for key, f in (("cpu_percent", cpu_percent), ("memory", lambda: dict(zip(("total", "available"), memory()))),
+                   ("uptime_s", lambda: int(uptime())), ("disks", disks),
+                   ("load", None if WINDOWS else lambda: [round(x, 2) for x in os.getloadavg()])):
+        try:
+            if f:
+                out[key] = f()
+        except Exception:   # never a reason to disturb the command
+            pass
+    return out
+
+
+def send_stats(server):
+    server.call("/api/machines/stats", {"machine": machine_name(), "stats": machine_stats()})
+
+
+class Stats:
+    """Sends the machine's stats beside a running command, in a thread: a sleeping disk or a deaf server holds up
+    nothing. An older server that does not know them is left alone."""
+
+    def __init__(self, server):
+        self.server, self.t = server, None
+
+    def send(self):
+        if not (self.t and self.t.is_alive()):
+            self.t = threading.Thread(target=self._send, daemon=True)
+            self.t.start()
+
+    def _send(self):
+        try:
+            send_stats(self.server)
+        except (Refused, OSError):
+            pass
 
 
 # ---- processes ( Linux: /proc ) -------------------------------------------------------------------------------------
@@ -615,13 +739,15 @@ def run(a):
             say("cannot start %s: %s" % (command[0], e))
             return 127
         guard_.tell(pgid=child.pid)
-        use, held, heard = Use(child.pid, job), True, True
+        use, held, heard, stats = Use(child.pid, job), True, True, Stats(server)
+        stats.send()
         while True:
             try:
                 rc = code_of(child.wait(POLL_S))
                 return rc
             except subprocess.TimeoutExpired:
                 pass
+            stats.send()
             if moved and held:
                 moved.sweep(tree_of(proc_table(), child.pid))
             try:
@@ -675,6 +801,14 @@ def show(_a):
     return 0
 
 
+def stats(_a):
+    server = Server.find()
+    server.call("/api/cpus/layout", this_layout(machine_name()))
+    send_stats(server)
+    print("sent the CPUs and stats of " + machine_name())
+    return 0
+
+
 def main():
     if sys.argv[1:] == ["guard"]:
         return guard()
@@ -692,6 +826,7 @@ def main():
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(f=run)
     sub.add_parser("list", help="who holds and who waits").set_defaults(f=show)
+    sub.add_parser("stats", help="tell the server this machine's load, memory and disks").set_defaults(f=stats)
     p = sub.add_parser("keep", help="still using them")
     p.add_argument("id", type=int)
     p.add_argument("--seat")

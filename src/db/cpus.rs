@@ -66,6 +66,28 @@ pub struct CpuReservation {
     pub asked_at: Option<i64>,
 }
 
+/// A reservation with its task's title, for the Machines page.
+#[derive(Debug, Clone, Serialize)]
+pub struct NamedReservation {
+    #[serde(flatten)]
+    pub reservation: CpuReservation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+}
+
+/// One machine on the Machines page.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MachineOverview {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub note: Option<String>,
+    pub layout: Option<CpuLayout>,
+    /// As the machine sent them; None: it never did.
+    pub stats: Option<serde_json::Value>,
+    pub stats_at: Option<i64>,
+    pub reservations: Vec<NamedReservation>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ReserveInput {
     pub machine: String,
@@ -520,6 +542,72 @@ impl Database {
         })
     }
 
+    /// What a machine says of itself ( load, memory, disks ): the latest replaces the one before.
+    pub fn set_machine_stats(&self, machine: &str, stats: &serde_json::Value) -> Result<()> {
+        let text = stats.to_string();
+        if !stats.is_object() || text.len() > 16 * 1024 {
+            bail!("stats is a JSON object of at most 16 KB");
+        }
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let machine = resolve_machine_in_tx(&tx, machine, "machine")?;
+            tx.execute(
+                "INSERT INTO machine_stats (machine, stats, at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(machine) DO UPDATE SET stats = ?2, at = ?3",
+                params![machine, text, now_ms()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The Machines page: each machine in use with its CPUs, its last stats, and who holds or waits for its CPUs.
+    pub fn machines_overview(&self) -> Result<Vec<MachineOverview>> {
+        let mut out: Vec<MachineOverview> = self
+            .list_machines(false)?
+            .into_iter()
+            .map(|m| MachineOverview {
+                name: m.name,
+                aliases: m.aliases,
+                note: m.note,
+                ..Default::default()
+            })
+            .collect();
+        let open = self.open_cpu_reservations(None)?;
+        self.with_conn(|conn| {
+            for m in &mut out {
+                m.layout = layout_of(conn, &m.name)?;
+                let stats: Option<(String, i64)> = conn
+                    .query_row(
+                        "SELECT stats, at FROM machine_stats WHERE machine = ?1",
+                        params![m.name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((text, at)) = stats {
+                    m.stats = serde_json::from_str(&text).ok();
+                    m.stats_at = Some(at);
+                }
+                for r in open.iter().filter(|r| r.machine == m.name) {
+                    let task_title = match &r.task_id {
+                        Some(t) => conn
+                            .query_row("SELECT title FROM tasks WHERE id = ?1", params![t], |r| {
+                                r.get(0)
+                            })
+                            .optional()?,
+                        None => None,
+                    };
+                    m.reservations.push(NamedReservation {
+                        reservation: r.clone(),
+                        task_title,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// At the server's start: no `tg-cpus` could be heard while it was down, so none is silent yet.
     pub fn hear_cpus_afresh(&self) -> Result<usize> {
         self.with_conn(|conn| {
@@ -572,6 +660,59 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn the_machines_page_shows_the_last_stats_and_names_each_holder() {
+        let db = setup();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('T1', 'Build it', 'working', 0, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let ask_as = |who: &str, task: Option<&str>, job| {
+            db.reserve_cpus(&ReserveInput {
+                machine: "box".into(),
+                worker_id: who.into(),
+                task_id: task.map(Into::into),
+                kind: "any".into(),
+                min: 1,
+                max: 1,
+                job,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        ask_as("a", Some("T1"), false);
+        ask_as("pente-daily", None, true);
+        assert!(db.machines_overview().unwrap()[0].stats.is_none());
+        db.set_machine_stats("box", &serde_json::json!({"load": [9.0]}))
+            .unwrap();
+        db.set_machine_stats("BOX", &serde_json::json!({"load": [1.5]}))
+            .unwrap();
+        let all = db.machines_overview().unwrap();
+        assert_eq!(all.len(), 1);
+        let m = serde_json::to_value(&all[0]).unwrap();
+        assert_eq!(m["stats"]["load"][0], 1.5);
+        assert!(m["stats_at"].is_i64());
+        assert_eq!(m["layout"]["p_cores"].as_array().unwrap().len(), 8);
+        assert_eq!(m["reservations"][0]["task_id"], "T1");
+        assert_eq!(m["reservations"][0]["task_title"], "Build it");
+        assert_eq!(m["reservations"][1]["worker_id"], "pente-daily");
+        assert_eq!(m["reservations"][1]["job"], true);
+        assert!(m["reservations"][1].get("task_title").is_none());
+
+        assert!(
+            db.set_machine_stats("nowhere", &serde_json::json!({}))
+                .is_err()
+        );
+        assert!(
+            db.set_machine_stats("box", &serde_json::json!([1]))
+                .is_err()
+        );
     }
 
     #[test]

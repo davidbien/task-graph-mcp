@@ -27,6 +27,9 @@ pub const FINDINGS_TEMPLATE: &str = include_str!("templates/findings.html");
 /// The scheduled notices page template.
 pub const NOTICES_TEMPLATE: &str = include_str!("templates/notices.html");
 
+/// The machines page: each machine's load, memory and disks, and who holds its CPUs.
+pub const MACHINES_TEMPLATE: &str = include_str!("templates/machines.html");
+
 /// The file marks coordination page template.
 pub const FILE_MARKS_TEMPLATE: &str = include_str!("templates/file_marks.html");
 
