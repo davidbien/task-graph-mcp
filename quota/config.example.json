@@ -6,7 +6,7 @@
  ],
  "ssh": {"identity": "~/.ssh/quota_poller_ed25519", "connect_timeout_s": 8, "probe_timeout_s": 60},
  "seats": [
-  {"name": "coord-myproj", "role": "coordinator", "pool": "claude", "model": "claude-opus-5-5", "effort": "high"},
+  {"name": "coord-myproj", "role": "coordinator", "pool": "claude", "model": "claude-opus-5-6", "effort": "high"},
   {"name": "worker1-myproj", "pool": "claude", "effort": "medium", "machine": "workstation"},
   {"name": "gem1-myproj", "pool": "antigravity_gemini", "effort": "high"}
  ],
