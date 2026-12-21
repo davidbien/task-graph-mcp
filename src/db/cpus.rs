@@ -13,6 +13,10 @@
 //!   it for `IDLE_MS`, its seat was asked, and `ANSWER_MS` later it is still idle.
 //! - A job that is no seat ( a nightly service ) reserves under a name of its own ( `job` ): the same life, but no
 //!   seat to end with and none to ask - idle while another waits, it is taken back after the same nine minutes.
+//! - Sharing: an `any` request that would wait gets CPUs that others hold but have left idle, as `share` says. A
+//!   holder keeps its hold; no CPU is promised more than twice; `p` and `timing` cores are never shared.
+//! - `background` holds nothing and never waits: it may use every CPU at the lowest priority ( the machine's side sees
+//!   to it ), but those in `avoid`, held for `p` or `timing`. What it uses counts as idle when CPUs are shared.
 //! - A `tg-cpus` the server could not hear ( a network fault ) gets the same CPUs back if they are still free.
 
 use super::worktrees::resolve_machine_in_tx;
@@ -29,6 +33,12 @@ pub const ANSWER_MS: i64 = 3 * 60 * 1000;
 /// No word from a reservation's `tg-cpus` for this long: it is dead.
 pub const SILENT_MS: i64 = 2 * 60 * 1000;
 const SILENT: &str = "silent";
+/// CPUs are shared by what was used over this long.
+pub const SHARE_WINDOW_MS: i64 = 2 * 60 * 1000;
+/// At most one new sharer in this long, so that its use shows before the next.
+pub const SHARE_EVERY_MS: i64 = 60 * 1000;
+/// No sharing with less than this part of the memory available.
+const SHARE_MEMORY: f64 = 0.25;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuLayout {
@@ -38,7 +48,7 @@ pub struct CpuLayout {
     pub can_pin: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CpuReservation {
     pub id: i64,
     pub machine: String,
@@ -64,6 +74,42 @@ pub struct CpuReservation {
     pub idle_since: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<i64>,
+    /// Granted CPUs that another held but left idle.
+    pub shared: bool,
+    /// What the command last said it uses, in CPUs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy: Option<f64>,
+    /// For a background job: the CPUs it must stay off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub avoid: Vec<u32>,
+    #[serde(skip)]
+    recent: Samples,
+}
+
+/// ( time, value ), oldest first.
+type Samples = Vec<(i64, f64)>;
+
+/// The samples of the last window, if they tell of most of it.
+fn window(s: &Samples, now: i64) -> Option<Vec<f64>> {
+    let from = now - SHARE_WINDOW_MS;
+    let first = s.iter().find(|x| x.0 >= from)?;
+    let last = s.last()?;
+    (first.0 <= now - SHARE_WINDOW_MS * 2 / 3 && last.0 >= now - SHARE_WINDOW_MS / 2)
+        .then(|| s.iter().filter(|x| x.0 >= from).map(|x| x.1).collect())
+}
+
+fn with_sample(s: &Samples, now: i64, value: f64) -> Result<String> {
+    let mut s: Samples = s
+        .iter()
+        .filter(|x| x.0 >= now - SHARE_WINDOW_MS)
+        .copied()
+        .collect();
+    s.push((now, value));
+    Ok(serde_json::to_string(&s)?)
+}
+
+fn most(v: &[f64]) -> f64 {
+    v.iter().copied().fold(0.0, f64::max)
 }
 
 /// A reservation with its task's title, for the Machines page.
@@ -154,10 +200,12 @@ pub fn allocate(
 }
 
 const COLS: &str = "id, machine, worker_id, task_id, kind, min_count, max_count, note, status, cpus, end_reason, \
-                    created_at, granted_at, idle_since, asked_at, job";
+                    created_at, granted_at, idle_since, asked_at, job, shared, recent_use";
 
 fn row(r: &Row) -> rusqlite::Result<CpuReservation> {
     let cpus: String = r.get(9)?;
+    let recent: String = r.get(17)?;
+    let recent: Samples = serde_json::from_str(&recent).unwrap_or_default();
     Ok(CpuReservation {
         id: r.get(0)?,
         machine: r.get(1)?,
@@ -175,6 +223,10 @@ fn row(r: &Row) -> rusqlite::Result<CpuReservation> {
         idle_since: r.get(13)?,
         asked_at: r.get(14)?,
         job: r.get(15)?,
+        shared: r.get(16)?,
+        busy: recent.last().map(|x| x.1),
+        avoid: Vec::new(),
+        recent,
     })
 }
 
@@ -197,6 +249,104 @@ fn one(conn: &Connection, id: i64) -> Result<CpuReservation> {
     )
     .optional()?
     .ok_or_else(|| anyhow!("no CPU reservation {}", id))
+}
+
+/// `one`, and for a background job the CPUs it must stay off.
+fn told(conn: &Connection, id: i64) -> Result<CpuReservation> {
+    let mut r = one(conn, id)?;
+    if r.kind == "background" {
+        let open = open_rows(conn, Some(&r.machine))?;
+        r.avoid = open
+            .iter()
+            .filter(|o| o.kind == "p" || o.kind == "timing")
+            .flat_map(|o| o.cpus.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
+    Ok(r)
+}
+
+/// CPUs for an `any` request that finds too few free: the free ones and those that others hold but have left idle
+/// for the whole window, as many as the machine as a whole left idle. None: it waits.
+fn share(
+    conn: &Connection,
+    layout: &CpuLayout,
+    free: &BTreeSet<u32>,
+    want: &CpuReservation,
+    now: i64,
+) -> Result<Option<Vec<u32>>> {
+    let machine = &layout.machine;
+    let last: Option<i64> = conn.query_row(
+        "SELECT MAX(granted_at) FROM cpu_reservations WHERE machine = ?1 AND shared = 1",
+        params![machine],
+        |r| r.get(0),
+    )?;
+    if last.is_some_and(|t| now - t < SHARE_EVERY_MS) {
+        return Ok(None);
+    }
+    let told: Option<(String, String)> = conn
+        .query_row(
+            "SELECT stats, recent_cpu FROM machine_stats WHERE machine = ?1",
+            params![machine],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stats, recent)) = told else {
+        return Ok(None);
+    };
+    let recent: Samples = serde_json::from_str(&recent).unwrap_or_default();
+    let Some(percent) = window(&recent, now) else {
+        return Ok(None);
+    };
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap_or_default();
+    let memory = |k: &str| stats["memory"][k].as_f64().unwrap_or(0.0);
+    if memory("total") <= 0.0 || memory("available") < memory("total") * SHARE_MEMORY {
+        return Ok(None);
+    }
+
+    let open = open_rows(conn, Some(machine))?;
+    let all = layout.p_cores.iter().flatten().count() + layout.e_cpus.len();
+    // What the whole machine left idle, whoever used the rest; what background jobs use is as good as idle.
+    let mut idle = all as f64 * (1.0 - most(&percent) / 100.0);
+    let holders = |c: u32| open.iter().filter(|r| r.cpus.contains(&c)).count();
+    let mut lent: Vec<(usize, Vec<u32>)> = Vec::new();
+    for r in open.iter().filter(|r| r.status == "held") {
+        let used = window(&r.recent, now);
+        if r.kind == "background" {
+            idle += used.map_or(0.0, |u| u.iter().copied().fold(f64::MAX, f64::min));
+            continue;
+        }
+        let Some(used) = used else {
+            idle -= r.cpus.len() as f64; // too new to have shown what it will use
+            continue;
+        };
+        if r.kind != "any" {
+            // Its cores are its own, used or not.
+            idle -= (r.cpus.len() as f64 - most(&used)).max(0.0);
+            continue;
+        }
+        let alone: Vec<u32> = r
+            .cpus
+            .iter()
+            .copied()
+            .filter(|c| holders(*c) == 1)
+            .collect();
+        let twice = r.cpus.len() - alone.len();
+        let spare = (r.cpus.len() as f64 - most(&used)).floor() - twice as f64;
+        if spare >= 1.0 {
+            lent.push((spare as usize, alone));
+        }
+    }
+    lent.sort_by_key(|l| std::cmp::Reverse(l.0));
+    let mut got: Vec<u32> = free.iter().copied().collect();
+    for (spare, mut cpus) in lent {
+        cpus.sort_by_key(|c| (!layout.e_cpus.contains(c), *c));
+        got.extend(cpus.into_iter().take(spare));
+    }
+    got.truncate((want.max as usize).min(idle.max(0.0) as usize));
+    got.sort_unstable();
+    Ok((got.len() >= want.min as usize).then_some(got))
 }
 
 fn layout_of(conn: &Connection, machine: &str) -> Result<Option<CpuLayout>> {
@@ -246,6 +396,11 @@ fn settle(conn: &Connection, machine: &str, now: i64) -> Result<()> {
     let Some(layout) = layout_of(conn, machine)? else {
         return Ok(());
     };
+    conn.execute(
+        "UPDATE cpu_reservations SET status = 'held', granted_at = ?2
+         WHERE machine = ?1 AND status = 'waiting' AND kind = 'background'",
+        params![machine, now],
+    )?;
     let rows = open_rows(conn, Some(machine))?;
     let mut free: BTreeSet<u32> = layout
         .p_cores
@@ -267,6 +422,17 @@ fn settle(conn: &Connection, machine: &str, now: i64) -> Result<()> {
                 params![r.id, serde_json::to_string(&cpus)?, now],
             )?;
         } else if r.kind == "any" {
+            // While one waits for performance cores, nothing new is shared: they are to come free.
+            let cores_wanted = rows
+                .iter()
+                .any(|o| o.status == "waiting" && o.kind != "any");
+            if !cores_wanted && let Some(cpus) = share(conn, &layout, &free, r, now)? {
+                conn.execute(
+                    "UPDATE cpu_reservations SET status = 'held', cpus = ?2, granted_at = ?3, shared = 1
+                     WHERE id = ?1",
+                    params![r.id, serde_json::to_string(&cpus)?, now],
+                )?;
+            }
             break; // nothing later may overtake it
         } else {
             for c in layout.p_cores.iter().flatten() {
@@ -329,8 +495,8 @@ impl Database {
 
     /// Ask for CPUs: held at once when enough are free, else waiting.
     pub fn reserve_cpus(&self, i: &ReserveInput) -> Result<CpuReservation> {
-        if !matches!(i.kind.as_str(), "any" | "p" | "timing") {
-            bail!("kind is any, p or timing, not '{}'", i.kind);
+        if !matches!(i.kind.as_str(), "any" | "p" | "timing" | "background") {
+            bail!("kind is any, p, timing or background, not '{}'", i.kind);
         }
         if i.min == 0 || i.max < i.min {
             bail!("give 1 <= min <= max ( got {} to {} )", i.min, i.max);
@@ -342,7 +508,7 @@ impl Database {
             let layout = layout_of(&tx, &machine)?
                 .ok_or_else(|| anyhow!("{} has no CPU layout: register it first", machine))?;
             let cores = layout.p_cores.len();
-            let (most, unit) = if i.kind == "any" {
+            let (most, unit) = if i.kind == "any" || i.kind == "background" {
                 (layout.p_cores.iter().flatten().count() + layout.e_cpus.len(), "CPUs")
             } else {
                 (cores, "performance cores")
@@ -386,7 +552,7 @@ impl Database {
             )?;
             let id = tx.last_insert_rowid();
             settle(&tx, &machine, now)?;
-            let out = one(&tx, id)?;
+            let out = told(&tx, id)?;
             tx.commit()?;
             Ok(out)
         })
@@ -497,13 +663,20 @@ impl Database {
             settle(&tx, &r.machine, now)?; // whoever else is silent by now holds nothing
             if r.status == "ended" && r.end_reason.as_deref() == Some(SILENT) {
                 // It was not dead, only unheard: it has its CPUs again if no one else got one, or its place.
-                let taken = open_rows(&tx, Some(&r.machine))?
-                    .iter()
-                    .any(|o| o.cpus.iter().any(|c| r.cpus.contains(c)));
+                // ( Sharing them with one other, where either came by them so, is no taking. )
+                let open = open_rows(&tx, Some(&r.machine))?;
+                let taken = r.cpus.iter().any(|c| {
+                    let on: Vec<_> = open.iter().filter(|o| o.cpus.contains(c)).collect();
+                    let sharers = r.kind == "any"
+                        && on.len() == 1
+                        && on[0].kind == "any"
+                        && (r.shared || on[0].shared);
+                    !on.is_empty() && !sharers
+                });
                 if !taken {
                     tx.execute(
                         "UPDATE cpu_reservations SET status = ?2, end_reason = NULL, ended_at = NULL WHERE id = ?1",
-                        params![id, if r.cpus.is_empty() { "waiting" } else { "held" }],
+                        params![id, if r.cpus.is_empty() && r.kind != "background" { "waiting" } else { "held" }],
                     )?;
                 }
             }
@@ -515,6 +688,10 @@ impl Database {
             r = one(&tx, id)?;
             let mut step = IdleStep::Nothing;
             if let (Some(busy), "held") = (busy, r.status.as_str()) {
+                tx.execute(
+                    "UPDATE cpu_reservations SET recent_use = ?2 WHERE id = ?1",
+                    params![id, with_sample(&r.recent, now, busy)?],
+                )?;
                 let idle = busy < r.cpus.len() as f64 * 0.1;
                 let since = idle.then(|| r.idle_since.unwrap_or(now));
                 let wanted = open_rows(&tx, Some(&r.machine))?
@@ -535,15 +712,21 @@ impl Database {
                     "UPDATE cpu_reservations SET idle_since = ?2, asked_at = ?3 WHERE id = ?1",
                     params![id, since, asked],
                 )?;
-                r = one(&tx, id)?;
             }
+            r = told(&tx, id)?;
             tx.commit()?;
             Ok((r, step))
         })
     }
 
     /// What a machine says of itself ( load, memory, disks ): the latest replaces the one before.
-    pub fn set_machine_stats(&self, machine: &str, stats: &serde_json::Value) -> Result<()> {
+    /// Of `cpu_percent` the last two minutes are kept: CPUs are shared by them.
+    pub fn set_machine_stats(
+        &self,
+        machine: &str,
+        stats: &serde_json::Value,
+        now: i64,
+    ) -> Result<()> {
         let text = stats.to_string();
         if !stats.is_object() || text.len() > 16 * 1024 {
             bail!("stats is a JSON object of at most 16 KB");
@@ -551,10 +734,21 @@ impl Database {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let machine = resolve_machine_in_tx(&tx, machine, "machine")?;
+            let recent: Option<String> = tx
+                .query_row(
+                    "SELECT recent_cpu FROM machine_stats WHERE machine = ?1",
+                    params![machine],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut recent = recent.unwrap_or_else(|| "[]".into());
+            if let Some(p) = stats["cpu_percent"].as_f64() {
+                recent = with_sample(&serde_json::from_str(&recent).unwrap_or_default(), now, p)?;
+            }
             tx.execute(
-                "INSERT INTO machine_stats (machine, stats, at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(machine) DO UPDATE SET stats = ?2, at = ?3",
-                params![machine, text, now_ms()],
+                "INSERT INTO machine_stats (machine, stats, at, recent_cpu) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(machine) DO UPDATE SET stats = ?2, at = ?3, recent_cpu = ?4",
+                params![machine, text, now, recent],
             )?;
             tx.commit()?;
             Ok(())
@@ -697,9 +891,9 @@ mod tests {
         ask_as("a", Some("T1"), false);
         ask_as("pente-daily", None, true);
         assert!(db.machines_overview(None).unwrap()[0].stats.is_none());
-        db.set_machine_stats("box", &serde_json::json!({"load": [9.0]}))
+        db.set_machine_stats("box", &serde_json::json!({"load": [9.0]}), now_ms())
             .unwrap();
-        db.set_machine_stats("BOX", &serde_json::json!({"load": [1.5]}))
+        db.set_machine_stats("BOX", &serde_json::json!({"load": [1.5]}), now_ms())
             .unwrap();
         let all = db.machines_overview(None).unwrap();
         assert_eq!(all.len(), 1);
@@ -730,13 +924,132 @@ mod tests {
         assert_eq!(names(Some("Zed-Linux")), ["zed", "attic", "box"]);
 
         assert!(
-            db.set_machine_stats("nowhere", &serde_json::json!({}))
+            db.set_machine_stats("nowhere", &serde_json::json!({}), now_ms())
                 .is_err()
         );
         assert!(
-            db.set_machine_stats("box", &serde_json::json!([1]))
+            db.set_machine_stats("box", &serde_json::json!([1]), now_ms())
                 .is_err()
         );
+    }
+
+    /// Two and a half minutes of half-minute polls, ending at the returned time.
+    fn polls(
+        db: &Database,
+        uses: &[(&CpuReservation, f64)],
+        percent: f64,
+        free_memory: f64,
+    ) -> i64 {
+        let start = now_ms();
+        let mut t = start;
+        for k in 0..6 {
+            t = start + k * 30_000;
+            for (r, busy) in uses {
+                db.poll_cpus(r.id, &r.worker_id, Some(*busy), t).unwrap();
+            }
+            let stats = serde_json::json!({"cpu_percent": percent,
+                "memory": {"total": 100.0, "available": free_memory}});
+            db.set_machine_stats("box", &stats, t).unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn idle_reserved_cpus_are_shared_with_one_who_would_wait() {
+        let db = setup();
+        let a = ask(&db, "a", "any", 20, 20); // 16-31 and four performance threads
+        let b = ask(&db, "b", "any", 12, 12);
+        let c = ask(&db, "c", "any", 4, 16);
+        assert_eq!(
+            (a.cpus.len(), b.cpus.len(), c.status.as_str()),
+            (20, 12, "waiting")
+        );
+        // a uses 3.5 of 20, b all of its 12; the machine leaves 40 % idle: 12 CPUs.
+        let t = polls(&db, &[(&a, 3.5), (&b, 12.0)], 60.0, 50.0);
+        let (c, _) = db.poll_cpus(c.id, "c", None, t).unwrap();
+        assert_eq!((c.status.as_str(), c.shared), ("held", true));
+        assert_eq!(c.cpus, (16..28).collect::<Vec<u32>>());
+        // a holds what it held, and the next one waits a minute, then finds only what is not promised twice.
+        assert_eq!(db.cpu_reservation(a.id).unwrap().cpus, a.cpus);
+        let d = ask(&db, "b", "any", 5, 8);
+        assert_eq!(
+            db.poll_cpus(d.id, "b", None, t + 1).unwrap().0.status,
+            "waiting"
+        );
+    }
+
+    #[test]
+    fn nothing_is_shared_that_is_used_or_untold_or_short_of_memory() {
+        for (use_a, percent, memory, told) in [
+            (31.0, 10.0, 50.0, true), // the holder uses them
+            (1.0, 95.0, 50.0, true),  // others use the machine, unreserved
+            (1.0, 10.0, 20.0, true),  // too little memory
+            (1.0, 10.0, 50.0, false), // the holder is too new to tell
+        ] {
+            let db = setup();
+            let a = ask(&db, "a", "any", 32, 32);
+            let c = ask(&db, "c", "any", 4, 8);
+            let uses = [(&a, use_a)];
+            let t = polls(&db, if told { &uses } else { &[] }, percent, memory);
+            if !told {
+                db.poll_cpus(a.id, "a", Some(use_a), t).unwrap();
+            }
+            let (c, _) = db.poll_cpus(c.id, "c", None, t).unwrap();
+            assert_eq!(c.status, "waiting", "{use_a} {percent} {memory} {told}");
+        }
+    }
+
+    #[test]
+    fn timing_cores_are_never_shared_and_one_who_waits_for_them_stops_sharing() {
+        let db = setup();
+        let p = ask(&db, "a", "timing", 8, 8);
+        let e = ask(&db, "b", "any", 16, 16);
+        let c = ask(&db, "c", "any", 4, 32);
+        let t = polls(&db, &[(&p, 1.0), (&e, 0.0)], 5.0, 50.0);
+        let (c, _) = db.poll_cpus(c.id, "c", None, t).unwrap();
+        assert!(c.shared && c.cpus.iter().all(|x| *x >= 16), "{:?}", c.cpus);
+
+        let db = setup();
+        let a = ask(&db, "a", "any", 32, 32);
+        let c = ask(&db, "c", "any", 4, 8);
+        let b = ask(&db, "b", "timing", 1, 1);
+        let t = polls(&db, &[(&a, 1.0), (&b, 0.0)], 5.0, 50.0);
+        assert_eq!(
+            db.poll_cpus(c.id, "c", None, t).unwrap().0.status,
+            "waiting"
+        );
+    }
+
+    #[test]
+    fn a_background_job_holds_nothing_stays_off_timing_cores_and_counts_as_idle() {
+        let db = setup();
+        let g = db
+            .reserve_cpus(&ReserveInput {
+                machine: "box".into(),
+                worker_id: "showcase".into(),
+                kind: "background".into(),
+                min: 1,
+                max: 32,
+                job: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((g.status.as_str(), g.cpus.len()), ("held", 0));
+        let a = ask(&db, "a", "any", 32, 32);
+        assert_eq!(a.cpus.len(), 32);
+        let c = ask(&db, "c", "any", 4, 8);
+        // The machine is full, but 28 of its 32 are the background job's.
+        let t = polls(&db, &[(&g, 28.0), (&a, 2.0)], 100.0, 50.0);
+        let (c, _) = db.poll_cpus(c.id, "c", None, t).unwrap();
+        assert_eq!((c.shared, c.cpus.len()), (true, 8));
+
+        for (id, who) in [(a.id, "a"), (c.id, "c")] {
+            db.release_cpus(id, who).unwrap();
+        }
+        let p = ask(&db, "a", "timing", 2, 2);
+        db.poll_cpus(p.id, "a", None, t).unwrap();
+        let (g, step) = db.poll_cpus(g.id, "showcase", Some(0.0), t).unwrap();
+        assert_eq!((g.avoid, step), (p.cpus, IdleStep::Nothing));
     }
 
     #[test]

@@ -4,6 +4,7 @@
   tg-cpus run --min 8 --max 16 -- ninja -j {n}          any CPUs: efficiency ones first, then performance ones
   tg-cpus run --kind p --min 2 --max 4 -- CMD           whole performance cores, both threads of each
   tg-cpus run --kind timing --min 4 --max 6 -- CMD      the same, and your other processes are moved off them
+  tg-cpus run --kind background -- CMD                  only what is idle: every CPU, at the lowest priority, no waiting
   tg-cpus run --job pente-daily --min 4 --max 8 -- CMD  a job that is no seat ( a nightly service ), under its own name
   tg-cpus list                                          who holds and who waits for what
   tg-cpus stats                                         tell the server this machine's CPUs, load, memory and free disk space
@@ -31,6 +32,11 @@ How it ends ( nothing is left held ):
   the server goes down         CMD runs on; the CPUs are held again when the server is back
   CMD hangs while others wait  the seat gets a notice after 6 idle minutes, and loses the CPUs 3 minutes later
 
+Sharing: when too few CPUs are free, a run may get some that others hold but have left idle for two minutes; the
+holder keeps them too. Never those of --kind p or timing. `list` marks them "shared".
+Background is for what runs for hours or for ever: it reserves nothing, keeps nobody waiting, gives way to all else, and
+is kept off the cores of a p or timing run. --max is the most it uses ( {n}; default: every CPU ).
+
 While CMD runs, the machine's load, memory and free disk space go to the server too, for its Machines page.
 
 A `tg-cpus run` inside another runs on what the outer one holds: it never waits for CPUs its own parent has.
@@ -56,6 +62,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.realpath(__file__))
 WINDOWS, LINUX, MAC = os.name == "nt", sys.platform.startswith("linux"), sys.platform == "darwin"
 POLL_S = float(os.environ.get("TG_CPUS_POLL_S") or 30)        # how often a running command's use is told
+BACKGROUND_POLL_S = min(POLL_S, 10)                           # a background one's: it must hear soon what to stay off
 WAIT_POLL_S = float(os.environ.get("TG_CPUS_WAIT_POLL_S") or 3)
 REACH_S = float(os.environ.get("TG_CPUS_REACH_S") or 120)     # how long an unreachable server is tried at the start
 
@@ -242,13 +249,15 @@ def cpu_ticks():
     return idle.value, kernel.value + user.value   # Windows counts idle time as kernel time
 
 
-def cpu_percent():
-    """How busy all the CPUs together are, over one second"""
+def cpu_percent(since=None):
+    """How busy all the CPUs together were since those cpu_ticks(), or over one second ( a Mac: always that )"""
     if MAC:
         idle = re.findall(r"([\d.,]+)% idle", output("top", "-l", "2", "-n", "0", "-s", "1"))[-1]
         return round(100 - float(idle.replace(",", ".")), 1)
-    idle, total = cpu_ticks()
-    time.sleep(1)
+    if not since:
+        since = cpu_ticks()
+        time.sleep(1)
+    idle, total = since
     idle2, total2 = cpu_ticks()
     return round(100 * (1 - (idle2 - idle) / max(total2 - total, 1)), 1)
 
@@ -299,7 +308,7 @@ def disk_paths():
     return out
 
 
-def machine_stats():
+def machine_stats(since=None):
     """What this machine can say of itself; what it cannot is left out."""
     def disks():
         out = []
@@ -311,7 +320,7 @@ def machine_stats():
             out.append({"path": name, "total": u.total, "free": u.free})
         return out
     out = {}
-    for key, f in (("cpu_percent", cpu_percent), ("memory", lambda: dict(zip(("total", "available"), memory()))),
+    for key, f in (("cpu_percent", lambda: cpu_percent(since)), ("memory", lambda: dict(zip(("total", "available"), memory()))),
                    ("uptime_s", lambda: int(uptime())), ("disks", disks),
                    ("load", None if WINDOWS else lambda: [round(x, 2) for x in os.getloadavg()])):
         try:
@@ -322,8 +331,8 @@ def machine_stats():
     return out
 
 
-def send_stats(server):
-    server.call("/api/machines/stats", {"machine": machine_name(), "stats": machine_stats()})
+def send_stats(server, since=None):
+    server.call("/api/machines/stats", {"machine": machine_name(), "stats": machine_stats(since)})
 
 
 class Stats:
@@ -331,16 +340,18 @@ class Stats:
     nothing. An older server that does not know them is left alone."""
 
     def __init__(self, server):
-        self.server, self.t = server, None
+        self.server, self.t, self.ticks, self.at = server, None, None, None
 
     def send(self):
-        if not (self.t and self.t.is_alive()):
+        if not (self.t and self.t.is_alive()) and (self.at is None or time.monotonic() - self.at >= POLL_S * 0.9):
+            self.at = time.monotonic()
             self.t = threading.Thread(target=self._send, daemon=True)
             self.t.start()
 
     def _send(self):
         try:
-            send_stats(self.server)
+            since, self.ticks = self.ticks, None if MAC else cpu_ticks()
+            send_stats(self.server, since)
         except (Refused, OSError):
             pass
 
@@ -530,6 +541,7 @@ class Job:
     """Windows: this process and all it starts, in one job: pinned together, stopped together when it dies."""
 
     def __init__(self, cpus):
+        """`cpus`: pin to them; None: to none."""
         import ctypes
         from ctypes import wintypes as w
         self.c, self.k = ctypes, ctypes.WinDLL("kernel32", use_last_error=True)
@@ -540,13 +552,18 @@ class Job:
         k.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
         k.SetProcessAffinityMask.argtypes = [w.HANDLE, ctypes.c_size_t]
         self.h = k.CreateJobObjectW(None, None)
-        info = (ctypes.c_uint64 * 18)()                       # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes
-        ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32))[4] = 0x2000   # LimitFlags: KILL_ON_JOB_CLOSE
-        if not (self.h and k.SetInformationJobObject(self.h, 9, info, 144)
+        if not (self.h and self.limit()
                 and k.AssignProcessToJobObject(self.h, k.GetCurrentProcess())):
             say("no job object ( error %d ): CMD would outlive a killed tg-cpus" % ctypes.get_last_error())
         if cpus and not k.SetProcessAffinityMask(k.GetCurrentProcess(), sum(1 << c for c in cpus)):
             say("could not pin to CPUs %s ( error %d )" % (cpu_list(cpus), ctypes.get_last_error()))
+
+    def limit(self, cpus=None):
+        """Stop all with this process; `cpus`: and keep all, those already running too, on them."""
+        info = (self.c.c_uint64 * 18)()                       # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes
+        info[2] = 0x2000 | (0x10 if cpus else 0)              # LimitFlags: KILL_ON_JOB_CLOSE, AFFINITY
+        info[6] = sum(1 << c for c in cpus or ())
+        return self.k.SetInformationJobObject(self.h, 9, info, 144)
 
     def cpu_seconds(self):
         info = (self.c.c_uint64 * 6)()                        # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, 48 bytes
@@ -648,6 +665,16 @@ def reserve(server, want):
             time.sleep(min(2, REACH_S))
 
 
+def yield_to_all():
+    """In the child, before CMD: only what nobody else wants. What it starts has the same."""
+    os.nice(19)
+    if LINUX:
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    elif MAC:
+        import ctypes
+        ctypes.CDLL(None).setpriority(4, 0, 0x1000)           # PRIO_DARWIN_PROCESS, itself, PRIO_DARWIN_BG
+
+
 def fill(command, env):
     words = {"{n}": env["TG_CPUS_N"], "{cores}": env["TG_CPUS_CORES"], "{cpus}": env["TG_CPUS"]}
     out = []
@@ -669,6 +696,14 @@ def run(a):
         return 2
     if os.environ.get("TG_CPUS_HELD"):
         return code_of(subprocess.run(fill(command, os.environ)).returncode)
+    background = a.kind == "background"
+    if background:
+        every = this_layout("")
+        every = sorted(c for core in every["p_cores"] + [every["e_cpus"]] for c in core)
+        a.min, a.max = 1, min(a.max or len(every), len(every))
+    if a.min is None:
+        say("give --min")
+        return 2
     if not 1 <= a.min <= (a.max or a.min):
         say("give 1 <= --min <= --max")
         return 2
@@ -707,15 +742,20 @@ def run(a):
         if r["status"] != "held":
             say("reservation %d ended while waiting: %s" % (rid, r.get("end_reason")))
             return 69
-        cpus = r["cpus"]
+        cpus = r["cpus"] or every
         layout = next((m for m in server.call("/api/cpus")["machines"] if m["machine"] == r["machine"]), None)
         pin = bool(layout and layout["can_pin"]) and not MAC
         cores = sum(set(c) <= set(cpus) for c in layout["p_cores"]) if layout else 0
-        env = dict(os.environ, TG_CPUS_HELD=str(rid), TG_CPUS=cpu_list(cpus), TG_CPUS_N=str(len(cpus)),
+        count = a.max if background else len(cpus)
+        env = dict(os.environ, TG_CPUS_HELD=str(rid), TG_CPUS=cpu_list(cpus), TG_CPUS_N=str(count),
                    TG_CPUS_CORES=str(cores))
         for k in ("CMAKE_BUILD_PARALLEL_LEVEL", "CTEST_PARALLEL_LEVEL"):
-            env.setdefault(k, str(len(cpus)))
-        say("%d CPUs%s: %s" % (len(cpus), " ( %s )" % cpu_list(cpus) if pin else "", " ".join(fill(command, env))))
+            env.setdefault(k, str(count))
+        say("%s%s: %s" % ("up to %d CPUs, when idle" % count if background else "%d CPUs" % count + (
+            ", shared with others who leave them idle" if r.get("shared") else ""),
+            " ( %s )" % cpu_list(cpus) if pin and not background else "", " ".join(fill(command, env))))
+        off = r.get("avoid") or []
+        on = [c for c in cpus if c not in off] or cpus
         timing = a.kind == "timing"
         if timing and LINUX:
             moved = Moved(cpus, os.path.join(Moved.folder(), "moved-%d.json" % rid))
@@ -724,14 +764,18 @@ def run(a):
         elif timing:
             say("note: on this system other processes are not moved off the cores")
 
-        job = Job(cpus if pin else None) if WINDOWS else None
+        job = Job(cpus if pin and not background else None) if WINDOWS else None
+        if job and off:
+            job.limit(on)
 
         def before_exec():
             if pin:
-                os.sched_setaffinity(0, cpus)
-            if not timing:
+                os.sched_setaffinity(0, on)
+            if background:
+                yield_to_all()
+            elif not timing:
                 os.nice(19)
-        how = {"creationflags": 0 if timing else 0x4000} if WINDOWS else {
+        how = {"creationflags": 0 if timing else 0x40 if background else 0x4000} if WINDOWS else {
             "start_new_session": True, "preexec_fn": before_exec}
         try:
             child = subprocess.Popen(fill(command, env), env=env, **how)
@@ -743,7 +787,7 @@ def run(a):
         stats.send()
         while True:
             try:
-                rc = code_of(child.wait(POLL_S))
+                rc = code_of(child.wait(BACKGROUND_POLL_S if background else POLL_S))
                 return rc
             except subprocess.TimeoutExpired:
                 pass
@@ -758,13 +802,20 @@ def run(a):
                     say("the server does not answer ( %s ): the command runs on" % e)
                 heard = False
                 continue
+            if background and pin and (r.get("avoid") or []) != off:
+                off = r.get("avoid") or []
+                on = [c for c in cpus if c not in off] or cpus
+                if job:
+                    job.limit(on)
+                else:
+                    pin_tree(child.pid, on)
             if (r["status"] == "held") != held:
                 held = not held
                 if held:
                     say("the CPUs are held again")
                 else:
                     say("the CPUs are no longer held: %s. The command runs on" % r.get("end_reason"))
-                if pin and LINUX:
+                if pin and LINUX and not background:
                     pin_tree(child.pid, cpus if held else layout["e_cpus"] or cpus)
     except Stopped as e:
         rc = 128 + e.sig
@@ -789,15 +840,16 @@ def show(_a):
     d = Server.find().call("/api/cpus")
     for m in d["machines"]:
         rows = [r for r in d["reservations"] if r["machine"] == m["machine"]]
-        used = sum(len(r["cpus"]) for r in rows)
+        used = len({c for r in rows for c in r["cpus"]})
         total = sum(map(len, m["p_cores"])) + len(m["e_cpus"])
         print("%s: %d of %d CPUs free ( performance cores %s; efficiency %s )" % (
             m["machine"], total - used, total, " ".join(cpu_list(c) for c in m["p_cores"]),
             cpu_list(m["e_cpus"]) or "none"))
         for r in rows:
-            print("  %d %s %s: %s %d-%d%s  %s" % (
+            print("  %d %s %s: %s %d-%d%s%s  %s" % (
                 r["id"], r["status"], r["worker_id"] + (" ( job )" if r.get("job") else ""), r["kind"], r["min"], r["max"],
-                ", CPUs " + cpu_list(r["cpus"]) if r["cpus"] else "", r.get("note") or ""))
+                ", CPUs " + cpu_list(r["cpus"]) + (" shared" if r.get("shared") else "") if r["cpus"] else "",
+                ", uses %.1f" % r["busy"] if r.get("busy") is not None else "", r.get("note") or ""))
     return 0
 
 
@@ -815,9 +867,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="do", required=True)
     p = sub.add_parser("run", help="run a command on reserved CPUs")
-    p.add_argument("--min", type=int, required=True)
+    p.add_argument("--min", type=int)
     p.add_argument("--max", type=int)
-    p.add_argument("--kind", choices=("any", "p", "timing"), default="any")
+    p.add_argument("--kind", choices=("any", "p", "timing", "background"), default="any")
     p.add_argument("--seat")
     p.add_argument("--job")
     p.add_argument("--task")

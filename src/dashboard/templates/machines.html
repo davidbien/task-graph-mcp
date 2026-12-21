@@ -63,6 +63,7 @@
         .core { display: flex; gap: 2px; }
         .cpu { width: 14px; height: 14px; border-radius: 3px; background: var(--bg-tertiary); }
         .cpu.held { background: var(--series-1); }
+        .cpu.shared { background: var(--success); }
         .cpu.e { border-radius: 50%; }
         table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.6rem; }
         th, td { text-align: left; padding: 0.45rem 0.65rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
@@ -148,11 +149,11 @@ function cpusHtml(m) {
   const l = m.layout;
   if (!l) return `<div class="muted">CPUs not known yet: tg-cpus has not run on this machine.</div>`;
   const by = new Map();
-  for (const r of m.reservations) for (const c of r.cpus) by.set(c, r);
+  for (const r of m.reservations) for (const c of r.cpus) by.set(c, [...(by.get(c) || []), r]);
   const cell = (c, cls) => {
     const r = by.get(c);
-    const tip = `CPU ${c}: ${r ? (r.task_id || r.worker_id) : "free"}`;
-    return `<span class="cpu ${cls} ${r ? "held" : ""}" title="${esc(tip)}"></span>`;
+    const tip = `CPU ${c}: ${r ? r.map(x => x.task_id || x.worker_id).join(" and ") : "free"}`;
+    return `<span class="cpu ${cls} ${r ? (r.length > 1 ? "shared" : "held") : ""}" title="${esc(tip)}"></span>`;
   };
   const p = l.p_cores.map(core => `<span class="core">${core.map(c => cell(c, "")).join("")}</span>`).join("");
   const e = l.e_cpus.map(c => cell(c, "e")).join("");
@@ -164,7 +165,7 @@ function holder(rs) {
   const r = rs[0];
   const seats = [...new Set(rs.map(x => x.worker_id))].join(", ");
   const held = rs.filter(x => x.status === "held");
-  const cpus = held.reduce((n, x) => n + x.cpus.length, 0);
+  const cpus = new Set(held.flatMap(x => x.cpus)).size;
   const sum = rs.length > 1 ? `<div><b>${cpus} CPUs in all</b>, in ${held.length} separate reservations${
     held.length < rs.length ? `, ${rs.length - held.length} more waiting` : ""}</div>` : "";
   if (r.task_id) return `<a href="/tasks/${encodeURIComponent(r.task_id)}">${esc(r.task_id)}</a>`
@@ -181,26 +182,30 @@ function reservationsHtml(m, now) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
   }
-  const rows = [...groups.values()].map(rs => `<tr class="who"><td colspan="5">${holder(rs)}</td></tr>` + rs.map(r => {
-    const unit = r.kind === "any" ? "CPUs" : "performance cores";
-    const want = r.min === r.max ? r.min : `${r.min} to ${r.max}`;
-    const got = r.status === "held" ? `${r.cpus.length} CPUs` : "-";
+  const rows = [...groups.values()].map(rs => `<tr class="who"><td colspan="6">${holder(rs)}</td></tr>` + rs.map(r => {
+    const back = r.kind === "background";
+    const unit = r.kind === "any" || back ? "CPUs" : "performance cores";
+    const want = back ? `up to ${r.max}` : r.min === r.max ? r.min : `${r.min} to ${r.max}`;
+    const got = r.status !== "held" ? "-" : back ? "only what is idle" : `${r.cpus.length} CPUs${r.shared ? `<div class="muted">shared</div>` : ""}`;
     return `<tr>
       <td><span class="pill ${r.status === "held" ? "held-pill" : "waiting-pill"}">${esc(r.status)}</span></td>
       <td class="num">${got}</td>
+      <td class="num">${r.status === "held" && r.busy != null ? r.busy.toFixed(1) : "-"}</td>
       <td class="num">${want} ${unit}${r.kind === "timing" ? ", for timing" : ""}</td>
       <td class="num">${span(now - (r.granted_at ?? r.created_at))}${r.idle_since ? `<div class="stale">idle ${span(now - r.idle_since)}</div>` : ""}</td>
       <td><code>${esc(r.note)}</code></td>
     </tr>`;
   }).join("")).join("");
-  return `<table><thead><tr><th>Status</th><th>Has</th><th>Asked for</th><th>For</th><th>Command</th></tr></thead>
+  return `<table><thead><tr><th>Status</th><th>Has</th><th>Uses</th><th>Asked for</th><th>For</th><th>Command</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
 }
 
 function card(m, now) {
   const l = m.layout;
   const total = l ? l.p_cores.flat().length + l.e_cpus.length : 0;
-  const used = m.reservations.reduce((n, r) => n + r.cpus.length, 0);
+  const held = m.reservations.flatMap(r => r.cpus);
+  const used = new Set(held).size;
+  const twice = held.length - used;
   const age = m.stats_at == null ? null : now - m.stats_at;
   const when = age == null ? "" : `<span class="muted ${age > STALE_MS ? "stale" : ""}">stats from ${age < 60000 ? "under a minute" : span(age)} ago</span>`;
   const up = m.stats && m.stats.uptime_s != null ? `<span class="muted">up ${span(m.stats.uptime_s * 1000)}</span>` : "";
@@ -208,7 +213,7 @@ function card(m, now) {
     <div class="head"><h2>${esc(m.name)}</h2>
       ${m.aliases.length ? `<span class="muted">${esc(m.aliases.join(", "))}</span>` : ""}${up}${when}</div>
     ${statsHtml(m, now)}
-    <h3>CPU reservations${l ? `: ${used} of ${total} CPUs held` : ""}</h3>
+    <h3>CPU reservations${l ? `: ${used} of ${total} CPUs held${twice ? `, ${twice} of them shared by two` : ""}` : ""}</h3>
     ${cpusHtml(m)}
     ${reservationsHtml(m, now)}
   </section>`;

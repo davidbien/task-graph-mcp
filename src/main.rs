@@ -1608,7 +1608,7 @@ async fn api_set_machine_stats(
     Json(p): Json<MachineStatsPayload>,
 ) -> Response {
     cpu_call(&server, move |db| {
-        db.set_machine_stats(&p.machine, &p.stats)?;
+        db.set_machine_stats(&p.machine, &p.stats, task_graph_mcp::db::now_ms())?;
         Ok(json!({ "ok": true }))
     })
     .await

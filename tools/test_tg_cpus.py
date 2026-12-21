@@ -324,6 +324,54 @@ class TgCpus(unittest.TestCase):
         time.sleep(1.5)
         self.assertNotIn("idle_since", self.rows()[0])
 
+    # ---- background
+
+    def test_background_holds_nothing_and_has_the_lowest_priority(self):
+        a = self.tool("run", "--min", "4", *self.sleeper("a"))
+        self.file("a")
+        rc, out, err = self.done(self.tool(
+            "run", "--kind", "background", "--job", "bg", "--", sys.executable, "-c",
+            "import os,sys; print(os.sched_getscheduler(0) == os.SCHED_IDLE, sys.argv[1])", "{n}"))
+        self.assertEqual((rc, out.strip()), (0, "True %d" % os.cpu_count()), err)
+        self.assertIsNone(a.poll())
+
+    def test_background_keeps_off_the_cores_of_a_timing_run(self):
+        self.tool("run", "--kind", "background", "--job", "bg", *self.sleeper("bg"))
+        pids = [int(x) for x in self.file("bg").split()]
+
+        def on_timing_cores():
+            return [bool(os.sched_getaffinity(p) & set(self.p)) for p in pids]
+        self.assertEqual(on_timing_cores(), [True, True])
+        t = self.tool("run", "--kind", "timing", "--min", "2", *self.sleeper("t"), seat="b-t")
+        self.file("t")
+        until("moved off", lambda: not any(on_timing_cores()))
+        t.send_signal(signal.SIGTERM)
+        self.done(t)
+        until("back on", lambda: all(on_timing_cores()))
+
+    def test_a_run_shares_what_a_holder_leaves_idle(self):
+        self.tool("run", "--min", "4", *self.sleeper("a"), TG_CPUS_POLL_S="60")   # after its first, no real figures
+        self.file("a")
+
+        def told():
+            with sqlite3.connect(self.home + "/tasks.db", timeout=10) as c:
+                return c.execute("SELECT 1 FROM machine_stats").fetchone()
+        until("the first stats", told)
+        b = self.tool("run", "--min", "2", *self.sleeper("b"), seat="b-t")
+        until("waiting", lambda: any(r["status"] == "waiting" for r in self.rows()))
+        self.assertFalse(os.path.exists(self.home + "/b"))
+        # As if the polls of the last two minutes had told of an idle holder on an idle machine.
+        ago = json.dumps([[int(time.time() * 1000) - s * 1000, 1.0] for s in (100, 70, 40, 10)])
+        with sqlite3.connect(self.home + "/tasks.db", timeout=10) as c:
+            c.execute("UPDATE cpu_reservations SET recent_use = ? WHERE status = 'held'", (ago,))
+            c.execute("UPDATE machine_stats SET recent_cpu = ?, stats = ?", (ago, json.dumps(
+                {"memory": {"total": 100, "available": 90}})))
+        self.file("b")
+        got = {r["worker_id"]: r for r in self.rows()}
+        self.assertEqual((got["b-t"]["status"], got["b-t"]["shared"], len(got["b-t"]["cpus"])), ("held", True, 2))
+        self.assertEqual(sorted(got["a-t"]["cpus"]), sorted(self.p + self.e))
+        self.assertIsNone(b.poll())
+
     # ---- timing
 
     def bystander(self):
