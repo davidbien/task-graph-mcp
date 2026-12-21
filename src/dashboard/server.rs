@@ -2003,10 +2003,12 @@ async fn machines_page() -> Html<&'static str> {
     Html(templates::MACHINES_TEMPLATE)
 }
 
-/// `GET /api/machines`: each machine's CPUs, last stats and open reservations. `now` is the server's clock.
+/// `GET /api/machines`: each machine's CPUs, last stats and open reservations, this one first. `now` is the server's clock.
 async fn api_machines(State(state): State<DashboardServer>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match state.db().machines_overview() {
+    // TG_MACHINE: this machine's name, as the tg- tools have it from the same env file.
+    let here = std::env::var("TG_MACHINE").ok();
+    match state.db().machines_overview(here.as_deref()) {
         Ok(machines) => axum::Json(serde_json::json!({
             "now": crate::db::now_ms(),
             "machines": machines,

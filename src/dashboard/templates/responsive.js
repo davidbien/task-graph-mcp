@@ -24,17 +24,13 @@
             });
         });
     }
-    // Pages redraw their tables by htmx or by their own scripts: any change to the page relabels, once a frame.
-    let queued = false;
-    function queue() {
-        if (queued) return;
-        queued = true;
-        requestAnimationFrame(function () { queued = false; labelTables(document); });
-    }
+    // Pages redraw their tables by htmx or by their own scripts: any change to the page relabels, at once - an observer
+    // is heard before the browser paints, so a redrawn table is never seen without its labels. ( Left to the next
+    // animation frame, a phone showed the plain table for up to a second at each refresh, then the stacked one. )
     document.addEventListener('DOMContentLoaded', function () {
         labelTables(document);
         new MutationObserver(function (records) {
-            if (records.some(function (r) { return r.type === 'childList'; })) queue();
+            if (records.some(function (r) { return r.type === 'childList'; })) labelTables(document);
         }).observe(document.body, { childList: true, subtree: true });
     });
     window.labelTables = labelTables;

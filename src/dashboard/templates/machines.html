@@ -35,6 +35,13 @@
         h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
         .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 1.25rem; }
         #err { color: var(--accent); margin-bottom: 0.5rem; }
+        #pick { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; }
+        #pick button {
+            background: transparent; color: var(--text-secondary); border: 1px solid var(--bg-tertiary);
+            border-radius: 1rem; padding: 0.35rem 0.85rem; font: inherit; font-size: 0.875rem; cursor: pointer;
+        }
+        #pick button[aria-pressed="true"] { background: var(--bg-tertiary); color: var(--text-primary); border-color: var(--series-1); }
+        #pick button:hover { color: var(--text-primary); }
         .card {
             background: var(--bg-secondary); border: 1px solid var(--bg-tertiary);
             border-radius: 0.5rem; padding: 1.25rem; margin-bottom: 1rem;
@@ -94,6 +101,7 @@
         <h1>Machines</h1>
         <div class="sub">Load ( over 1, 5 and 15 minutes ), memory and disks are as each machine last sent them, which it does while a tg-cpus command runs there. Reservations are live.</div>
         <div id="err"></div>
+        <div id="pick" role="group" aria-label="Machines to show"></div>
         <div id="machines"></div>
     </main>
 <script type="module">
@@ -206,14 +214,45 @@ function card(m, now) {
   </section>`;
 }
 
+// The machines switched off at the top of the page, kept in this browser; a machine new to it is shown.
+const KEY = "machines-hidden";
+let hidden = new Set();
+try { hidden = new Set(JSON.parse(localStorage.getItem(KEY)) || []); } catch {}
+let last = null;
+
+function setHtml(id, html) {   // untouched when nothing changed, so a selection or a tooltip survives
+  const el = document.getElementById(id);
+  if (el.drawn !== html) { el.innerHTML = html; el.drawn = html; }
+}
+
+function draw() {
+  if (!last) return;
+  const ms = last.machines;
+  const shown = ms.filter(m => !hidden.has(m.name));
+  setHtml("pick", `<button type="button" data-all aria-pressed="${shown.length === ms.length}">All</button>`
+    + ms.map(m => `<button type="button" data-name="${esc(m.name)}" aria-pressed="${!hidden.has(m.name)}">${esc(m.name)}</button>`).join(""));
+  setHtml("machines", shown.map(m => card(m, last.now)).join("")
+    || `<div class="muted">${ms.length ? "No machine is selected." : "No machines are registered."}</div>`);
+}
+
+document.getElementById("pick").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b || !last) return;
+  if (b.dataset.all != null) hidden = last.machines.every(m => !hidden.has(m.name)) ? new Set(last.machines.map(m => m.name)) : new Set();
+  else if (!hidden.delete(b.dataset.name)) hidden.add(b.dataset.name);
+  try { localStorage.setItem(KEY, JSON.stringify([...hidden])); } catch {}
+  draw();
+  document.querySelector(b.dataset.all != null ? "#pick [data-all]" : `#pick [data-name="${CSS.escape(b.dataset.name)}"]`)?.focus();
+});
+
 async function load() {
   const err = document.getElementById("err");
   try {
     const r = await fetch("/api/machines");
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || `Failed to load (${r.status})`);
-    document.getElementById("machines").innerHTML = j.machines.map(m => card(m, j.now)).join("")
-      || `<div class="muted">No machines are registered.</div>`;
+    last = j;
+    draw();
     err.textContent = "";
   } catch (e) {
     err.textContent = String(e.message || e);

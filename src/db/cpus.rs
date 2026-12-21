@@ -562,7 +562,8 @@ impl Database {
     }
 
     /// The Machines page: each machine in use with its CPUs, its last stats, and who holds or waits for its CPUs.
-    pub fn machines_overview(&self) -> Result<Vec<MachineOverview>> {
+    /// `here`, the server's own machine by name or alias, comes first; the others by name.
+    pub fn machines_overview(&self, here: Option<&str>) -> Result<Vec<MachineOverview>> {
         let mut out: Vec<MachineOverview> = self
             .list_machines(false)?
             .into_iter()
@@ -573,6 +574,13 @@ impl Database {
                 ..Default::default()
             })
             .collect();
+        if let Some(here) = here {
+            // A stable sort: false before true.
+            out.sort_by_key(|m| {
+                !(m.name.eq_ignore_ascii_case(here)
+                    || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(here)))
+            });
+        }
         let open = self.open_cpu_reservations(None)?;
         self.with_conn(|conn| {
             for m in &mut out {
@@ -688,12 +696,12 @@ mod tests {
         };
         ask_as("a", Some("T1"), false);
         ask_as("pente-daily", None, true);
-        assert!(db.machines_overview().unwrap()[0].stats.is_none());
+        assert!(db.machines_overview(None).unwrap()[0].stats.is_none());
         db.set_machine_stats("box", &serde_json::json!({"load": [9.0]}))
             .unwrap();
         db.set_machine_stats("BOX", &serde_json::json!({"load": [1.5]}))
             .unwrap();
-        let all = db.machines_overview().unwrap();
+        let all = db.machines_overview(None).unwrap();
         assert_eq!(all.len(), 1);
         let m = serde_json::to_value(&all[0]).unwrap();
         assert_eq!(m["stats"]["load"][0], 1.5);
@@ -704,6 +712,22 @@ mod tests {
         assert_eq!(m["reservations"][1]["worker_id"], "pente-daily");
         assert_eq!(m["reservations"][1]["job"], true);
         assert!(m["reservations"][1].get("task_title").is_none());
+
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO machines (name, aliases, created_at, updated_at)
+                 VALUES ('attic', '[]', 0, 0), ('zed', '[\"zed-linux\"]', 0, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let names = |here| -> Vec<String> {
+            let all = db.machines_overview(here).unwrap();
+            all.into_iter().map(|m| m.name).collect()
+        };
+        assert_eq!(names(None), ["attic", "box", "zed"]);
+        assert_eq!(names(Some("Zed-Linux")), ["zed", "attic", "box"]);
 
         assert!(
             db.set_machine_stats("nowhere", &serde_json::json!({}))
