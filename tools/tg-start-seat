@@ -249,6 +249,19 @@ def tmux(*args, check=True):
     return r.stdout
 
 
+def desktop_agent():
+    """new-session's arguments which give the seat the tmux server's own SSH_AUTH_SOCK. The Mac's server is started at
+    the desktop login, whose ssh agent holds the unlocked GitHub key; but tmux clears the variable in a session which
+    a client without it creates ( update-environment ), and an ssh shell is one. Such a seat then asks the login
+    keychain, and its pushes fail while that is locked ( opus2-mac-ios-invalid, 2026-12-22 ). Nothing where the server
+    has none, or where the socket is gone."""
+    for line in tmux("show-environment", "-g", check=False).splitlines():
+        name, _, value = line.partition("=")
+        if name == "SSH_AUTH_SOCK" and value and os.path.exists(value):
+            return ["-e", line]
+    return []
+
+
 def pane(seat):
     return tmux("capture-pane", "-p", "-J", "-t", "=%s:" % seat, check=False)
 
@@ -592,7 +605,7 @@ def main():
     elif HOST:
         start_in_desktop(a.seat, tree, cmd, home)
     else:
-        tmux("new-session", "-d", "-s", a.seat, "-x", "200", "-y", "50", "-c", tree, *cmd)
+        tmux("new-session", "-d", "-s", a.seat, "-x", "200", "-y", "50", "-c", tree, *desktop_agent(), *cmd)
     if not wait_settled(a.seat):
         print("tg-start-seat: %s's screen did not settle in 90 s; going on" % a.seat, file=sys.stderr)
     for _ in range(8):      # a client's first run on a machine: each screen answered, in any order
