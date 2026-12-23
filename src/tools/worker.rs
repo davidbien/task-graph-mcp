@@ -87,7 +87,7 @@ pub fn get_tools() -> Vec<Tool> {
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
                 "task_id": { "type": "string", "description": "Task ID the question is about." },
                 "question": { "type": "string", "description": "Question for the coordinator." },
-                "status": { "type": "string", "description": "Optional target status (default: consult)." }
+                "status": { "type": "string", "description": "Leave this out. Optional status to move the task to (default: consult, where the workflow has it); the coordinator is woken whatever it is." }
             }),
             vec!["worker_id", "task_id", "question"],
         ),
@@ -736,7 +736,7 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
 
     ensure_worker(handler, &worker_id, None)?;
     let _ = handler.db.check_worker_write_fence(&worker_id)?;
-    let _ = verify_worker_can_mutate_task(handler, &worker_id, &task_id)?;
+    let before = verify_worker_can_mutate_task(handler, &worker_id, &task_id)?;
 
     handler.db.add_attachment(
         &task_id,
@@ -747,13 +747,16 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         None,
     )?;
 
+    // The coordinator's wait must wake on every question. Only a real move to `consult` does that by itself: a
+    // `status` the task already has changes nothing and leaves no event, and a wait does not watch `working` or
+    // `testing` ( carbon1-linux-invalid, 2026-12-22: its questions were attached and nobody was told ).
     let mut note: Option<String> = None;
     let workflow = handler.get_workflow_for_worker(&worker_id);
     let workflow_states: crate::config::StatesConfig = workflow.as_ref().into();
     if handler.config.states.is_valid_state(&target_status)
         && workflow_states.is_valid_state(&target_status)
     {
-        tasks::update(
+        let updated = tasks::update(
             tasks::UpdateOptions {
                 db: &handler.db,
                 config: &handler.config,
@@ -765,12 +768,17 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
                 "status": target_status,
                 "reason": question
             }),
-        )?;
+        );
+        if updated.is_err() || target_status != "consult" || before.status == target_status {
+            handler
+                .db
+                .record_question_event(&task_id, &worker_id, &question)?;
+        }
+        updated?;
     } else {
-        // Still record a `task_sequence` question event so `wait_for_events` wakes the coordinator
-        let _ = handler
+        handler
             .db
-            .record_question_event(&task_id, &worker_id, &question);
+            .record_question_event(&task_id, &worker_id, &question)?;
         note = Some(format!(
             "Question attached; state '{}' is not defined in the active workflow.",
             target_status

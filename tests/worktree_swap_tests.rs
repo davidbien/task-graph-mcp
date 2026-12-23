@@ -2095,3 +2095,50 @@ async fn ask_is_offered_on_the_full_profile() {
         "no question event"
     );
 }
+
+/// A question wakes the coordinator whatever `status` the seat names with it: the one the task already has changes
+/// nothing ( carbon1-linux-invalid, 2026-12-22: twenty questions attached, nobody told ), another is not watched.
+#[tokio::test]
+async fn a_question_wakes_the_coordinator_whatever_status_it_names() {
+    let (db, _notify, handler, ctx) = make_env();
+    for (tool, args) in [
+        ("connect", json!({ "worker_id": "carbon8-qa" })),
+        (
+            "create",
+            json!({ "worker_id": "carbon8-qa", "id": "qa-ask-2", "title": "x" }),
+        ),
+        (
+            "claim",
+            json!({ "worker_id": "carbon8-qa", "task": "qa-ask-2" }),
+        ),
+    ] {
+        handler.call_tool(tool, args, &ctx).await.unwrap();
+    }
+    // Unchanged, moved to a state no wait watches, and moved to none ( the default ).
+    for (n, status) in [Some("working"), Some("pending"), None].iter().enumerate() {
+        let since = db
+            .get_sequence_events_since(0, 1000)
+            .unwrap()
+            .last()
+            .map_or(0, |e| e.id);
+        let question = format!("question number {n}");
+        let mut args =
+            json!({ "worker_id": "carbon8-qa", "task_id": "qa-ask-2", "question": question });
+        if let Some(s) = status {
+            args["status"] = json!(s);
+        }
+        handler.call_tool("ask", args, &ctx).await.unwrap();
+        let woke = jv(handler
+            .call_tool(
+                "wait_for_events",
+                json!({ "since_id": since, "timeout_s": 0, "include_stale": false }),
+                &ctx,
+            )
+            .await
+            .unwrap());
+        assert!(
+            woke["events"].to_string().contains(&question),
+            "status {status:?} woke nobody: {woke}"
+        );
+    }
+}
