@@ -23,13 +23,15 @@ GET /api/self-handoff?worker_id=<seat>.
 --rewake ( a second, asyncRewake hook ): the VS Code extension shows the context after /clear but starts no turn
 from initialUserMessage. This run waits a few seconds; if the note is still untaken ( no turn took it ), it writes
 a start line to stderr and exits 2, which wakes the idle session. Otherwise it exits 0, silent.
+After a compaction, typed or automatic, it wakes the session if no turn has gone on since ( David, 2026-12-23 ): a typed
+/compact always leaves it idle, an automatic one mostly goes on with its turn by itself, but not always.
 
 Server URL & token: found as tg-wait finds them ( env, ~/.config/task-graph-mcp.env, ~/.claude.json, Gemini ).
 tg-wait must sit beside this script, or be on PATH.
 Install ( ~/.claude/settings.json; tools/README.md has the Windows form ):
   "hooks": { "SessionStart": [ { "matcher": "startup|clear|compact|resume",
       "hooks": [ { "type": "command", "command": "tg-session-start" } ] },
-    { "matcher": "startup|clear|resume", "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 60,
+    { "matcher": "startup|clear|compact|resume", "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 60,
       "command": "tg-session-start --rewake" } ] } ] }
 Standard library only ( Python 3.8+, Linux, macOS, Windows ).
 """
@@ -178,19 +180,65 @@ def log(data, title, seat, info):
 
 
 REWAKE_DELAY = 6  # seconds: let the session load the context, and let a turn initialUserMessage started take the note
+COMPACT_REWAKE_DELAY = 8  # seconds: the transcript has its compact_boundary by then, and what the user typed next
+AUTO_COMPACT_REWAKE_DELAY = 25  # seconds: a turn which goes on after an automatic compaction has answered by then
 RESUME_REWAKE_DELAY = 25  # seconds: a resume the user started by typing has its turn connect first; no second wake
+
+
+def idle_since_compact(path):
+    """The trigger ( "manual" or "auto" ) of the transcript's last compaction if no turn has gone on since, else None."""
+    idle = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                if d.get("subtype") == "compact_boundary":
+                    idle = (d.get("compactMetadata") or {}).get("trigger") or "manual"
+                elif idle and d.get("type") == "assistant":
+                    idle = None
+                elif idle and d.get("type") == "user" and not d.get("isMeta") and not d.get("isCompactSummary"):
+                    text = (d.get("message") or {}).get("content")
+                    # The /compact command itself and what it printed are written after the boundary.
+                    if not (isinstance(text, str) and text.lstrip().startswith(("<command-", "<local-command-"))):
+                        idle = None
+    except (OSError, TypeError):
+        return None
+    return idle
 
 
 def rewake(data):
     """Wake an idle session whose hand-off note no turn has taken ( exit 2 = asyncRewake wakes the model )."""
     import time
     source = data.get("source")
-    if source not in ("startup", "clear", "resume"):
+    if source not in ("startup", "clear", "compact", "resume"):
         return 0
     title = (data.get("session_title") or "").strip()
     seat = (title or seat_from_transcript(data.get("transcript_path"))).strip()
     if not seat:
         return 0
+    if source == "compact":
+        time.sleep(COMPACT_REWAKE_DELAY)
+        trigger = idle_since_compact(data.get("transcript_path"))
+        if trigger == "auto":
+            time.sleep(AUTO_COMPACT_REWAKE_DELAY - COMPACT_REWAKE_DELAY)
+            trigger = idle_since_compact(data.get("transcript_path"))
+        if not trigger:
+            return 0
+        info = fetch_seat(seat, data.get("cwd"))
+        if not info or not info.get("known_seat"):
+            return 0
+        note = (" A hand-off note waits for you: connect( force=true ) returns it." if info.get("pending") else "")
+        sys.stderr.write(
+            f"Go on: you are {seat}, just after a compaction.{note} Carry on with what you were doing, by the summary "
+            f"above; if none of it is left to do, say so in one line and wait. Your background tg-wait should still "
+            f"run ( look with ps -o pid,args -C python3 ): arm one only if none does.\n"
+        )
+        return 2
     if source == "resume":
         time.sleep(RESUME_REWAKE_DELAY)
         info = fetch_seat(seat, data.get("cwd"))

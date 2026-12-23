@@ -98,7 +98,8 @@ the session's title ( the seat name: `/rename <seat>` ) and asks the server `GET
 
 `--rewake` is a second, `asyncRewake` hook: the VS Code extension starts no turn from the first-message field, so
 after a few seconds this run checks whether the note was taken ( or, on resume, whether the seat reconnected ) and,
-if not, exits 2 with a start line, which wakes the idle session.
+if not, exits 2 with a start line, which wakes the idle session. After a compaction, typed or automatic, it wakes the
+session unless a turn has gone on since.
 
 Every run also registers the session tree's overlays as the seat ( as `tg-overlay` does, silently ).
 
@@ -112,7 +113,7 @@ Add to `~/.claude/settings.json`:
     "SessionStart": [
       { "matcher": "startup|clear|compact|resume",
         "hooks": [ { "type": "command", "command": "tg-session-start" } ] },
-      { "matcher": "startup|clear|resume",
+      { "matcher": "startup|clear|compact|resume",
         "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 60,
                      "command": "tg-session-start --rewake" } ] }
     ]

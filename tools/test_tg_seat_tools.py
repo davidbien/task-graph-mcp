@@ -5,6 +5,7 @@ Standard library only.
 Run: python3 tools/test_tg_seat_tools.py   ( Windows: py tools\\test_tg_seat_tools.py ), or python3 -m pytest tools/ -q
 """
 import http.server
+import concurrent.futures
 import json
 import os
 import shutil
@@ -35,7 +36,7 @@ def base_env(home, extra=None):
 
 def run(tool, args, home, extra=None, stdin=""):
     return subprocess.run([sys.executable, tool, *args], input=stdin, capture_output=True, text=True,
-                          env=base_env(home, extra), timeout=30)
+                          env=base_env(home, extra), timeout=60)
 
 
 def dry_run_lines(p):
@@ -255,6 +256,39 @@ def run_checks():
             check("session-start: resume says the old wait is gone",
                   "REOPENED" in out.get("additionalContext", ""), p.stdout + p.stderr)
             check("session-start never prints the token", SECRET not in p.stdout + p.stderr)
+
+            # --rewake after a compaction, typed or automatic: only while no turn has gone on since. The entries are as
+            # Claude Code 2.1.357 writes them; the runs wait some seconds each, so they go at once.
+            def boundary(trigger):
+                return {"type": "system", "subtype": "compact_boundary", "compactMetadata": {"trigger": trigger}}
+
+            def said(text, **more):
+                return dict({"type": "user", "message": {"content": text}}, **more)
+
+            summary = [said("This session is being continued", isCompactSummary=True)]
+            typed = summary + [said("<local-command-caveat>", isMeta=True), said("<command-name>/compact</command-name>"),
+                               said("<local-command-stdout>Compacted </local-command-stdout>")]
+            answer = {"type": "assistant", "message": {"content": []}}
+            cases = [
+                ("a typed /compact wakes the idle session", "orc-alpha", [answer, boundary("manual")] + typed, 2),
+                ("an automatic compaction wakes an idle session", "orc-alpha", [answer, boundary("auto")] + summary, 2),
+                ("one which went on by itself is left alone", "orc-alpha", [boundary("auto")] + summary + [answer], 0),
+                ("one the user typed to is left alone", "orc-alpha", [boundary("manual")] + typed + [said("go on")], 0),
+                ("a session which is no seat is left alone", "stranger", [boundary("manual")] + typed, 0),
+            ]
+
+            def rewake_case(n):
+                path = os.path.join(home, "compact%d.jsonl" % n)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps(e) + "\n" for e in cases[n][2])
+                return run(SESSION_START, ["--rewake"], home, extra, json.dumps(
+                    {"source": "compact", "session_title": cases[n][1], "transcript_path": path}))
+
+            with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+                for (name, seat, _, code), p in zip(cases, pool.map(rewake_case, range(len(cases)))):
+                    check("session-start --rewake: " + name,
+                          p.returncode == code and p.stdout == "" and (seat in p.stderr) == (code == 2),
+                          p.stdout + p.stderr)
         finally:
             srv.close()
 
