@@ -97,15 +97,15 @@ class ClaudeUsage(unittest.TestCase):
         rs = qc.usage_readings(self.TEXT.replace("67%", "100%"), "h", self.NOW)
         st = poller.build_status({}, [], rs, [], {}, None, self.NOW)
         self.assertEqual(st["pools"]["claude"]["weekly_fable"]["remaining_pct"], 0.0)
+        self.assertEqual(st["pools"]["claude"]["state"], "OK")
+        self.assertEqual(st["directives"], [])
+        self.assertIn("limit of fable alone: **0.00% left**", poller.status_md(st))
 
     def test_a_models_week_has_the_three_burn_rates(self):
         hist = [r("claude", "weekly_fable", 10 + 2 * m / 60.0, 3 * 86400, age=m * 60) for m in range(180, 0, -10)]
         p = qc.judge_pool("claude", {"weekly_fable": r("claude", "weekly_fable", 10, 3 * 86400)}, [], None, NOW, P, hist)
         self.assertEqual([(e["minutes"], e["rate_pct_per_hour"]) for e in p["weekly_fable"]["rates"]],
                          [(30, 2.0), (60, 2.0), (180, 2.0)])
-        self.assertEqual(st["pools"]["claude"]["state"], "OK")
-        self.assertEqual(st["directives"], [])
-        self.assertIn("limit of fable alone: **0.00% left**", poller.status_md(st))
 
     def test_runs_when_due_and_keeps_the_last_when_it_fails(self):
         calls = []
