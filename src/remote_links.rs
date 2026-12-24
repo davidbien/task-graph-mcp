@@ -11,7 +11,8 @@
 //! while its process lives.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -153,6 +154,72 @@ fn codex_seats(panes: &str) -> HashMap<String, String> {
     seats
 }
 
+/// The other machines whose Codex seats the dashboard shows: TG_SEAT_HOSTS, "machine=ssh name,machine2=name2", by
+/// task-graph's names for the machines.
+pub fn seat_hosts() -> HashMap<String, String> {
+    parse_hosts(&std::env::var("TG_SEAT_HOSTS").unwrap_or_default())
+}
+
+fn parse_hosts(raw: &str) -> HashMap<String, String> {
+    raw.split(',')
+        .filter_map(|p| p.split_once('='))
+        .map(|(m, h)| (m.trim().to_string(), h.trim().to_string()))
+        .filter(|(m, h)| !m.is_empty() && !h.is_empty() && !h.starts_with('-'))
+        .collect()
+}
+
+/// What to do with a seat.
+pub enum SeatOp {
+    Read,
+    Type(String),
+    Press(String),
+}
+
+/// A seat on another machine, by ssh: the answer of seat_screen.py there, or None when the machine did not answer.
+pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Value> {
+    let mut q = serde_json::json!({ "seat": seat });
+    match op {
+        SeatOp::Read => {}
+        SeatOp::Type(t) => {
+            let line = one_line(t);
+            if line.is_empty() {
+                return Some(serde_json::json!({ "ok": false }));
+            }
+            q["text"] = line.into();
+        }
+        SeatOp::Press(k) if KEYS.contains(&k.as_str()) => q["key"] = k.as_str().into(),
+        SeatOp::Press(_) => return Some(serde_json::json!({ "ok": false })),
+    }
+    let mut child = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
+        // One connection kept for a minute: the page asks again and again.
+        .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+        .args(["-o", "ControlPath=~/.ssh/tg-seat-%C"])
+        .args([host, &remote_command()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // The request goes in by stdin: no shell there reads it, and cmd.exe takes no line over 8,191 characters.
+    let mut stdin = child.stdin.take()?;
+    writeln!(stdin, "{q}").ok()?;
+    drop(stdin);
+    let out = child.wait_with_output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+}
+
+/// The command line for the other machine's shell, sh or cmd.exe: the script as base64, which neither reads wrongly.
+fn remote_command() -> String {
+    use base64::Engine;
+    let code = base64::engine::general_purpose::STANDARD.encode(include_str!("seat_screen.py"));
+    let run = format!("-c \"import base64;exec(base64.b64decode('{code}'))\"");
+    format!("python3 {run} || py -3 {run}")
+}
+
 /// The screen of a pane, with some of what scrolled off it.
 pub fn screen(pane: &str) -> Option<String> {
     tmux(&["capture-pane", "-p", "-J", "-S", "-400", "-t", pane])
@@ -182,10 +249,12 @@ fn one_line(text: &str) -> String {
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Press one of the few keys a menu or a running turn needs.
+/// The few keys a menu or a running turn needs.
+const KEYS: [&str; 4] = ["Enter", "Escape", "Up", "Down"];
+
+/// Press one of KEYS.
 pub fn press(pane: &str, key: &str) -> bool {
-    matches!(key, "Enter" | "Escape" | "Up" | "Down")
-        && tmux(&["send-keys", "-t", pane, key]).is_some()
+    KEYS.contains(&key) && tmux(&["send-keys", "-t", pane, key]).is_some()
 }
 
 /// The newest Remote Control link in `text`, if any.
@@ -386,6 +455,20 @@ mod tests {
         assert_eq!(seats.len(), 2);
         assert_eq!(seats["a1-x"], "%3");
         assert_eq!(seats["b1-x"], "%6");
+    }
+
+    #[test]
+    fn hosts_are_read_and_no_option_passes_for_one() {
+        let h = super::parse_hosts("box-a=a, box-b = b,bad,=x,box-c=-oProxyCommand=x");
+        assert_eq!(h.len(), 2);
+        assert_eq!(h["box-b"], "b");
+    }
+
+    #[test]
+    fn the_command_is_plain_to_sh_and_to_cmd() {
+        let cmd = super::remote_command();
+        assert!(!cmd.contains(['%', '&', '$', '`', '^', '\n']));
+        assert!(cmd.len() < 8191, "{} is too long for cmd.exe", cmd.len());
     }
 
     #[test]

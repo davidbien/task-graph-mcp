@@ -1705,6 +1705,21 @@ impl Database {
         })
     }
 
+    /// The Codex seats which are bound to a tree: seat -> its machine.
+    pub fn codex_seat_machines(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, worktree_id FROM workers WHERE pool = 'codex' AND worktree_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .filter_map(|(id, tree)| Some((id, tree.split_once(':')?.0.to_string())))
+                .collect();
+            Ok(rows)
+        })
+    }
+
     /// Record the model and effort level a seat runs at. `None` leaves a value unchanged;
     /// an empty string clears it.
     pub fn set_worker_profile(

@@ -189,8 +189,12 @@ $("mic").addEventListener("click", () => {
   $("mic").classList.add("on");
   $("mic").setAttribute("aria-pressed", "true");
 });
-read();
-setInterval(() => { if (!document.hidden) read(); }, 1500);
+// One reading at a time: a seat on another machine takes a second to answer.
+async function follow() {
+  if (!document.hidden) await read();
+  setTimeout(follow, 1500);
+}
+follow();
 </script>
 </body>
 </html>

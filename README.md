@@ -89,7 +89,7 @@ over a private network you trust ( a tailnet ), never the open internet.
 | Quota page and directives | `quota/` running, with Claude Code's status line hook, `codex` and/or `agy` | the Quota page is empty; no wind-down orders |
 | Remote Control links | Claude Code or agy with Remote Control on | names are plain text |
 | Questions seen on screen | seats in tmux on the server's machine | `ask` still works |
-| A Codex seat's screen, and typing to it, from the dashboard | the seat in tmux on the server's machine, started by `tools/tg-start-seat` | its name is plain text |
+| A Codex seat's screen, and typing to it, from the dashboard | the seat in tmux, started by `tools/tg-start-seat`; on another machine too with `TG_SEAT_HOSTS` ( `machine=ssh name,...` ), ssh by key and Python 3 there | its name is plain text |
 | The microphone on a Codex seat's page | `TG_DASHBOARD_URL`, the dashboard's https address ( `tailscale serve --bg --https=443 http://127.0.0.1:31994` ) | it works on the server's machine only |
 | Phone alerts | `TASK_GRAPH_NTFY_URL` ( an ntfy topic ) | questions show on the dashboard only |
 | Link to your own monitor | `TG_MONITOR_URL` ( an http or https address ) | no "Phone monitor" link in the dashboard's menu |

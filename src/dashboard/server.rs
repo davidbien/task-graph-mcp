@@ -235,10 +235,18 @@ fn codex_link(id: &str) -> String {
     format!("/seat/{id}")
 }
 
-/// Every link this machine's tmux sessions give: Remote Control pages, and our own page for a Codex seat.
-fn local_links() -> std::collections::HashMap<String, String> {
+/// The links seats have without sending one: the Remote Control pages in this machine's tmux sessions, and our own page
+/// for each Codex seat, here or on a machine of TG_SEAT_HOSTS.
+fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String, String> {
     let mut links = crate::remote_links::local_remote_links();
-    for seat in crate::remote_links::local_codex_seats().into_keys() {
+    let hosts = crate::remote_links::seat_hosts();
+    let elsewhere = db.codex_seat_machines().unwrap_or_default();
+    let elsewhere = elsewhere
+        .into_iter()
+        .filter(|(_, machine)| hosts.contains_key(machine))
+        .map(|(seat, _)| seat);
+    let here = crate::remote_links::local_codex_seats().into_keys();
+    for seat in here.chain(elsewhere) {
         let link = codex_link(&seat);
         links.entry(seat).or_insert(link);
     }
@@ -408,10 +416,14 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
 async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state.db().get_active_workers().unwrap_or_default();
-    let (links, prompts) =
-        tokio::task::spawn_blocking(|| (local_links(), crate::remote_links::local_prompts()))
-            .await
-            .unwrap_or_default();
+    let db = Arc::clone(state.db());
+    let (mut links, prompts) = tokio::task::spawn_blocking(move || {
+        (local_links(&db), crate::remote_links::local_prompts())
+    })
+    .await
+    .unwrap_or_default();
+    // A Codex seat of another machine is known by its registration, not its screen: listed only while it is active.
+    links.retain(|seat, link| *link != codex_link(seat) || workers.iter().any(|w| w.id == *seat));
     let mut workers = with_tmux_links(workers, &links);
     for w in workers.iter_mut() {
         w.waiting_on = prompts.get(&w.id).cloned();
@@ -583,7 +595,8 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
     }
 
     // The link a seat sent wins; its tmux pane's is the fallback.
-    let mut remote_urls = tokio::task::spawn_blocking(local_links)
+    let db = Arc::clone(state.db());
+    let mut remote_urls = tokio::task::spawn_blocking(move || local_links(&db))
         .await
         .unwrap_or_default();
     remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
@@ -2122,27 +2135,61 @@ fn seat_error(status: axum::http::StatusCode, text: &str) -> axum::response::Res
     (status, axum::Json(serde_json::json!({ "error": text }))).into_response()
 }
 
-const NO_SEAT: &str = "no Codex seat of this name runs on this machine";
+const NO_SEAT: &str = "no Codex seat of this name runs";
+
+/// Read, type to or press a key of a Codex seat, here or on a machine of TG_SEAT_HOSTS: `{"screen"}` or `{"ok"}`.
+async fn reach_seat(
+    db: Arc<crate::db::Database>,
+    id: String,
+    op: crate::remote_links::SeatOp,
+) -> Result<serde_json::Value, (axum::http::StatusCode, &'static str)> {
+    use crate::remote_links::{self as rl, SeatOp};
+    use axum::http::StatusCode;
+    let none = (StatusCode::NOT_FOUND, NO_SEAT);
+    tokio::task::spawn_blocking(move || {
+        if let Some(pane) = rl::local_codex_seats().remove(&id) {
+            return match op {
+                SeatOp::Read => rl::screen(&pane)
+                    .map(|t| serde_json::json!({ "screen": t }))
+                    .ok_or(none),
+                SeatOp::Type(t) => Ok(serde_json::json!({ "ok": rl::type_line(&pane, &t) })),
+                SeatOp::Press(k) => Ok(serde_json::json!({ "ok": rl::press(&pane, &k) })),
+            };
+        }
+        let machine = db.codex_seat_machines().unwrap_or_default().remove(&id);
+        let host = machine.and_then(|m| rl::seat_hosts().remove(&m));
+        let host = host.ok_or(none)?;
+        match rl::remote_seat(&host, &id, &op) {
+            None => Err((StatusCode::BAD_GATEWAY, "its machine does not answer")),
+            Some(v) if v.get("none").is_some() => Err(none),
+            Some(v) => Ok(v),
+        }
+    })
+    .await
+    .unwrap_or(Err((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the server failed",
+    )))
+}
 
 /// `GET /api/seat/{id}/screen`: what the seat's terminal shows.
 async fn api_seat_screen(
+    State(state): State<DashboardServer>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    use axum::http::StatusCode;
     if !from_our_page(&headers, false) {
-        return seat_error(StatusCode::FORBIDDEN, "not from this dashboard");
+        return seat_error(axum::http::StatusCode::FORBIDDEN, "not from this dashboard");
     }
-    let text = tokio::task::spawn_blocking(move || {
-        let pane = crate::remote_links::local_codex_seats().remove(&id)?;
-        crate::remote_links::screen(&pane)
-    })
+    match reach_seat(
+        Arc::clone(state.db()),
+        id,
+        crate::remote_links::SeatOp::Read,
+    )
     .await
-    .ok()
-    .flatten();
-    match text {
-        Some(t) => axum::Json(serde_json::json!({ "screen": t.trim_end() })).into_response(),
-        None => seat_error(StatusCode::NOT_FOUND, NO_SEAT),
+    {
+        Ok(v) => axum::Json(v).into_response(),
+        Err((status, text)) => seat_error(status, text),
     }
 }
 
@@ -2154,6 +2201,7 @@ struct SeatInput {
 
 /// `POST /api/seat/{id}/type` with `{"text"}` ( a line, sent ) or `{"key"}` ( Enter, Escape, Up, Down ).
 async fn api_seat_type(
+    State(state): State<DashboardServer>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(input): Json<SeatInput>,
@@ -2168,21 +2216,15 @@ async fn api_seat_type(
             "too long: 8,000 characters at most",
         );
     }
-    let done = tokio::task::spawn_blocking(move || {
-        let pane = crate::remote_links::local_codex_seats().remove(&id)?;
-        Some(match (input.text, input.key) {
-            (Some(t), None) => crate::remote_links::type_line(&pane, &t),
-            (None, Some(k)) => crate::remote_links::press(&pane, &k),
-            _ => false,
-        })
-    })
-    .await
-    .ok()
-    .flatten();
-    match done {
-        Some(true) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
-        Some(false) => seat_error(StatusCode::BAD_REQUEST, "nothing was typed"),
-        None => seat_error(StatusCode::NOT_FOUND, NO_SEAT),
+    let op = match (input.text, input.key) {
+        (Some(t), None) => crate::remote_links::SeatOp::Type(t),
+        (None, Some(k)) => crate::remote_links::SeatOp::Press(k),
+        _ => return seat_error(StatusCode::BAD_REQUEST, "nothing was typed"),
+    };
+    match reach_seat(Arc::clone(state.db()), id, op).await {
+        Ok(v) if v["ok"] == true => axum::Json(v).into_response(),
+        Ok(_) => seat_error(StatusCode::BAD_REQUEST, "nothing was typed"),
+        Err((status, text)) => seat_error(status, text),
     }
 }
 
