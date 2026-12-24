@@ -89,7 +89,7 @@ over a private network you trust ( a tailnet ), never the open internet.
 | Remote Control links | Claude Code or agy with Remote Control on | names are plain text |
 | Questions seen on screen | seats in tmux on the server's machine | `ask` still works |
 | Phone alerts | `TASK_GRAPH_NTFY_URL` ( an ntfy topic ) | questions show on the dashboard only |
-| Link to your own monitor | `TG_MONITOR_URL` ( an http or https address ) | no "Phone monitor" link on the dashboard's main page |
+| Link to your own monitor | `TG_MONITOR_URL` ( an http or https address ) | no "Phone monitor" link in the dashboard's menu |
 | Starting seats | `tools/tg-start-seat`, tmux ( psmux on Windows ) | start sessions by hand |
 
 ## Changes from upstream

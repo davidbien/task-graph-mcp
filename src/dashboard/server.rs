@@ -69,14 +69,19 @@ struct HealthResponse {
 }
 
 /// Root endpoint - serves the dashboard index page with htmx.
-///
-/// TG_MONITOR_URL, when set, adds a link to a monitor served elsewhere ( the text one for a phone ).
 async fn root() -> Html<String> {
-    let url = std::env::var("TG_MONITOR_URL").ok();
-    Html(index_page(url.as_deref()))
+    page(templates::INDEX_TEMPLATE)
 }
 
-fn index_page(monitor_url: Option<&str>) -> String {
+/// A whole page as served: its menu gets a link to a monitor served elsewhere ( the text one for a phone ) when
+/// TG_MONITOR_URL is set.
+fn page(template: &str) -> Html<String> {
+    static URL: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| std::env::var("TG_MONITOR_URL").ok());
+    Html(with_monitor_link(template, URL.as_deref()))
+}
+
+fn with_monitor_link(template: &str, monitor_url: Option<&str>) -> String {
     let link = match monitor_url {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
             let u = u
@@ -87,27 +92,12 @@ fn index_page(monitor_url: Option<&str>) -> String {
         }
         _ => String::new(),
     };
-    templates::INDEX_TEMPLATE.replace("<!-- MONITOR_LINK -->", &link)
-}
-
-#[cfg(test)]
-mod index_page_tests {
-    use super::index_page;
-
-    #[test]
-    fn monitor_link_only_when_set() {
-        let with = index_page(Some("http://host:8770/"));
-        assert!(with.contains(r#"<a href="http://host:8770/">Phone monitor</a>"#));
-        for none in [None, Some(""), Some("javascript:alert(1)")] {
-            let page = index_page(none);
-            assert!(!page.contains("Phone monitor") && !page.contains("MONITOR_LINK"));
-        }
-    }
+    template.replace("<!-- MONITOR_LINK -->", &link)
 }
 
 /// Workers page - serves the workers list page.
-async fn workers_page() -> Html<&'static str> {
-    Html(templates::WORKERS_TEMPLATE)
+async fn workers_page() -> Html<String> {
+    page(templates::WORKERS_TEMPLATE)
 }
 
 /// Stats API endpoint for htmx - returns HTML fragment.
@@ -847,13 +837,13 @@ async fn api_workers_cleanup(State(state): State<DashboardServer>) -> Html<Strin
 }
 
 /// Tasks page - serves the tasks list page.
-async fn tasks_page() -> Html<&'static str> {
-    Html(templates::TASKS_TEMPLATE)
+async fn tasks_page() -> Html<String> {
+    page(templates::TASKS_TEMPLATE)
 }
 
 /// Activity page - serves the activity feed page.
-async fn activity_page() -> Html<&'static str> {
-    Html(templates::ACTIVITY_TEMPLATE)
+async fn activity_page() -> Html<String> {
+    page(templates::ACTIVITY_TEMPLATE)
 }
 
 /// Query parameters for activity list API.
@@ -1267,7 +1257,7 @@ async fn task_detail_page(
         .unwrap_or_default();
 
     // Load and render template
-    let template = templates::TASK_DETAIL_TEMPLATE;
+    let Html(template) = page(templates::TASK_DETAIL_TEMPLATE);
     let html = template
         .replace("{{task_id}}", &html_escape(&task.id))
         .replace("{{task_title}}", &html_escape(title_display))
@@ -1958,8 +1948,8 @@ async fn api_root() -> impl IntoResponse {
 
 /// File marks page - serves the file marks coordination page.
 /// Findings page - the project issue database's chart ( G3 ).
-async fn findings_page() -> Html<&'static str> {
-    Html(templates::FINDINGS_TEMPLATE)
+async fn findings_page() -> Html<String> {
+    page(templates::FINDINGS_TEMPLATE)
 }
 
 /// `GET /api/findings?project=&class=&set=&state=&closed_since=&closed_until=`: the findings as JSON rows.
@@ -2055,8 +2045,8 @@ async fn api_finding_grade(
 }
 
 /// Machines page: each machine's load, memory and disks, and who holds its CPUs.
-async fn machines_page() -> Html<&'static str> {
-    Html(templates::MACHINES_TEMPLATE)
+async fn machines_page() -> Html<String> {
+    page(templates::MACHINES_TEMPLATE)
 }
 
 /// `GET /api/machines`: each machine's CPUs, last stats and open reservations, this one first. `now` is the server's clock.
@@ -2079,8 +2069,8 @@ async fn api_machines(State(state): State<DashboardServer>) -> axum::response::R
 }
 
 /// Scheduled notices page ( S1 ): list and cancel scheduled notices.
-async fn notices_page() -> Html<&'static str> {
-    Html(templates::NOTICES_TEMPLATE)
+async fn notices_page() -> Html<String> {
+    page(templates::NOTICES_TEMPLATE)
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -2123,18 +2113,18 @@ async fn api_cancel_scheduled_notice(
     }
 }
 
-async fn file_marks_page() -> Html<&'static str> {
-    Html(templates::FILE_MARKS_TEMPLATE)
+async fn file_marks_page() -> Html<String> {
+    page(templates::FILE_MARKS_TEMPLATE)
 }
 
 /// Metrics page - serves the metrics dashboard page.
-async fn metrics_page() -> Html<&'static str> {
-    Html(templates::METRICS_TEMPLATE)
+async fn metrics_page() -> Html<String> {
+    page(templates::METRICS_TEMPLATE)
 }
 
 /// Quota page - each pool's remaining capacity and its burn rate over time.
-async fn quota_page() -> Html<&'static str> {
-    Html(templates::QUOTA_TEMPLATE)
+async fn quota_page() -> Html<String> {
+    page(templates::QUOTA_TEMPLATE)
 }
 
 /// The quota poller's state directory: `TASK_GRAPH_QUOTA_DIR`, else `~/.local/share/quota-poller`.
@@ -2147,8 +2137,8 @@ fn quota_dir() -> std::path::PathBuf {
 
 /// Settings page - when each pool's seats wind down and stand down, and whether its credits may be used ( the quota
 /// poller's settings.json ).
-async fn settings_page() -> Html<&'static str> {
-    Html(templates::SETTINGS_TEMPLATE)
+async fn settings_page() -> Html<String> {
+    page(templates::SETTINGS_TEMPLATE)
 }
 
 /// What the settings page shows: the file, checked, and the defaults an empty box means. The defaults are the
@@ -2805,8 +2795,8 @@ async fn api_metrics_custom(State(state): State<DashboardServer>) -> Html<String
 // ========== DEPENDENCY GRAPH HANDLERS ==========
 
 /// Dependency graph page - serves the graph visualization page.
-async fn graph_page() -> Html<&'static str> {
-    Html(templates::DEP_GRAPH_TEMPLATE)
+async fn graph_page() -> Html<String> {
+    page(templates::DEP_GRAPH_TEMPLATE)
 }
 
 /// Query parameters for graph mermaid endpoint.
@@ -3014,8 +3004,8 @@ async fn api_graph_stats(State(state): State<DashboardServer>) -> Html<String> {
 }
 
 /// SQL query page - serves the SQL query interface for power users.
-async fn sql_query_page() -> Html<&'static str> {
-    Html(templates::SQL_QUERY_TEMPLATE)
+async fn sql_query_page() -> Html<String> {
+    page(templates::SQL_QUERY_TEMPLATE)
 }
 
 /// SQL query form data.
@@ -3545,6 +3535,33 @@ mod tests {
                 page.contains(r#"name="viewport""#),
                 "{name} lacks the viewport meta"
             );
+            // The same whole menu on every page, whichever one is chosen.
+            let menu = |html: &str| -> Vec<String> {
+                let nav = html.split("nav-links\">").nth(1).unwrap();
+                let nav = nav.split("</div>").next().unwrap();
+                nav.split("<a href=\"")
+                    .skip(1)
+                    .map(|a| {
+                        let (href, rest) = a.split_once('"').unwrap();
+                        let text = rest.split_once('>').unwrap().1;
+                        format!("{href} {}", text.split_once('<').unwrap().0)
+                    })
+                    .collect()
+            };
+            let url = Some("http://host:8770/?a=1&b=2");
+            let with = menu(&with_monitor_link(page, url));
+            assert_eq!(
+                with,
+                menu(&with_monitor_link(t::INDEX_TEMPLATE, url)),
+                "{name}'s menu"
+            );
+            assert_eq!(with.len(), 14, "{name}'s menu");
+            assert!(with.contains(&"http://host:8770/?a=1&amp;b=2 Phone monitor".to_string()));
+            for none in [None, Some(""), Some("javascript:alert(1)")] {
+                let html = with_monitor_link(page, none);
+                assert_eq!(menu(&html).len(), 13, "{name}'s menu");
+                assert!(!html.contains("MONITOR_LINK"));
+            }
         }
     }
 
