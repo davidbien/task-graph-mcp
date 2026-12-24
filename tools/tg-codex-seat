@@ -89,7 +89,7 @@ class Seat:
     def __init__(self, seat, pane, start, model=None, effort=None):
         self.seat, self.pane, self.start, self.model, self.effort = seat, pane, start, model, effort
         self.pending, self.since, self.typed = [], {}, {}
-        self.reopened = False     # an old chat, opened again: its effort is lost, once
+        self.reopened = False     # a copy of an old chat: its name and effort are lost, once
 
     def tmux(self, *args):
         # psmux on Windows prints UTF-8, whatever the code page
@@ -133,6 +133,8 @@ class Seat:
             which = " Give connect exactly this: model=\"%s\", effort=\"%s\"." % (self.model, self.effort) if self.model else ""
             return "start", self.start + which + " " + NOTE
         if self.reopened and not s["busy"]:
+            if self.seat not in s["footer"] and ready("name"):
+                return "name", "/rename " + self.seat
             self.reopened = False
             return "model", "/model %s --reasoning=%s" % (self.model, self.effort)
         if self.pending:                              # it wakes a compacted seat too

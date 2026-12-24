@@ -96,8 +96,9 @@ CHAT = None                                     # --chat: an existing Codex chat
 
 
 def codex_args(model):
-    """No -c here: it would take the seat out of Remote Control. The helper sets the effort."""
-    return [*(["resume", CHAT] if CHAT else []), "-m", model, "--dangerously-bypass-approvals-and-sandbox"]
+    """No -c here: it would take the seat out of Remote Control. The helper sets the effort. An old chat is copied, not
+    resumed: the ChatGPT app lists only the chats which began under the server, and one begun in a terminal stays so."""
+    return [*(["fork", CHAT] if CHAT else []), "-m", model, "--dangerously-bypass-approvals-and-sandbox"]
 
 
 def to_host(files, home):
@@ -636,7 +637,7 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="the seat's session already runs ( stopped at a screen now answered ): start nothing, only "
                          "turn Remote Control on, send its link and type the start sentence")
-    ap.add_argument("--chat", help="codex: open this existing chat ( its id ) in place of a new one; no start sentence "
+    ap.add_argument("--chat", help="codex: go on in a copy of this chat ( its id ), not a new one; no start sentence "
                                    "is typed")
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()

@@ -164,7 +164,8 @@ compaction. It types only into an empty prompt, and ends with the seat. It reads
 Codex that draws it otherwise can stop it: its log is `~/.cache/task-graph-mcp/codex-seat-<seat>.log`. The seat
 runs under Codex's background server with Remote Control on ( no `-c` or `--profile`: either takes it out ), so
 `tg-codex-seat launch` writes task-graph into `~/.codex/config.toml` once a machine, its token fetched by
-`tg-codex-seat headers`. `tg-start-seat ... --chat <id>` opens an existing chat as the seat. On a
+`tg-codex-seat headers`. `tg-start-seat ... --chat <id>` goes on in a copy of an existing chat ( the ChatGPT app
+does not list a chat which began in a terminal without the server, even when it is resumed there ). On a
 `--host` Windows machine `tg-start-seat` copies it there, with `tg-wait`. Tests: `python3 tools/test_tg_codex_seat.py`.
 
 ## tg-start-seat

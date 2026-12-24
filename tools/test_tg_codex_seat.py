@@ -79,6 +79,7 @@ class Typing(unittest.TestCase):
     def test_a_reopened_chat_gets_its_effort_back_once(self):
         s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")
         s.reopened = True
+        self.assertEqual(self.at(s, IDLE.replace("sol1-linux-alpha", "old"), -9), ("name", "/rename sol1-linux-alpha"))
         self.assertIsNone(self.at(s, BUSY, 0))
         self.assertEqual(self.at(s, IDLE, 2), ("model", "/model gpt-a --reasoning=high"))
         self.assertIsNone(self.at(s, IDLE, 100))        # someone who changes it later is let be
@@ -150,7 +151,7 @@ class StartSeat(unittest.TestCase):
             self.assertIn('"pool": "codex", "model_kind": "gpt-a", "effort": "medium"', p.stdout)
             self.assertIn("tg-codex-seat launch -m gpt-a", p.stdout)
             self.assertNotIn(" -c ", p.stdout.split("tg-codex-seat")[1])      # it would end Remote Control
-            self.assertIn("launch resume 01-ab -m gpt-a", run("gpt-a", "--chat", "01-ab").stdout)
+            self.assertIn("launch fork 01-ab -m gpt-a", run("gpt-a", "--chat", "01-ab").stdout)
             self.assertIn("codex has no model 'nope'", run("nope").stderr)
             self.assertIn("no effort 'max'", run("gpt-a", "--effort", "max").stderr)
             self.assertIn("py -3 %USERPROFILE%\\.local\\bin\\tg-codex-seat launch -m gpt-a", run("gpt-a", "--host", "winbox").stdout)
