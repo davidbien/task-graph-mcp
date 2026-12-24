@@ -173,6 +173,19 @@
         }).filter(s => s.length);
     }
 
+    // The burn rate at one reading, for the weekly graphs' hover: the slope of the 3 hours before it, as the table's
+    // column. A line through all of them, not first to last: the readings go in whole percents and two machines' may
+    // disagree by one or two. Null with under half an hour of the same week in hand.
+    const HOVER_S = 3 * 3600, HOVER_MIN_S = 30 * 60;
+    function rateAt(points, at) {
+        const near = points.filter(p => p[0] <= at[0] && p[0] >= at[0] - HOVER_S
+            && !(p[2] && at[2] && Math.abs(p[2] - at[2]) > 600));
+        if (near.length < 2 || at[0] - near[0][0] < HOVER_MIN_S) return null;
+        const mean = k => near.reduce((a, p) => a + p[k], 0) / near.length, mt = mean(0), mv = mean(1);
+        const up = near.reduce((a, p) => a + (p[0] - mt) * (p[1] - mv), 0), down = near.reduce((a, p) => a + (p[0] - mt) ** 2, 0);
+        return down ? Math.max(0, -up / down * 3600) : null;
+    }
+
     const W = 900, H = 150, M = { l: 44, r: 12, t: 8, b: 22 };
 
     function chart(segs, x0, x1, yMax, yFmt, tipFmt) {
@@ -214,7 +227,7 @@
             const px = sx(best[0]), py = sy(best[1]);
             xh.setAttribute("x1", px); xh.setAttribute("x2", px); xh.setAttribute("visibility", "visible");
             dot.setAttribute("cx", px); dot.setAttribute("cy", py); dot.setAttribute("visibility", "visible");
-            tip.textContent = fmtTime(best[0]) + " — " + tipFmt(best[1]);
+            tip.textContent = fmtTime(best[0]) + " — " + tipFmt(best[1], best);
             tip.style.display = "block";
             const left = px / W * r.width;
             tip.style.left = Math.min(left + 10, r.width - tip.offsetWidth - 4) + "px";
@@ -285,7 +298,12 @@
                 const box = document.createElement("div");
                 box.className = "window";
                 box.innerHTML = `<h3>${esc(wname)}</h3><div class="label">Remaining ( % of the window )</div>`;
-                box.appendChild(chart(segs, x0, x1, 100, v => v.toFixed(0) + "%", v => v.toFixed(2) + "% left"));
+                box.appendChild(chart(segs, x0, x1, 100, v => v.toFixed(0) + "%", (v, at) => {
+                    const left = v.toFixed(2) + "% left";
+                    if (!w.startsWith("weekly")) return left;
+                    const burnt = rateAt(pts, at);
+                    return left + (burnt === null ? "" : ", burning " + burnt.toFixed(2) + " %/h");
+                }));
                 const lab = document.createElement("div");
                 lab.className = "label";
                 lab.textContent = "Burn rate ( %/h, the drop over the last 30 minutes; a reset breaks the line )";
