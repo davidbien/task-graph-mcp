@@ -52,6 +52,8 @@
         button:hover { background: var(--bg-tertiary); }
         button:disabled { opacity: 0.5; cursor: wait; }
         #send { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+        #mic { font-size: 1.3rem; }
+        #mic.on { background: var(--accent); border-color: var(--accent); }
         .keys { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.6rem; font-size: 0.875rem; color: var(--text-secondary); }
         #err { color: var(--accent); margin-top: 0.5rem; min-height: 1.2em; }
         @media (max-width: 700px) {
@@ -88,6 +90,7 @@
         <div id="screen" aria-label="The seat's screen"></div>
         <form id="form">
             <textarea id="text" rows="2" placeholder="Type to this seat" aria-label="Type to this seat"></textarea>
+            <button type="button" id="mic" aria-pressed="false" title="Speak: tap, talk, tap again">&#127908;</button>
             <button id="send">Send</button>
         </form>
         <div class="keys">Keys for a menu:
@@ -146,12 +149,46 @@ async function send(body) {
 $("form").addEventListener("submit", async e => {
   e.preventDefault();
   const text = $("text").value.trim();
+  if (mic) { mic.onresult = null; mic.stop(); }      // what it hears after this is not for the next message
   if (text && await send({ text })) $("text").value = "";
 });
 $("text").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); }
 });
 document.querySelectorAll("[data-key]").forEach(b => b.addEventListener("click", () => send({ key: b.dataset.key })));
+
+// The browser's own speech recognition writes into the box; it is sent only by Send, so a misheard word can be mended.
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+let mic = null;
+function micOff() { mic = null; $("mic").classList.remove("on"); $("mic").setAttribute("aria-pressed", "false"); }
+$("mic").addEventListener("click", () => {
+  $("err").textContent = "";
+  if (mic) { mic.stop(); return; }
+  if (!window.isSecureContext) {
+    $("err").textContent = "The browser allows the microphone only on an https address of this page. Until then, use the microphone on your keyboard.";
+    return;
+  }
+  if (!Speech) {
+    $("err").textContent = "This browser has no speech recognition: Chrome and Safari do.";
+    return;
+  }
+  const before = $("text").value.trim();
+  const m = mic = new Speech();
+  m.lang = navigator.language || "en-US";
+  m.continuous = m.interimResults = true;
+  m.onresult = e => {
+    const said = Array.from(e.results, r => r[0].transcript.trim()).join(" ").trim();
+    $("text").value = before ? before + " " + said : said;
+  };
+  m.onerror = e => {
+    if (e.error === "aborted" || e.error === "no-speech") return;
+    $("err").textContent = e.error === "not-allowed" ? "The microphone is blocked for this page: allow it in the browser's settings." : "The microphone stopped: " + e.error;
+  };
+  m.onend = () => { if (mic === m) micOff(); };
+  try { m.start(); } catch (e) { micOff(); $("err").textContent = "The microphone did not start: " + e.message; return; }
+  $("mic").classList.add("on");
+  $("mic").setAttribute("aria-pressed", "true");
+});
 read();
 setInterval(() => { if (!document.hidden) read(); }, 1500);
 </script>
