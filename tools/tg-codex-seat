@@ -2,6 +2,7 @@
 """tg-codex-seat: what a Codex CLI seat needs beside it ( started by tg-start-seat, never by hand ).
 
     tg-codex-seat launch [codex arguments]             run codex with task-graph and Remote Control
+    tg-codex-seat stop <seat>                          end a seat: its turn first, then its session
     tg-codex-seat headers                              ( Codex calls it ) the token for task-graph's server
     tg-codex-seat watch <seat> --pane N --start S      keep that seat awake, until its pane closes
 
@@ -14,6 +15,9 @@ stands beside the seat, in a second window of its tmux session, and types into t
   - in a new chat ( at the start, or after /clear ): /rename <seat>, as /clear drops the name, the effort, then the start sentence,
     whose connect() returns a hand-off note if one waits;
   - after a /compact: a line to carry on.
+
+A seat is ended by `stop`, not by killing its tmux session: the chat runs in Codex's background server, which every seat on
+the machine shares, and its turn goes on there without the window ( linux-invalid, 2026-12-24 ).
 
 It types only into an empty prompt, and gives a person some seconds to type first. It ends with the seat's pane.
 Its log: ~/.cache/task-graph-mcp/codex-seat-<seat>.log.
@@ -261,9 +265,45 @@ def codex_exe():
     raise SystemExit("tg-codex-seat: codex is not installed here")
 
 
+def stop(seat, timeout=60):
+    """Escape until the seat's turn has ended, then its tmux session. 0: ended; 1: still working, so left as it is."""
+    tmux = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rows = [ln.split() for ln in tmux("list-panes", "-s", "-t", "=" + seat, "-F", "#{pane_id} #{window_name}").stdout.splitlines()]
+    panes = [r[0] for r in rows if len(r) > 1 and r[1] != "helper"]
+    if not panes:
+        print("tg-codex-seat: no tmux session %s with a Codex seat" % seat, file=sys.stderr)
+        return 2
+    tmux("kill-window", "-t", "=%s:helper" % seat)          # or it types the next event into the pause
+    idle, start = 0, time.time()
+    while idle < 3 and time.time() - start < timeout:       # idle three times running: a queued line starts a new turn
+        s = read_screen(tmux("capture-pane", "-p", "-J", "-t", panes[0]).stdout)
+        if s["busy"] or not s["prompt"]:
+            idle = 0
+            tmux("send-keys", "-t", panes[0], "Escape")
+        else:
+            idle += 1
+        time.sleep(1)
+    if idle < 3:
+        print("tg-codex-seat: %s did not stop in %d s; its session is left open: look at its screen" % (seat, timeout),
+              file=sys.stderr)
+        return 1
+    # An interrupted turn leaves the command it ran running, as a "background terminal": /stop ends those.
+    tmux("send-keys", "-t", panes[0], "C-u")
+    tmux("send-keys", "-t", panes[0], "-l", "/stop")
+    time.sleep(0.7)
+    tmux("send-keys", "-t", panes[0], "Enter")
+    time.sleep(2)
+    tmux("kill-session", "-t", "=" + seat)
+    log(seat, "stopped")
+    print("stopped %s" % seat)
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["launch"]:
         return launch(sys.argv[2:])
+    if sys.argv[1:2] == ["stop"] and len(sys.argv) == 3:
+        return stop(sys.argv[2])
     if sys.argv[1:] == ["headers"]:
         return headers()
     ap = argparse.ArgumentParser(description="Keep a Codex seat awake ( see this file's head ).")
