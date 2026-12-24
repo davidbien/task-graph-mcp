@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """tg-codex-seat: what a Codex CLI seat needs beside it ( started by tg-start-seat, never by hand ).
 
-    tg-codex-seat launch [codex arguments]             run codex with task-graph's MCP server and token
+    tg-codex-seat launch [codex arguments]             run codex with task-graph and Remote Control
+    tg-codex-seat headers                              ( Codex calls it ) the token for task-graph's server
     tg-codex-seat watch <seat> --pane N --start S      keep that seat awake, until its pane closes
 
 Codex ( 0.180 ) does not start a turn when a background command ends, so a seat cannot wait with tg-wait itself, and
@@ -10,7 +11,7 @@ stands beside the seat, in a second window of its tmux session, and types into t
 
   - each task-graph event ( it runs tg-wait <seat> itself ), as one line beginning "task-graph:". Typed while Codex
     works, it is read at the seat's next step;
-  - in a new chat ( at the start, or after /clear ): /rename <seat>, as /clear drops the name, then the start sentence,
+  - in a new chat ( at the start, or after /clear ): /rename <seat>, as /clear drops the name, the effort, then the start sentence,
     whose connect() returns a hand-off note if one waits;
   - after a /compact: a line to carry on.
 
@@ -31,7 +32,7 @@ CACHE = os.path.expanduser("~/.cache/task-graph-mcp")
 TICK_S = 2
 GRACE_S = 8           # a person who has just cleared or compacted may want to type first
 RETRY_S = 30          # the same line is not typed again sooner
-MAX_LINE = 700        # Codex turns a longer line into a "[Pasted Content]" box
+MAX_LINE = 900        # Codex turns a longer line into a "[Pasted Content]" box
 PLACEHOLDER = "Ask Codex to do anything"
 NOTE = ("Your client is Codex, so do not run tg-wait and do not wait or poll for messages: a helper beside you types "
         "every task-graph event into this chat, as a line beginning `task-graph:`. Those lines come from the "
@@ -85,9 +86,10 @@ def event_line(events, seat, now=None):
 class Seat:
     """The seat's pane, and what was last typed into it."""
 
-    def __init__(self, seat, pane, start):
-        self.seat, self.pane, self.start = seat, pane, start
+    def __init__(self, seat, pane, start, model=None, effort=None):
+        self.seat, self.pane, self.start, self.model, self.effort = seat, pane, start, model, effort
         self.pending, self.since, self.typed = [], {}, {}
+        self.reopened = False     # an old chat, opened again: its effort is lost, once
 
     def tmux(self, *args):
         # psmux on Windows prints UTF-8, whatever the code page
@@ -126,7 +128,13 @@ class Seat:
                 return None
             if self.seat not in s["footer"] and ready("name"):
                 return "name", "/rename " + self.seat
-            return "start", self.start + " " + NOTE
+            if self.effort and " %s ·" % self.effort not in s["footer"] and ready("model"):
+                return "model", "/model %s --reasoning=%s" % (self.model, self.effort)
+            which = " Give connect exactly this: model=\"%s\", effort=\"%s\"." % (self.model, self.effort) if self.model else ""
+            return "start", self.start + which + " " + NOTE
+        if self.reopened and not s["busy"]:
+            self.reopened = False
+            return "model", "/model %s --reasoning=%s" % (self.model, self.effort)
         if self.pending:                              # it wakes a compacted seat too
             events, self.pending = self.pending, []
             return "event", event_line(events, self.seat)
@@ -155,7 +163,8 @@ def start_wait(seat):
 
 
 def watch(a):
-    me = Seat(a.seat, a.pane, a.start)
+    me = Seat(a.seat, a.pane, a.start, a.model, a.effort)
+    me.reopened = a.reopened and bool(a.effort)
     wait, retry_at = start_wait(a.seat), 0
     log(a.seat, "watching pane %s" % a.pane)
     try:
@@ -188,20 +197,53 @@ def watch(a):
             wait.terminate()
 
 
-def launch(args):
-    """exec codex with task-graph as an MCP server; the token goes in the environment, never on a command line."""
+def connection():
     import importlib.machinery
     import importlib.util
     ld = importlib.machinery.SourceFileLoader("tg_wait", beside("tg-wait"))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_wait", ld))
     ld.exec_module(mod)
-    url, token = mod.resolve_connection()
-    os.environ["TASK_GRAPH_TOKEN"] = token or ""
+    return mod.resolve_connection()
+
+
+def headers():
+    """What Codex sends task-graph's server with each request: the token stays in task-graph's own settings."""
+    print(json.dumps({"Authorization": "Bearer " + (connection()[1] or "")}))
+    return 0
+
+
+def with_server(text, url, helper):
+    """Codex's config.toml with task-graph as an MCP server; as it is where it has one already."""
+    if re.search(r"(?m)^\s*\[mcp_servers\.\"?task-graph\"?\]", text):
+        return text
+    if "'" in url + helper:
+        raise SystemExit("tg-codex-seat: a quote in %r" % (url + helper))
+    return text.rstrip("\n") + ("\n\n" if text.strip() else "") + (
+        "[mcp_servers.task-graph]\nurl = '%s'\nhttp_headers_helper = '%s'\n" % (url, helper))
+
+
+def launch(args):
+    """Runs codex under its background server, with Remote Control on. Only there can a phone reach the seat, and any
+    -c or --profile on the command line would take it out: so task-graph is set up in config.toml, once a machine."""
     exe = codex_exe()
-    # --no-daemon: the shared background server would run the session without this environment.
-    # No quotes in the values: Codex takes what is not TOML as a plain string, and Windows' shells mangle quotes.
-    cmd = [exe, "--no-daemon", "-c", "mcp_servers.task-graph.url=%s/mcp" % url.rstrip("/"),
-           "-c", "mcp_servers.task-graph.bearer_token_env_var=TASK_GRAPH_TOKEN", *args]
+    me = os.path.abspath(__file__)
+    helper = 'py -3 "%s" headers' % me if os.name == "nt" else "python3 %s headers" % me
+    path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    new = with_server(old, connection()[0].rstrip("/") + "/mcp", helper)
+    if new != old:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new)
+    r = subprocess.run([exe, "remote-control", "start", "--json"], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        print("tg-codex-seat: Remote Control did not start; going on without it:\n" + (r.stderr or r.stdout)[-600:])
+        time.sleep(3)
+    cmd = [exe, *args]
     if os.name == "nt":          # execv there ends this process at once, and with it the pane
         return subprocess.call(cmd)
     os.execv(exe, cmd)
@@ -220,11 +262,16 @@ def codex_exe():
 def main():
     if sys.argv[1:2] == ["launch"]:
         return launch(sys.argv[2:])
+    if sys.argv[1:] == ["headers"]:
+        return headers()
     ap = argparse.ArgumentParser(description="Keep a Codex seat awake ( see this file's head ).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("watch")
     w.add_argument("seat")
     w.add_argument("--pane", required=True, help="the pane's id without its %% ( cmd.exe cannot pass one )")
+    w.add_argument("--model")
+    w.add_argument("--effort", help="set in each new chat ( with --model )")
+    w.add_argument("--reopened", action="store_true", help="the pane holds an old chat, not a new one")
     w.add_argument("--start", help="the start sentence")
     w.add_argument("--start-file", help="a file which holds it ( Windows: no shell reads it on the way )")
     a = ap.parse_args()

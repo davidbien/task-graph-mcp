@@ -66,6 +66,23 @@ class Typing(unittest.TestCase):
         self.assertTrue(text.startswith("You are sol1-linux-alpha. ") and "do not run tg-wait" in text)
         self.assertLess(len(text), cs.MAX_LINE)
 
+    def test_the_effort_is_set_before_the_start_unless_it_stands(self):
+        s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")
+        kinds = lambda name: [self.at(s, screen("  Local  ^x b cycle", name=name), t) for t in (0, 9, 11)]
+        self.assertEqual(kinds(" · sol1-linux-alpha")[1:][0], ("model", "/model gpt-a --reasoning=high"))
+        s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "low")       # the screen says "GPT-6.2 Sol low ·"
+        kind, text = kinds(" · sol1-linux-alpha")[1]
+        self.assertEqual(kind, "start")
+        self.assertIn('model="gpt-a", effort="low"', text)              # left to itself a seat says "gpt-6"
+        self.assertLess(len(text), cs.MAX_LINE)
+
+    def test_a_reopened_chat_gets_its_effort_back_once(self):
+        s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")
+        s.reopened = True
+        self.assertIsNone(self.at(s, BUSY, 0))
+        self.assertEqual(self.at(s, IDLE, 2), ("model", "/model gpt-a --reasoning=high"))
+        self.assertIsNone(self.at(s, IDLE, 100))        # someone who changes it later is let be
+
     def test_a_name_that_never_shows_does_not_hold_up_the_start(self):
         s = seat()
         self.assertEqual([(self.at(s, FRESH, t) or [None])[0] for t in (0, 9, 11, 13)], [None, "name", "start", None])
@@ -109,6 +126,15 @@ class Typing(unittest.TestCase):
         self.assertIsNone(self.at(s, IDLE, 100))
 
 
+class Config(unittest.TestCase):
+    def test_the_server_is_added_once(self):
+        old = "[tui]\nx = true\n"
+        new = cs.with_server(old, "http://h:1/mcp", "python3 /t/tg-codex-seat headers")
+        self.assertEqual(new, old + "\n[mcp_servers.task-graph]\nurl = 'http://h:1/mcp'\n"
+                                    "http_headers_helper = 'python3 /t/tg-codex-seat headers'\n")
+        self.assertEqual(cs.with_server(new, "http://other", "x"), new)
+
+
 class StartSeat(unittest.TestCase):
     def test_dry_run_and_refusals(self):
         with tempfile.TemporaryDirectory() as home:
@@ -123,7 +149,8 @@ class StartSeat(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn('"pool": "codex", "model_kind": "gpt-a", "effort": "medium"', p.stdout)
             self.assertIn("tg-codex-seat launch -m gpt-a", p.stdout)
-            self.assertNotIn("/remote-control", p.stdout)
+            self.assertNotIn(" -c ", p.stdout.split("tg-codex-seat")[1])      # it would end Remote Control
+            self.assertIn("launch resume 01-ab -m gpt-a", run("gpt-a", "--chat", "01-ab").stdout)
             self.assertIn("codex has no model 'nope'", run("nope").stderr)
             self.assertIn("no effort 'max'", run("gpt-a", "--effort", "max").stderr)
             self.assertIn("py -3 %USERPROFILE%\\.local\\bin\\tg-codex-seat launch -m gpt-a", run("gpt-a", "--host", "winbox").stdout)

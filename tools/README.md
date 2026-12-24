@@ -161,7 +161,10 @@ a Codex seat can neither wait with `tg-wait` nor start itself after `/clear`. `t
 --effort E` therefore opens a second tmux window, `helper`, which runs `tg-codex-seat watch`. It runs `tg-wait <seat>`
 itself and types into the seat's window: each event, the start sentence in a new chat, a line to carry on after a
 compaction. It types only into an empty prompt, and ends with the seat. It reads Codex's screen ( 0.180.0 ), so a new
-Codex that draws it otherwise can stop it: its log is `~/.cache/task-graph-mcp/codex-seat-<seat>.log`. On a
+Codex that draws it otherwise can stop it: its log is `~/.cache/task-graph-mcp/codex-seat-<seat>.log`. The seat
+runs under Codex's background server with Remote Control on ( no `-c` or `--profile`: either takes it out ), so
+`tg-codex-seat launch` writes task-graph into `~/.codex/config.toml` once a machine, its token fetched by
+`tg-codex-seat headers`. `tg-start-seat ... --chat <id>` opens an existing chat as the seat. On a
 `--host` Windows machine `tg-start-seat` copies it there, with `tg-wait`. Tests: `python3 tools/test_tg_codex_seat.py`.
 
 ## tg-start-seat
