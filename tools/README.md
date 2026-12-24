@@ -9,6 +9,7 @@ clients this project is built for: **Claude Code** and **Gemini in Antigravity**
 | `tg-wait.cmd` | Windows launcher for `tg-wait` ( runs it with `py -3`, else `python` ). |
 | `tg-cpus` | Runs one heavy command on processors reserved through the server, and gives them back when it ends, however it ends: `tg-cpus run --min 8 --max 16 -- ninja -j {n}`; `tg-cpus list`. `tg-cpus --help` has the rest. |
 | `tg-session-start` | Claude Code `SessionStart` hook: after `/clear`, a restart or a resume it gives the seat its hand-off note ( `handoff_self` ) and starts its first turn. |
+| `tg-agy-compact` | Antigravity ( `agy` ) `Stop` hook: a Gemini session left idle by a typed `/compact` carries on by itself. |
 | `tg-overlay` | Registers a project's overlays ( `<root>/task-graph-mcp/overlay-<name>.yaml`, committed in its repo ) with the server, as a coordinator seat. |
 | `tg-start-seat` | Starts a seat in a tmux session, turns Remote Control on, and tells task-graph the seat's tree ( `bind_worktree` ) and link ( `set_remote_url` ). |
 
@@ -22,8 +23,8 @@ load `tg-wait` from beside themselves, or from `PATH` ).
 
 ```sh
 mkdir -p ~/.local/bin
-cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-overlay tools/tg-start-seat ~/.local/bin/
-chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-overlay ~/.local/bin/tg-start-seat
+cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-agy-compact tools/tg-overlay tools/tg-start-seat ~/.local/bin/
+chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-agy-compact ~/.local/bin/tg-overlay ~/.local/bin/tg-start-seat
 ```
 
 Windows: copy `tg-wait` and `tg-wait.cmd` to a folder on `PATH` ( e.g. `%USERPROFILE%\.local\bin` ) and run
@@ -123,6 +124,18 @@ Add to `~/.claude/settings.json`:
 
 If the hook's shell does not have the install folder on `PATH`, give the full path ( `~/.local/bin/tg-session-start`
 ). Windows: `"command": "py -3 %USERPROFILE%\\.local\\bin\\tg-session-start"` ( and `... --rewake` ).
+
+## tg-agy-compact ( Antigravity hook )
+
+`agy` starts no turn after a typed `/compact`: the session sits at its prompt. This `Stop` hook sees the compaction's
+own end and answers "continue" with word to carry on and check `tg-wait`; at every other end it answers `{}`. It
+needs no server and no seat name. Add to `~/.gemini/config/hooks.json`, for every session of the machine:
+
+```json
+{ "tg-compact": { "Stop": [ { "type": "command", "command": "python3 ~/.local/bin/tg-agy-compact", "timeout": 10 } ] } }
+```
+
+Windows: `"command": "py -3 C:\\path\\to\\tg-agy-compact"`.
 
 ## tg-overlay
 

@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""tg-agy-compact: Antigravity ( agy ) Stop hook: a session left idle by a typed /compact is told to carry on.
+
+agy ends its turn after a /compact and starts no other: a Gemini seat then sits at its prompt with its work half
+done. Its Stop hook fires at that end, with lastUserInput "/compact" and terminationReason "TERMINAL_CUSTOM_HOOK";
+answering "continue" starts the next turn. Every other end of a turn is let be: the hook prints {}.
+
+Install ( ~/.gemini/config/hooks.json; tools/README.md has the Windows form ):
+  { "tg-compact": { "Stop": [ { "type": "command", "command": "python3 ~/.local/bin/tg-agy-compact", "timeout": 10 } ] } }
+Standard library only ( Python 3.8+, Linux, macOS, Windows ).
+"""
+import json
+import sys
+
+WAKE = ("Your context was just compacted by the user's /compact, and nothing else will start you. Carry on from the "
+        "summary with what you were doing. If you are a task-graph seat, check first that your tg-wait still runs in "
+        "the background, and arm it only if it does not. If nothing was left to do, say so in one line and stop.")
+
+
+def answer(event):
+    typed = (event.get("lastUserInput") or "").strip().split(None, 1)[:1] == ["/compact"]
+    # lastUserInput stays "/compact" for turns a background task starts later: only the reason tells the compaction's
+    #  own end. continuationActive: this hook's own turn.
+    if typed and event.get("terminationReason") == "TERMINAL_CUSTOM_HOOK" and not event.get("continuationActive"):
+        return {"decision": "continue", "reason": WAKE}
+    return {}
+
+
+def main():
+    try:
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        out = answer(event if isinstance(event, dict) else {})
+    except ValueError:
+        out = {}
+    print(json.dumps(out))   # agy reads stdout strictly: always one JSON object, nothing else
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
