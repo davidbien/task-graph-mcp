@@ -121,6 +121,9 @@
 
     <script>
     const WINDOWS = [["five_hour", "5-hour window"], ["weekly", "Weekly window"]];
+    // The pool's windows, then its weekly limits of one model alone ( weekly_fable ), which the poller only shows.
+    const windowsOf = keys => WINDOWS.concat([...new Set(keys)].filter(k => k.startsWith("weekly_")).sort()
+        .map(k => [k, "Weekly, " + k[7].toUpperCase() + k.slice(8).replace(/_/g, " ") + " only"]));
     const RATE_SPAN_S = 30 * 60;      // burn rate: the drop over the last 30 minutes ...
     const RATE_MIN_S = 10 * 60;       // ... once at least 10 minutes of readings are in hand
     const GAP_S = 20 * 60;            // no line across a 20-minute hole in the readings
@@ -243,10 +246,10 @@
         // Summary table: also the table view of the charts below.
         const rows = [];
         for (const pool of names) {
-            for (const [w, wname] of WINDOWS) {
+            for (const [w, wname] of windowsOf(Object.keys(pools[pool] || {}))) {
                 const ws = (pools[pool] || {})[w];
                 if (!ws) continue;
-                const st = ws.state || (pools[pool] || {}).state || "";
+                const st = ws.state || (w.startsWith("weekly_") ? "" : (pools[pool] || {}).state) || "";
                 rows.push(`<tr><td>${esc(pool)}</td><td>${esc(wname)}</td>
                     <td class="num">${ws.remaining_pct != null ? ws.remaining_pct.toFixed(2) + "%" : "-"}</td>
                     <td class="num">${ws.rate_pct_per_hour != null ? ws.rate_pct_per_hour.toFixed(2) + " %/h" : "-"}</td>
@@ -271,7 +274,8 @@
                 <div class="reason">${esc(p.reason || "")}</div></summary>`;
             card.addEventListener("toggle", remember);
             let any = false;
-            for (const [w, wname] of WINDOWS) {
+            for (const [w, wname] of windowsOf(Object.keys(data.series || {}).filter(k => k.startsWith(pool + "/"))
+                .map(k => k.slice(pool.length + 1)))) {
                 const pts = (data.series || {})[pool + "/" + w];
                 if (!pts || !pts.length) continue;
                 any = true;

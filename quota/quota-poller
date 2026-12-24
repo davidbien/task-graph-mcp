@@ -280,7 +280,7 @@ def build_status(cfg, reports, readings, signals, overrides, previous, now, hist
         if ov:
             ov = dict(ov)
             ov["until"] = qc.parse_time(ov.get("until"))
-        pools[p] = qc.judge_pool(p, {w: best.get((p, w)) for w in qc.WINDOWS}, signals, ov, now,
+        pools[p] = qc.judge_pool(p, {w: r for (q, w), r in best.items() if q == p}, signals, ov, now,
                                  qc.pool_policy(policy, settings, p), history)
     prev_pools = (previous or {}).get("pools") or {}
     # Easing is counted against the last poll ( last.json, every poll ), not the last published status.
@@ -394,6 +394,11 @@ def status_md(status):
         L.append("| %s | **%s** | %s | %s | %s | %s | %s | %s |" % (
             p, s["state"], pct(s.get("five_hour")), f.get("resets_at_iso") or "-", pct(s.get("weekly")),
             w.get("resets_at_iso") or "-", burn, s["reason"]))
+    for p in qc.POOLS:
+        for k, w in sorted(status["pools"][p].items()):
+            if k.startswith(qc.MODEL_WEEK) and w:
+                L += ["", "%s, the week's limit of %s alone: **%s left**, resets %s." % (
+                    p, k[len(qc.MODEL_WEEK):], pct(w), w.get("resets_at_iso") or "-")]
     L += ["", "## Directives", ""]
     if not status["directives"]:
         L.append("None: every pool may be used.")
@@ -483,6 +488,35 @@ def config_of(args):
     return sdir, load_config(qc.config_path(args.config, sdir), required=bool(given))
 
 
+def claude_usage(cfg, sdir, runner=None, now=None):
+    """The Claude pool's readings from Claude Code's own `/usage` on this machine, which alone names the week's limit
+    of one model ( Fable ). No model is asked: it costs no tokens. Run when the last is older than
+    claude_refresh_minutes ( 0, the default: never ); between, and when it fails, the last readings."""
+    minutes = cfg.get("claude_refresh_minutes", 0)
+    if not minutes or os.name == "nt":
+        return []
+    now = now or qc.now_s()
+    path = os.path.join(sdir, "claude-usage.json")
+    kept = qc.load_json(path, {}) or {}
+    if now - (kept.get("tried_at") or 0) >= minutes * 60:
+        kept["tried_at"] = now
+        folder = os.path.join(sdir, qc.PROBE_DIR_NAME)
+        os.makedirs(folder, exist_ok=True)
+        try:
+            r = (runner or subprocess.run)(
+                ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "/usage"],
+                cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+            got = qc.usage_readings(r.stdout, qc.short_host(), now)
+            if got:
+                kept["readings"] = got
+            else:
+                log("claude /usage gave no limits ( rc %s ): %s" % (r.returncode, (r.stdout + r.stderr).strip()[-200:]))
+        except (OSError, subprocess.SubprocessError) as e:
+            log("claude /usage: %s" % e)
+        qc.write_atomic(path, json.dumps(kept) + "\n")
+    return kept.get("readings") or []
+
+
 def refresh_claude(cfg, reports, readings, sdir):
     """A fresh Claude reading from this machine ( quota-claude-reading ) when the newest is older than
     claude_refresh_minutes ( 0, the default: never ) and some Claude agent is running anywhere; [] otherwise.
@@ -541,6 +575,7 @@ def poll(args):
         readings += rs
         signals += ss
     if write:
+        readings += claude_usage(cfg, sdir)
         readings += refresh_claude(cfg, reports, readings, sdir)
     last_path = os.path.join(sdir, "last.json")
     prev_poll = qc.load_json(last_path)

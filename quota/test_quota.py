@@ -76,6 +76,52 @@ class Parsers(unittest.TestCase):
         self.assertIn("end", s)
 
 
+class ClaudeUsage(unittest.TestCase):
+    NOW = 1798085800    # 2026-12-24 04:16 UTC, 23 Dec 21:16 in Boise
+    TEXT = ("You are currently using your subscription to power your Claude Code usage\n\n"
+            "Current session: 12% used \u00b7 resets 9:30pm (America/Boise)\n"
+            "Current week (all models): 49% used \u00b7 day 3 of 7 \u00b7 resets Dec 28, 9am (America/Boise)\n"
+            "Current week (Fable): 67% used \u00b7 resets Dec 28, 9am (America/Boise)\n\nLast 24h\n  98%  Review\n")
+
+    def test_reads_each_limit_with_its_reset(self):
+        got = {r["window"]: (r["remaining_pct"], r["resets_at"]) for r in qc.usage_readings(self.TEXT, "h", self.NOW)}
+        self.assertEqual(got, {"five_hour": (88.0, 1798086600), "weekly": (51.0, 1798473600),
+                               "weekly_fable": (33.0, 1798473600)})
+
+    def test_a_reset_past_the_new_year_or_unreadable(self):
+        self.assertEqual(qc.iso(qc.usage_reset("Jan 2, 9am (America/Boise)", self.NOW)), "2027-01-02T16:00:00Z")
+        self.assertIsNone(qc.usage_reset("soon", self.NOW))
+        self.assertIsNone(qc.usage_reset("Dec 28, 9am (Nowhere/Land)", self.NOW))
+
+    def test_an_empty_fable_limit_is_shown_and_does_not_stop_the_pool(self):
+        rs = qc.usage_readings(self.TEXT.replace("67%", "100%"), "h", self.NOW)
+        st = poller.build_status({}, [], rs, [], {}, None, self.NOW)
+        self.assertEqual(st["pools"]["claude"]["weekly_fable"]["remaining_pct"], 0.0)
+        self.assertEqual(st["pools"]["claude"]["state"], "OK")
+        self.assertEqual(st["directives"], [])
+        self.assertIn("limit of fable alone: **0.00% left**", poller.status_md(st))
+
+    def test_runs_when_due_and_keeps_the_last_when_it_fails(self):
+        calls = []
+
+        def ok(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, self.TEXT, "")
+
+        def bad(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "not signed in")
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"claude_refresh_minutes": 10}
+            self.assertEqual(poller.claude_usage({}, d, ok, self.NOW), [])
+            first = poller.claude_usage(cfg, d, ok, self.NOW)
+            self.assertEqual(len(first), 3)
+            self.assertEqual(poller.claude_usage(cfg, d, ok, self.NOW + 120), first)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(poller.claude_usage(cfg, d, bad, self.NOW + 700), first)
+            self.assertEqual(len(calls), 2)
+
+
 class Policy(unittest.TestCase):
     def test_shown_rates(self):
         # 32% left, 6%/h over the last hour, 3%/h over the three before it, the reset in 10h: the hour's rate empties

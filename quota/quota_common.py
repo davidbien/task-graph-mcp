@@ -8,12 +8,15 @@ import datetime
 import fnmatch
 import json
 import os
+import re
 import socket
 import time
 
 # Exactly two vendors, by design: Claude ( Claude Code ) and Gemini ( Antigravity, whose one account has two pools ).
 POOLS = ("claude", "antigravity_claude_gpt", "antigravity_gemini")
 WINDOWS = ("five_hour", "weekly")
+# A pool's weekly limit of one model ( `weekly_fable` ): shown, never judged - it stops that model, not the pool.
+MODEL_WEEK = "weekly_"
 WINDOW_SECONDS = {"five_hour": 5 * 3600, "weekly": 7 * 86400}
 
 # Worst first. STALE and UNKNOWN are "we do not know": never treated as healthy, never a reason to stop.
@@ -245,6 +248,50 @@ def claude_readings(quota_now, host):
     return out
 
 
+USAGE_LINE = re.compile(r"^Current (session|week)(?: \(([^)]*)\))?: *([0-9.]+)% used(?:.*?resets ([^\n]*))?", re.M)
+USAGE_RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:,| at) *)?(\d{1,2})(?::(\d\d))? *([ap]m) *\(([^)]+)\)", re.I)
+
+
+def usage_reset(text, now):
+    """Epoch seconds of `/usage`'s "Dec 28, 9am ( zone )" or "9:30pm ( zone )": the first such time after now."""
+    m = USAGE_RESET.search(text or "")
+    if not m:
+        return None
+    try:
+        import zoneinfo
+        tz = zoneinfo.ZoneInfo(m.group(6).strip())
+        here = datetime.datetime.fromtimestamp(now, tz)
+        t = here.replace(hour=int(m.group(3)) % 12 + (12 if m.group(5).lower() == "pm" else 0),
+                         minute=int(m.group(4) or 0), second=0, microsecond=0)
+        if m.group(1):
+            t = t.replace(month=MONTHS.index(m.group(1).lower()) + 1, day=int(m.group(2)))
+            if t < here - datetime.timedelta(days=1):
+                t = t.replace(year=t.year + 1)
+        elif t < here:
+            t += datetime.timedelta(days=1)
+        return int(t.timestamp())
+    except (ImportError, ValueError, KeyError):   # an unknown zone ( ZoneInfoNotFoundError is a KeyError ) or day
+        return None
+
+
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def usage_readings(text, host, now):
+    """Readings of the Claude pool from the text of Claude Code's `/usage`. A week of one model ( "Current week
+    (Fable)" ) is the window `weekly_fable`: Claude Code gives it nowhere else, its status line not either."""
+    out = []
+    for kind, scope, used, resets in USAGE_LINE.findall(text or ""):
+        if kind == "session":
+            window = "five_hour"
+        elif scope.lower() in ("", "all models"):
+            window = "weekly"
+        else:
+            window = MODEL_WEEK + re.sub(r"[^a-z0-9]+", "_", scope.lower()).strip("_")
+        out.append(reading("claude", window, 100.0 - float(used), usage_reset(resets, now), now, host, "usage"))
+    return out
+
+
 def agy_pool_of(group_name, bucket_id):
     b = (bucket_id or "").lower()
     g = (group_name or "").lower()
@@ -358,7 +405,7 @@ def burn_rate(r, history, now, policy):
         # steps 30 min apart read 2%/h while 3%/h was spent ).
         return max(found, key=lambda f: f[0])
     if r.get("resets_at"):
-        length = WINDOW_SECONDS[r["window"]]
+        length = WINDOW_SECONDS.get(r["window"], WINDOW_SECONDS["weekly"])
         elapsed = now - (r["resets_at"] - length)
         if policy["rate_min_elapsed_minutes"] * 60 <= elapsed < length:
             return (100.0 - r["remaining_pct"]) / (elapsed / 3600.0), "the window's average"
@@ -462,6 +509,15 @@ def judge_pool(pool, windows, signals, override, now, policy, history=None):
             "reading_age_s": max(0, now - (r["observed_at"] or 0))}
         if r is not None:
             out[w].update(judged[w][2])
+    for w, r in sorted(windows.items()):
+        if w.startswith(MODEL_WEEK) and r and not (r.get("resets_at") and r["resets_at"] <= now):
+            rate, basis = burn_rate(r, history, now, policy)
+            out[w] = {"remaining_pct": r["remaining_pct"], "resets_at": r.get("resets_at"),
+                      "resets_at_iso": iso(r.get("resets_at")), "host": r["host"],
+                      "reading_age_s": max(0, now - (r["observed_at"] or 0)),
+                      "rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis}
+            if rate and r["remaining_pct"] / rate <= 24 * 365:
+                out[w]["empties_at"] = now + int(r["remaining_pct"] / rate * 3600)
     return out
 
 

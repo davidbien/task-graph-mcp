@@ -74,7 +74,9 @@ another pool in the same trees, as gradually as they choose.
    On Windows: `"command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\path\\to\\task-graph-mcp\\quota\\quota-statusline.ps1"`.
    It draws one line ( model, folder, % left of each window, context used, the pool's state when not OK ) and
    writes `~/.claude/quota-now.json`. Only the terminal app runs a status line, not the VS Code extension: where
-   every session is in VS Code, set `claude_refresh_minutes` ( below ).
+   every session is in VS Code, set `claude_refresh_minutes` ( below ). That also reads Claude Code's `/usage`, the one
+   place that gives **the week's limit of one model** ( Fable ): the window `weekly_fable`, shown on the Quota page and
+   in `status.md`, never judged - an empty Fable limit stops Fable, not the pool.
 3. **The hook** ( optional; leave it out where workers run Claude sessions ): tells a Claude session when its pool
    is not OK, once, then again only on a change or after 20 minutes. It reads the poller's status directly, so it
    bypasses the coordinators: it suits a machine where the only Claude session is the one the owner works in.
@@ -139,7 +141,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `expected_model` | none | the model family every Claude session should run ( `"opus"` ); others are flagged. None flags nothing |
 | `models_allowed` | | `{ family: [ "machine/seat" fnmatch patterns ] }` allowed another family |
 | `policy` | see `quota_common.DEFAULT_POLICY` | the minutes and floors of the states table |
-| `claude_refresh_minutes` | `0` ( never ) | when the newest Claude reading is older than this and a `claude` process runs, take a fresh one with `quota-claude-reading`: one Haiku turn of the terminal app in a folder of its own, without your settings or hooks |
+| `claude_refresh_minutes` | `0` ( never ) | how often Claude Code's `/usage` is read ( no model asked, no tokens ). If that fails and the newest Claude reading is older than this while a `claude` process runs, take a fresh one with `quota-claude-reading`: one Haiku turn of the terminal app in a folder of its own, without your settings or hooks |
 | `sessions_active_minutes` | `30` | a session with a reply this recent is listed |
 | `commit_on_move_pts`, `heartbeat_hours` | `10`, `12` | with `--git-repo`: a reading moving this much commits; a commit at least this often |
 | `ntfy_topic`, `ntfy_server` | none, `https://ntfy.sh` | a phone notification when a pool winds down, stands down or comes back from a stand-down |
@@ -158,6 +160,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `override.json` | you, by hand: `{ "<pool>" or "*": { "state", "until"?, "reason"? } }` | each poll; the Settings page's override wins |
 | `config.json` | you | each poll, the hook |
 | `quota-alerts.json` | with `ntfy_topic`: the last known state of each pool | the alerts |
+| `claude-usage.json` | with `claude_refresh_minutes`: the last readings from `/usage` | the poller, between readings |
 | `quota-poller-claude-probe/` | with `claude_refresh_minutes`: the Claude probe's folder | |
 
 `status.json` ( schema 1 ): `pools` ( each its `state`, `reason`, `until`, `forced`, and its `five_hour` and
