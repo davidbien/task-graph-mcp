@@ -23,7 +23,9 @@ import base64
 import concurrent.futures
 import json
 import os
+import shutil
 import subprocess
+import threading
 import sys
 import time
 
@@ -52,7 +54,7 @@ else
   env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY "$A" usage --json 2>&1
 fi
 echo @@agents
-ps -axo pid=,comm= 2>/dev/null | awk '{ n = split($2, a, "/"); c = a[n]; if (c == "claude" || c == "agy" || c == "antigravity" || c == "Antigravity") print $1, c }'
+ps -axo pid=,comm= 2>/dev/null | awk '{ n = split($2, a, "/"); c = a[n]; if (c == "claude" || c == "codex" || c == "agy" || c == "antigravity" || c == "Antigravity") print $1, c }'
 @@SESSIONS@@
 echo @@end
 '''
@@ -71,7 +73,7 @@ if (Test-Path $a) {
   Remove-Item Env:SSH_CONNECTION, Env:SSH_CLIENT, Env:SSH_TTY
   (& $a usage --json 2>&1 | Out-String)
 } else { 'NO_AGY' }
-'@@agents'; Get-Process claude, agy, antigravity | ForEach-Object { "$($_.Id) $($_.ProcessName)" }
+'@@agents'; Get-Process claude, codex, agy, antigravity | ForEach-Object { "$($_.Id) $($_.ProcessName)" }
 @@SESSIONS@@
 '@@end'
 '''
@@ -376,7 +378,7 @@ def pct(w):
 
 
 def summary(status):
-    short = {"claude": "claude", "antigravity_claude_gpt": "agy-claude/gpt", "antigravity_gemini": "agy-gemini"}
+    short = {"claude": "claude", "codex": "codex", "antigravity_claude_gpt": "agy-claude/gpt", "antigravity_gemini": "agy-gemini"}
     return "; ".join("%s %s (5h %s, wk %s)" % (short[p], status["pools"][p]["state"], pct(status["pools"][p]["five_hour"]),
                                                pct(status["pools"][p]["weekly"])) for p in qc.POOLS)
 
@@ -517,6 +519,60 @@ def claude_usage(cfg, sdir, runner=None, now=None):
     return kept.get("readings") or []
 
 
+def codex_rate_limits(exe, timeout=20):
+    """What Codex's own server says of the account's limits: the result of `account/rateLimits/read`. No tokens."""
+    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True, encoding="utf-8", errors="replace")
+    stop = threading.Timer(timeout, p.kill)
+    stop.start()
+    try:
+        def send(m):
+            p.stdin.write(json.dumps(m) + "\n")
+            p.stdin.flush()
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quota-poller", "version": "1"}}})
+        for line in p.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("id") == 1:
+                send({"method": "initialized"})
+                send({"id": 2, "method": "account/rateLimits/read"})
+            elif m.get("id") == 2:
+                if m.get("error"):
+                    raise ValueError(str(m["error"].get("message") or m["error"])[:300])
+                return m.get("result") or {}
+        raise ValueError("no answer in %d s" % timeout)
+    finally:
+        stop.cancel()
+        p.kill()
+        p.wait()
+
+
+def codex_usage(cfg, sdir, reader=None, now=None):
+    """The Codex pool's readings, from this machine's Codex: read when the last is older than codex_refresh_minutes
+    ( default 1, so every poll; 0: never ); when it fails, the last readings, which go stale. Nothing without Codex."""
+    minutes = cfg.get("codex_refresh_minutes", 1)
+    exe = shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+    if not minutes or not (reader or os.path.isfile(exe)):
+        return []
+    now = now or qc.now_s()
+    path = os.path.join(sdir, "codex-usage.json")
+    kept = qc.load_json(path, {}) or {}
+    if now - (kept.get("tried_at") or 0) >= minutes * 60:
+        kept["tried_at"] = now
+        try:
+            got = qc.codex_readings((reader or codex_rate_limits)(exe), qc.short_host(), now)
+            if got:
+                kept["readings"] = got
+            else:
+                log("codex gave no limits")
+        except (OSError, ValueError) as e:
+            log("codex limits: %s" % e)
+        qc.write_atomic(path, json.dumps(kept) + "\n")
+    return kept.get("readings") or []
+
+
 def refresh_claude(cfg, reports, readings, sdir):
     """A fresh Claude reading from this machine ( quota-claude-reading ) when the newest is older than
     claude_refresh_minutes ( 0, the default: never ) and some Claude agent is running anywhere; [] otherwise.
@@ -576,6 +632,7 @@ def poll(args):
         signals += ss
     if write:
         readings += claude_usage(cfg, sdir)
+        readings += codex_usage(cfg, sdir)
         readings += refresh_claude(cfg, reports, readings, sdir)
     last_path = os.path.join(sdir, "last.json")
     prev_poll = qc.load_json(last_path)

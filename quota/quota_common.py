@@ -12,8 +12,8 @@ import re
 import socket
 import time
 
-# Exactly two vendors, by design: Claude ( Claude Code ) and Gemini ( Antigravity, whose one account has two pools ).
-POOLS = ("claude", "antigravity_claude_gpt", "antigravity_gemini")
+# Claude ( Claude Code ), OpenAI ( Codex CLI, David 2026-12-24 ) and Gemini ( Antigravity, whose one account has two pools ).
+POOLS = ("claude", "codex", "antigravity_claude_gpt", "antigravity_gemini")
 WINDOWS = ("five_hour", "weekly")
 # A pool's weekly limit of one model ( `weekly_fable` ): shown, never judged - it stops that model, not the pool.
 MODEL_WEEK = "weekly_"
@@ -292,6 +292,25 @@ def usage_readings(text, host, now):
     return out
 
 
+def codex_readings(result, host, now):
+    """The answer of Codex's own server to `account/rateLimits/read` -> readings. A window is known by its length, as a
+    plan may have the week alone; a limit beside the account's own ( one model's ) is shown as a weekly_<name>."""
+    out = []
+    limits = (result or {}).get("rateLimitsByLimitId") or {"codex": (result or {}).get("rateLimits") or {}}
+    for lid, lim in sorted(limits.items()):
+        for w in (lim.get("primary"), lim.get("secondary")):
+            if not w or w.get("usedPercent") is None:
+                continue
+            window = "weekly" if (w.get("windowDurationMins") or 0) >= 1440 else "five_hour"
+            if lid != "codex":
+                if window != "weekly":
+                    continue
+                window = MODEL_WEEK + re.sub(r"[^a-z0-9]+", "_", (lim.get("limitName") or lid).lower()).strip("_")
+            out.append(reading("codex", window, max(0.0, 100.0 - float(w["usedPercent"])), w.get("resetsAt"), now, host,
+                               "codex app-server"))
+    return out
+
+
 def agy_pool_of(group_name, bucket_id):
     b = (bucket_id or "").lower()
     g = (group_name or "").lower()
@@ -549,7 +568,9 @@ def directives(pools, previous_pools, now, policy, settings=None, workers=None):
     does not move by itself: the coordinators stand a pool's seats down and start seats on another in the same trees."""
     out = []
     for p in POOLS:
-        st = pools[p]
+        st = pools.get(p)
+        if st is None:
+            continue
         prev = (previous_pools or {}).get(p) or {}
         reserve = pool_policy(policy, settings, p).get("worker_reserve_pct")
         left = least_left(st)
@@ -756,6 +777,42 @@ for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigrav
                                  "last_s": int(last), "cwd": cwd, "id": cid[:8],
                                  "context": ctx if isinstance(ctx, int) else None,
                                  "context_limit": lim if isinstance(lim, int) else None}))
+
+# Codex ( OpenAI's CLI ): ~/.codex/state_<n>.sqlite names each chat and its transcript, whose "token_count" lines hold
+#  the context: what the last request read and wrote, and the model's window.
+for f in sorted(glob.glob(os.path.join(os.path.expanduser("~"), ".codex", "state_*.sqlite")), key=os.path.getmtime)[-1:]:
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % f.replace("\\", "/"), uri=True)
+        rows = c.execute("select id, rollout_path, name, cwd, model, reasoning_effort from threads where archived = 0"
+                         " and coalesce(thread_source, 'user') = 'user' order by updated_at desc limit 80").fetchall()
+    except Exception:
+        continue
+    for tid, path, name, cwd, model, effort in rows:
+        try:
+            mt = os.path.getmtime(path)
+            if now - mt > MINUTES * 60 or not model:
+                continue
+            with open(path, "rb") as fh:
+                fh.seek(max(0, os.path.getsize(path) - (1 << 20)))
+                tail = fh.read().decode("utf-8", "replace").splitlines()
+        except (OSError, TypeError):
+            continue
+        ctx = lim = turn = None
+        for l in reversed(tail):
+            try:
+                if ctx is None and '"token_count"' in l:
+                    i = json.loads(l)["payload"].get("info") or {}
+                    ctx, lim = (i.get("last_token_usage") or {}).get("total_tokens"), i.get("model_context_window")
+                elif turn is None and '"turn_context"' in l:
+                    turn = json.loads(l)["payload"]
+            except Exception:
+                continue
+            if ctx is not None and turn is not None:
+                break
+        turn = turn or {}
+        print("S " + json.dumps({"tool": "codex", "name": name or os.path.basename((cwd or "").replace("\\", "/")) or tid[:8],
+                                 "model": turn.get("model") or model, "effort": turn.get("effort") or effort,
+                                 "last_s": int(mt), "cwd": cwd, "id": tid[-8:], "context": ctx, "context_limit": lim}))
 '''
 
 
@@ -824,7 +881,7 @@ def model_short(model):
 def model_flag(session, allowed, expected=None):
     """Why a Claude session's model is not the one expected, or None. expected: the model family every Claude
     session should run ( "opus" ); None flags nothing. allowed: { family: [ fnmatch patterns of "machine/name" ] }
-    which may run another family. Antigravity's sessions are never flagged."""
+    which may run another family. Antigravity's and Codex's sessions are never flagged."""
     if not expected:
         return None
     if (session.get("tool") or "claude") != "claude":
@@ -844,7 +901,7 @@ def model_flag(session, allowed, expected=None):
 #  them ), and may be told the effort and model each seat should run. Seats come from config.json's `seats`, and
 #  from the output of a seats command ( --seats-command ), which wins seat by seat.
 
-EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5, "ultra": 6}
 SEAT_ROLES = ("coordinator", "worker")
 
 
@@ -888,9 +945,9 @@ def effort_mismatch(running, wanted):
 
 
 def session_pool(session):
-    """The pool a session draws on: Claude Code's is claude; Antigravity's by its model."""
-    if session.get("tool") == "claude":
-        return "claude"
+    """The pool a session draws on: Claude Code's is claude, Codex's codex; Antigravity's by its model."""
+    if session.get("tool") in ("claude", "codex"):
+        return session["tool"]
     m = (session.get("model") or "").lower()
     if session.get("tool") == "agy":
         return "antigravity_gemini" if "gemini" in m else "antigravity_claude_gpt"

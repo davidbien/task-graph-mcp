@@ -9,15 +9,15 @@ deals work to worker seats, every seat waits on the server instead of polling, f
 bug database, quota is watched and spent rather than hoarded, and a web dashboard shows it all, on a desktop or a
 phone. See [Changes from upstream](#changes-from-upstream).
 
-**Supported clients: Claude Code and Antigravity ( Gemini ).** That pairing is the design: a Claude subscription and
-a Gemini subscription side by side, each used for what it is best at. The server itself speaks plain MCP; supporting
+**Supported clients: Claude Code, Antigravity ( Gemini ) and, for worker seats, Codex CLI ( OpenAI ).** That is the
+design: the subscriptions side by side, each used for what it is best at. The server itself speaks plain MCP; supporting
 another client would mostly mean a seat-starting script and its quota reading.
 
 ## How a team runs on it
 
 - **A coordinator** ( a Claude Code session ) writes the work as tasks, deals each to a seat, reads what comes back,
   and files what it finds as graded findings.
-- **Worker seats** ( Claude Code or Antigravity sessions, often in tmux ) each hold one task at a time, in their own
+- **Worker seats** ( Claude Code, Antigravity or Codex sessions, often in tmux ) each hold one task at a time, in their own
   clone, and report the commit and what they ran on the task.
 - **Every seat waits on the server** with `tools/tg-wait` in the background: a long poll that wakes it when a task is
   dealt to it, a notice arrives, or ( for a coordinator ) a seat of its project changes. No polling, no idle tokens.
@@ -38,7 +38,7 @@ another client would mostly mean a seat-starting script and its quota reading.
 | **Hand-offs** | `handoff_self`: a session leaves a note for its own next context; `tools/tg-session-start` gives it back after `/clear` ( a Claude Code SessionStart hook ) |
 | **Findings** | Any task can be graded as a finding: project, class ( release, soon, nit, later ), who it suits, effort, estimate, what it waits on; regraded, never deleted; `findings` is the chart; test gates for findings in testing |
 | **Seats and trees** | Canonical machine and project registries (`register_machine`, `list_machines`, `register_project`, `list_projects`); trees registered without a seat (`register_tree`, `retire_tree`) and queried with `list_worktrees(project=..., free=true)`; seats bound to worktrees (`bind_worktree`, `machine:/path`), one active lease per tree; model and effort per seat; a seat that is down is marked and not dealt to |
-| **Quota** | `quota/`: Claude and Antigravity pools, burn rate, wind-down / stand-down directives that reach the coordinators on their next call; each coordinator decides what its seats do, and no worker hears one |
+| **Quota** | `quota/`: Claude, Codex and Antigravity pools, burn rate, wind-down / stand-down directives that reach the coordinators on their next call; each coordinator decides what its seats do, and no worker hears one |
 | **Questions** | `ask`: a seat's question reaches its coordinator and the owner; a seat stuck on a question in its client's screen ( tmux ) is seen and reported |
 | **Remote Control** | Each seat's Remote Control link on the dashboard, so a session can be reached from a phone |
 | **Dashboard** | Team view by coordinator, a sortable Workers table ( task, project, coordinator, model, effort, workspace ), Tasks, Findings, Notices, Machines ( load, memory, free disk space, who holds the CPUs ), Quota, Settings; works on a phone |
@@ -86,7 +86,7 @@ over a private network you trust ( a tailnet ), never the open internet.
 
 | Part | Needs | Without it |
 |---|---|---|
-| Quota page and directives | `quota/` running, with Claude Code's status line hook and/or `agy` | the Quota page is empty; no wind-down orders |
+| Quota page and directives | `quota/` running, with Claude Code's status line hook, `codex` and/or `agy` | the Quota page is empty; no wind-down orders |
 | Remote Control links | Claude Code or agy with Remote Control on | names are plain text |
 | Questions seen on screen | seats in tmux on the server's machine | `ask` still works |
 | A Codex seat's screen, and typing to it, from the dashboard | the seat in tmux on the server's machine, started by `tools/tg-start-seat` | its name is plain text |
@@ -585,7 +585,7 @@ Worker B: mark_file("worker-b", "src/main.rs", "adding tests")
 ## Architecture
 
 ```
- coordinator ( Claude Code )     worker seats ( Claude Code, Antigravity )      quota poller   dashboard ( browser, phone )
+ coordinator ( Claude Code )     worker seats ( Claude Code, Antigravity, Codex )   quota poller   dashboard ( browser, phone )
           |  /mcp                        |  /mcp/worker or /mcp                      | /api           | :31994
           +------------------------------+-------------------------------------------+----------------+
                                          |

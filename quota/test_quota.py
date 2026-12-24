@@ -336,6 +336,56 @@ class Sessions(unittest.TestCase):
             self.assertEqual({s["name"]: s["context"] for s in qc.parse_sessions(out, "m")},
                              {name: want for name, (_, want) in cases.items()})
 
+    def test_the_reader_reads_codex_chats(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(home + "/.codex")
+            c = sqlite3.connect(home + "/.codex/state_5.sqlite")
+            c.execute("create table threads ( id, rollout_path, name, cwd, model, reasoning_effort, archived, thread_source,"
+                      " updated_at )")
+            count = lambda n: {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": n}, "model_context_window": 258400}}}
+            turn = {"type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}}
+            for i, (name, lines, arch, src) in enumerate((
+                    ("astra1-x", [turn, count(100), count(88933)], 0, "user"), (None, [], 0, "user"),
+                    ("gone", [turn], 1, "user"), ("sub", [turn], 0, "subagent"))):
+                p = "%s/r%d.jsonl" % (home, i)
+                with open(p, "w") as f:
+                    f.write("".join(json.dumps(x) + "\n" for x in lines))
+                c.execute("insert into threads values ( ?, ?, ?, '/dv/tree', 'gpt-a', 'low', ?, ?, ? )",
+                          ("id%d" % i, p, name, arch, src, i))
+            c.commit()
+            c.close()
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True,
+                                 env=dict(os.environ, HOME=home, USERPROFILE=home),
+                                 stdout=subprocess.PIPE, universal_newlines=True).stdout
+            got = {s["name"]: (s["tool"], s["model"], s["effort"], s["context"], s["context_limit"])
+                   for s in qc.parse_sessions(out, "m")}
+            self.assertEqual(got, {"astra1-x": ("codex", "gpt-6.3-astra", "high", 88933, 258400),
+                                   "tree": ("codex", "gpt-a", "low", None, None)})
+            self.assertEqual(qc.session_pool({"tool": "codex", "model": "gpt-a"}), "codex")
+
+    def test_codex_limits(self):
+        week = lambda used: {"usedPercent": used, "windowDurationMins": 10080, "resetsAt": NOW + 86400}
+        got = qc.codex_readings({"rateLimitsByLimitId": {
+            "codex": {"primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": NOW + 60}, "secondary": week(7)},
+            "codex_astra": {"limitName": "GPT-6.3 Astra", "primary": week(50), "secondary": None}}}, "h", NOW)
+        self.assertEqual({r["window"]: r["remaining_pct"] for r in got},
+                         {"five_hour": 60.0, "weekly": 93.0, "weekly_gpt_6_3_astra": 50.0})
+        self.assertEqual([r["window"] for r in qc.codex_readings({"rateLimits": {"primary": week(0)}}, "h", NOW)], ["weekly"])
+        self.assertEqual(qc.codex_readings({}, "h", NOW), [])
+
+    def test_codex_usage_keeps_the_last_reading_when_it_fails(self):
+        limits = {"rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": NOW + 86400}}}
+
+        def fails(exe):
+            raise ValueError("signed out")
+        with tempfile.TemporaryDirectory() as d:
+            first = poller.codex_usage({}, d, lambda exe: limits, NOW)
+            self.assertEqual(first[0]["remaining_pct"], 90.0)
+            self.assertEqual(poller.codex_usage({}, d, fails, NOW + 120), first)
+            self.assertEqual(poller.codex_usage({"codex_refresh_minutes": 0}, d, fails, NOW), [])
+
     def test_context_limit(self):
         opus = {"model": "claude-opus-5-5", "context": 854000}
         self.assertEqual(qc.context_limit(opus), 1000000)

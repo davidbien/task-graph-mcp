@@ -8,7 +8,12 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// `qc.POOLS`.
-pub const POOLS: [&str; 3] = ["claude", "antigravity_claude_gpt", "antigravity_gemini"];
+pub const POOLS: [&str; 4] = [
+    "claude",
+    "codex",
+    "antigravity_claude_gpt",
+    "antigravity_gemini",
+];
 /// The keys of `qc.SEVERITY`: the states an override may force.
 pub const SEVERITY: [&str; 5] = ["STAND_DOWN", "WIND_DOWN", "STALE", "UNKNOWN", "OK"];
 /// The numeric settings of a pool, in `clean_settings`' order.

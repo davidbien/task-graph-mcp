@@ -131,7 +131,7 @@
     </main>
 
     <script>
-    const LABELS = { claude: "Claude ( Claude Code )", antigravity_claude_gpt: "Antigravity: Claude and GPT",
+    const LABELS = { claude: "Claude ( Claude Code )", codex: "OpenAI ( Codex )", antigravity_claude_gpt: "Antigravity: Claude and GPT",
                      antigravity_gemini: "Antigravity: Gemini" };
     // [ key, label, help, the default's policy key ( none: no default ) ] - qc.POOL_SETTING_KEYS
     const NUMBERS = [
@@ -160,7 +160,7 @@
     const isoOf = v => new Date(v).toISOString().replace(/\.\d{3}Z$/, "Z");
     let POOLS = [];
     // The page's order: Antigravity's Claude and GPT, the smallest quota, last.
-    const ORDER = ["claude", "antigravity_gemini", "antigravity_claude_gpt"];
+    const ORDER = ["claude", "codex", "antigravity_gemini", "antigravity_claude_gpt"];
     const byOrder = (a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99);
     // Which pools are folded, kept in this browser.
     const folded = () => { try { return JSON.parse(localStorage.getItem("settings.folded") || "[]"); } catch { return []; } };

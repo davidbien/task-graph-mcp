@@ -1,6 +1,6 @@
 # quota-poller
 
-Reads the subscription quota of every Claude and Antigravity pool your sessions draw on, judges each pool by its
+Reads the subscription quota of every Claude, Codex and Antigravity pool your sessions draw on, judges each pool by its
 burn rate against its reset, and tells task-graph and its seats when to wind down, stand down, wait, switch pools
 and stand up again. The dashboard's **Quota** page draws its readings; its **Settings** page sets its marks.
 
@@ -8,11 +8,12 @@ Python 3.9 or later, standard library only. Nothing to install: run it from this
 
 ## The pools
 
-It supports exactly two vendors, by design: Claude ( Claude Code ) and Gemini ( Antigravity ).
+It supports three vendors: Claude ( Claude Code ), OpenAI ( Codex CLI ) and Gemini ( Antigravity ).
 
 | Pool | What uses it | Where its numbers come from |
 |---|---|---|
 | `claude` | Claude Code, on every machine of the account | the rate limits Claude Code gives its status line ( `quota-statusline` keeps them in `~/.claude/quota-now.json` ) |
+| `codex` | Codex CLI, on every machine of the account | Codex's own server on the poller's machine ( `codex app-server`, `account/rateLimits/read` ); no tokens |
 | `antigravity_claude_gpt` | Antigravity's "Claude and GPT models" | `agy usage --json` |
 | `antigravity_gemini` | Antigravity's "Gemini Models" ( the same account, a pool of its own ) | `agy usage --json` |
 
@@ -141,6 +142,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `expected_model` | none | the model family every Claude session should run ( `"opus"` ); others are flagged. None flags nothing |
 | `models_allowed` | | `{ family: [ "machine/seat" fnmatch patterns ] }` allowed another family |
 | `policy` | see `quota_common.DEFAULT_POLICY` | the minutes and floors of the states table |
+| `codex_refresh_minutes` | `1` ( every poll ) | how often Codex is asked for its limits, where it is installed; `0`: never |
 | `claude_refresh_minutes` | `0` ( never ) | how often Claude Code's `/usage` is read ( no model asked, no tokens ). If that fails and the newest Claude reading is older than this while a `claude` process runs, take a fresh one with `quota-claude-reading`: one Haiku turn of the terminal app in a folder of its own, without your settings or hooks |
 | `sessions_active_minutes` | `30` | a session with a reply this recent is listed |
 | `commit_on_move_pts`, `heartbeat_hours` | `10`, `12` | with `--git-repo`: a reading moving this much commits; a commit at least this often |
@@ -160,6 +162,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | `override.json` | you, by hand: `{ "<pool>" or "*": { "state", "until"?, "reason"? } }` | each poll; the Settings page's override wins |
 | `config.json` | you | each poll, the hook |
 | `quota-alerts.json` | with `ntfy_topic`: the last known state of each pool | the alerts |
+| `codex-usage.json` | Codex's last limits | the poller, when a read fails |
 | `claude-usage.json` | with `claude_refresh_minutes`: the last readings from `/usage` | the poller, between readings |
 | `quota-poller-claude-probe/` | with `claude_refresh_minutes`: the Claude probe's folder | |
 
@@ -190,7 +193,8 @@ A failure is logged and never stops a poll.
 
 Each probe also reads, on each machine, the transcripts changed in the last `sessions_active_minutes`: Claude
 Code's `~/.claude/projects/*/*.jsonl` ( the newest `model` and `effort` of a reply, and the session's `/rename`
-title ) and Antigravity's `~/.gemini/antigravity*/` databases ( each conversation's title, and its model with its
+title ), Codex's `~/.codex/state_*.sqlite` ( each chat's name, model and effort; its context from its transcript ) and
+Antigravity's `~/.gemini/antigravity*/` databases ( each conversation's title, and its model with its
 level ). No AI is asked. Antigravity's format is undocumented, so a new agy may move it; its model then shows `?`.
 
 ## Optional parts
