@@ -11,6 +11,7 @@ clients this project is built for: **Claude Code** and **Gemini in Antigravity**
 | `tg-session-start` | Claude Code `SessionStart` hook: after `/clear`, a restart or a resume it gives the seat its hand-off note ( `handoff_self` ) and starts its first turn. |
 | `tg-agy-compact` | Antigravity ( `agy` ) `Stop` hook: a Gemini session left idle by a typed `/compact` carries on by itself. |
 | `tg-overlay` | Registers a project's overlays ( `<root>/task-graph-mcp/overlay-<name>.yaml`, committed in its repo ) with the server, as a coordinator seat. |
+| `tg-codex-seat` | Beside a Codex CLI seat, in its tmux session: types task-graph's events into it, and wakes it after `/clear` and `/compact`. Started by `tg-start-seat`. |
 | `tg-start-seat` | Starts a seat in a tmux session, turns Remote Control on, and tells task-graph the seat's tree ( `bind_worktree` ) and link ( `set_remote_url` ). |
 
 All are Python 3.8+ with the standard library only, on Linux, macOS and Windows ( `tg-start-seat` needs tmux, or
@@ -23,8 +24,8 @@ load `tg-wait` from beside themselves, or from `PATH` ).
 
 ```sh
 mkdir -p ~/.local/bin
-cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-agy-compact tools/tg-overlay tools/tg-start-seat ~/.local/bin/
-chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-agy-compact ~/.local/bin/tg-overlay ~/.local/bin/tg-start-seat
+cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-agy-compact tools/tg-overlay tools/tg-codex-seat tools/tg-start-seat ~/.local/bin/
+chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-agy-compact ~/.local/bin/tg-overlay ~/.local/bin/tg-codex-seat ~/.local/bin/tg-start-seat
 ```
 
 Windows: copy `tg-wait` and `tg-wait.cmd` to a folder on `PATH` ( e.g. `%USERPROFILE%\.local\bin` ) and run
@@ -152,6 +153,16 @@ are answered "ignored" ), checks the YAML and that `name:` matches the file, and
 each name, ahead of any overlay file of its own. Every seat of the project carries it from its next `connect`
 without naming it: the project is the seat name's last word ( `linux1-alpha` -> overlay `alpha` ). Exit codes: 0
 every file registered or ignored; 1 one was refused ( its error is printed ); 2 no server.
+
+## tg-codex-seat
+
+Codex does not start a turn when a background command ends, and runs its `SessionStart` hooks only with the next message:
+a Codex seat can neither wait with `tg-wait` nor start itself after `/clear`. `tg-start-seat <seat> <tree> codex <model>
+--effort E` therefore opens a second tmux window, `helper`, which runs `tg-codex-seat watch`. It runs `tg-wait <seat>`
+itself and types into the seat's window: each event, the start sentence in a new chat, a line to carry on after a
+compaction. It types only into an empty prompt, and ends with the seat. It reads Codex's screen ( 0.180.0 ), so a new
+Codex that draws it otherwise can stop it: its log is `~/.cache/task-graph-mcp/codex-seat-<seat>.log`. Linux and macOS
+only so far. Tests: `python3 tools/test_tg_codex_seat.py`.
 
 ## tg-start-seat
 
