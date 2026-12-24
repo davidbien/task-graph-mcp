@@ -2074,8 +2074,28 @@ async fn api_finding_grade(
 }
 
 /// A Codex seat's page: its live screen, and a box to type to it.
-async fn seat_page() -> Html<String> {
-    page(templates::SEAT_TEMPLATE)
+///
+/// Its microphone works only on an https address or on this machine itself: asked for at another address, the page
+/// sends the browser to TG_DASHBOARD_URL ( the dashboard's https address ), when that is set.
+async fn seat_page(
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    let base = std::env::var("TG_DASHBOARD_URL").ok();
+    match secure_seat_url(host.unwrap_or(""), base.as_deref(), &id) {
+        Some(url) => axum::response::Redirect::temporary(&url).into_response(),
+        None => page(templates::SEAT_TEMPLATE).into_response(),
+    }
+}
+
+fn secure_seat_url(host: &str, base: Option<&str>, id: &str) -> Option<String> {
+    let base = base?.trim_end_matches('/');
+    let secure_host = base.strip_prefix("https://")?;
+    let here = ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|h| host == *h || host.starts_with(&format!("{h}:")));
+    (!here && host != secure_host).then(|| format!("{base}{}", codex_link(id)))
 }
 
 /// Whether a request for a seat's screen comes from our own page. The dashboard has no login, and a seat runs commands
@@ -3698,6 +3718,21 @@ mod tests {
         assert_eq!(codex_link("a/\"b"), "/seat/a%2F%22b");
         // Only its own page: no other path becomes a link.
         assert_eq!(seat_name_html("a1", Some("/seat/b1")), "a1");
+    }
+
+    #[test]
+    fn a_seats_page_goes_to_the_https_address() {
+        let to = |host: &str, base: Option<&str>| secure_seat_url(host, base, "a1-x");
+        let base = Some("https://box.ts.net/");
+        assert_eq!(
+            to("100.1.2.3:31994", base).as_deref(),
+            Some("https://box.ts.net/seat/a1-x")
+        );
+        assert!(to("box.ts.net:31994", base).is_some()); // the plain port of the same name
+        assert_eq!(to("box.ts.net", base), None); // there already: no loop
+        assert_eq!(to("127.0.0.1:31994", base), None);
+        assert_eq!(to("100.1.2.3:31994", None), None);
+        assert_eq!(to("100.1.2.3:31994", Some("http://box/")), None);
     }
 
     #[test]
