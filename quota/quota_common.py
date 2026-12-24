@@ -534,7 +534,8 @@ def judge_pool(pool, windows, signals, override, now, policy, history=None):
             out[w] = {"remaining_pct": r["remaining_pct"], "resets_at": r.get("resets_at"),
                       "resets_at_iso": iso(r.get("resets_at")), "host": r["host"],
                       "reading_age_s": max(0, now - (r["observed_at"] or 0)),
-                      "rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis}
+                      "rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis,
+                      "rates": shown_rates(r, history, now, policy)}
             if rate and r["remaining_pct"] / rate <= 24 * 365:
                 out[w]["empties_at"] = now + int(r["remaining_pct"] / rate * 3600)
     return out
