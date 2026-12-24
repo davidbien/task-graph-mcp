@@ -69,8 +69,40 @@ struct HealthResponse {
 }
 
 /// Root endpoint - serves the dashboard index page with htmx.
-async fn root() -> Html<&'static str> {
-    Html(templates::INDEX_TEMPLATE)
+///
+/// TG_MONITOR_URL, when set, adds a link to a monitor served elsewhere ( the text one for a phone ).
+async fn root() -> Html<String> {
+    let url = std::env::var("TG_MONITOR_URL").ok();
+    Html(index_page(url.as_deref()))
+}
+
+fn index_page(monitor_url: Option<&str>) -> String {
+    let link = match monitor_url {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
+            let u = u
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
+            format!(r#"<a href="{u}">Phone monitor</a>"#)
+        }
+        _ => String::new(),
+    };
+    templates::INDEX_TEMPLATE.replace("<!-- MONITOR_LINK -->", &link)
+}
+
+#[cfg(test)]
+mod index_page_tests {
+    use super::index_page;
+
+    #[test]
+    fn monitor_link_only_when_set() {
+        let with = index_page(Some("http://host:8770/"));
+        assert!(with.contains(r#"<a href="http://host:8770/">Phone monitor</a>"#));
+        for none in [None, Some(""), Some("javascript:alert(1)")] {
+            let page = index_page(none);
+            assert!(!page.contains("Phone monitor") && !page.contains("MONITOR_LINK"));
+        }
+    }
 }
 
 /// Workers page - serves the workers list page.
