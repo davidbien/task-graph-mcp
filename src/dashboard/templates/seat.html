@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Seat - Task Graph Dashboard</title>
+    <style>
+        :root {
+            --bg-primary: #0c0a16;
+            --bg-secondary: #141127;
+            --bg-tertiary: #2b2452;
+            --text-primary: #9a97a3;
+            --text-secondary: #6c6878;
+            --accent: #e94560;
+            --success: #4ade80;
+            --warning: #fbbf24;
+            --info: #a5b4fc;
+            --series-1: #338ced;
+            --grid: rgba(255, 255, 255, 0.07);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary); color: var(--text-primary); min-height: 100vh;
+        }
+        nav {
+            background-color: var(--bg-secondary); border-bottom: 1px solid var(--bg-tertiary);
+            padding: 1rem 2rem; display: flex; align-items: center; gap: 2rem;
+        }
+        nav .logo { font-size: 1.25rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+        nav .nav-links { display: flex; gap: 1rem; }
+        nav a { color: var(--text-secondary); text-decoration: none; padding: 0.5rem 1rem; border-radius: 0.375rem; }
+        nav a:hover, nav a.active { color: var(--text-primary); background-color: var(--bg-tertiary); }
+        nav a.active { border-bottom: 2px solid var(--accent); }
+        main { max-width: 1600px; margin: 0 auto; padding: 1rem 2rem; }
+        h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+        .sub { color: var(--text-secondary); font-size: 0.875rem; margin-bottom: 0.75rem; }
+        #screen {
+            background: #08070f; border: 1px solid var(--bg-tertiary); border-radius: 6px; padding: 0.75rem;
+            color: #d6d4dc; font: 13px/1.35 ui-monospace, Menlo, Consolas, monospace;
+            white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; height: calc(100vh - 21rem); min-height: 14rem;
+        }
+        form { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
+        textarea {
+            flex: 1; min-width: 0; background: var(--bg-secondary); color: #fff; border: 1px solid var(--bg-tertiary);
+            border-radius: 6px; padding: 0.6rem; font: inherit; font-size: 16px; resize: vertical;
+        }
+        button {
+            background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--bg-tertiary);
+            padding: 0.5rem 0.9rem; border-radius: 6px; font: inherit; cursor: pointer;
+        }
+        button:hover { background: var(--bg-tertiary); }
+        button:disabled { opacity: 0.5; cursor: wait; }
+        #send { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+        .keys { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.6rem; font-size: 0.875rem; color: var(--text-secondary); }
+        #err { color: var(--accent); margin-top: 0.5rem; min-height: 1.2em; }
+        @media (max-width: 700px) {
+            main { padding: 0.75rem; }
+            #screen { font-size: 11px; height: 50vh; padding: 0.5rem; }
+        }
+    </style>
+    <link rel="stylesheet" href="/static/responsive.css">
+    <script src="/static/responsive.js"></script>
+</head>
+<body>
+    <nav>
+        <a href="/" class="logo">Task Graph</a>
+        <div class="nav-links">
+            <a href="/">Dashboard</a>
+            <a href="/workers" class="active">Workers</a>
+            <a href="/tasks">Tasks</a>
+            <a href="/findings">Findings</a>
+            <a href="/notices">Notices</a>
+            <a href="/machines">Machines</a>
+            <!-- MONITOR_LINK -->
+            <a href="/graph">Graph</a>
+            <a href="/activity">Activity</a>
+            <a href="/file-marks">File Marks</a>
+            <a href="/metrics">Metrics</a>
+            <a href="/quota">Quota</a>
+            <a href="/settings">Settings</a>
+            <a href="/sql">SQL</a>
+        </div>
+    </nav>
+    <main>
+        <h1 id="name"></h1>
+        <div class="sub" id="state">Reading its screen&hellip;</div>
+        <div id="screen" aria-label="The seat's screen"></div>
+        <form id="form">
+            <textarea id="text" rows="2" placeholder="Type to this seat" aria-label="Type to this seat"></textarea>
+            <button id="send">Send</button>
+        </form>
+        <div class="keys">Keys for a menu:
+            <button type="button" data-key="Up">&uarr;</button>
+            <button type="button" data-key="Down">&darr;</button>
+            <button type="button" data-key="Enter">Enter</button>
+            <button type="button" data-key="Escape" title="Stops what it is doing">Esc ( stops it )</button>
+        </div>
+        <div id="err"></div>
+    </main>
+<script type="module">
+const seat = decodeURIComponent(location.pathname.split("/").pop());
+const api = "/api/seat/" + encodeURIComponent(seat);
+const $ = id => document.getElementById(id);
+$("name").textContent = seat;
+document.title = seat + " - Task Graph";
+let shown = null;
+
+// Codex pads its lines to the window's width and rules lines across it: neither fits a phone.
+const tidy = t => t.split("\n").map(l => l.trimEnd().replace(/^\s*\u2500{20,}$/, "\u2500".repeat(24))).join("\n").replace(/\n{3,}/g, "\n\n");
+
+async function read() {
+  try {
+    const r = await fetch(api + "/screen", { cache: "no-store" });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    const text = tidy(d.screen), box = $("screen");
+    if (text !== shown) {
+      const atEnd = shown === null || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.textContent = shown = text;
+      if (atEnd) box.scrollTop = box.scrollHeight;
+    }
+    $("state").textContent = text.includes("esc to interrupt") ? "Working. What you send is read at its next step." : "Waiting at its prompt.";
+  } catch (e) {
+    $("state").textContent = "Cannot read its screen: " + e.message;
+  }
+}
+
+async function send(body) {
+  $("err").textContent = "";
+  document.querySelectorAll("main button").forEach(b => b.disabled = true);
+  try {
+    const r = await fetch(api + "/type", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    $("screen").scrollTop = $("screen").scrollHeight;
+    return true;
+  } catch (e) {
+    $("err").textContent = "Not sent: " + e.message;
+    return false;
+  } finally {
+    document.querySelectorAll("main button").forEach(b => b.disabled = false);
+    read();
+  }
+}
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (text && await send({ text })) $("text").value = "";
+});
+$("text").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); }
+});
+document.querySelectorAll("[data-key]").forEach(b => b.addEventListener("click", () => send({ key: b.dataset.key })));
+read();
+setInterval(() => { if (!document.hidden) read(); }, 1500);
+</script>
+</body>
+</html>

@@ -124,6 +124,70 @@ pub fn local_prompts() -> HashMap<String, String> {
     prompts
 }
 
+/// The Codex seats on this machine: seat -> the tmux pane Codex runs in. A Codex seat has no link of its own, and is
+/// known by the `helper` window which tg-start-seat opens beside it ( tools/tg-codex-seat ).
+pub fn local_codex_seats() -> HashMap<String, String> {
+    tmux(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{window_name}\t#{pane_id}",
+    ])
+    .map(|t| codex_seats(&t))
+    .unwrap_or_default()
+}
+
+fn codex_seats(panes: &str) -> HashMap<String, String> {
+    let rows: Vec<Vec<&str>> = panes.lines().map(|l| l.split('\t').collect()).collect();
+    let mut seats = HashMap::new();
+    for r in rows.iter().filter(|r| r.len() == 3 && r[1] != "helper") {
+        if rows
+            .iter()
+            .any(|h| h.len() == 3 && h[0] == r[0] && h[1] == "helper")
+        {
+            seats
+                .entry(r[0].to_string())
+                .or_insert_with(|| r[2].to_string());
+        }
+    }
+    seats
+}
+
+/// The screen of a pane, with some of what scrolled off it.
+pub fn screen(pane: &str) -> Option<String> {
+    tmux(&["capture-pane", "-p", "-J", "-S", "-400", "-t", pane])
+}
+
+/// Type a line into a pane and send it. Control characters are dropped and line breaks made spaces: a line break would
+/// send half of it.
+pub fn type_line(pane: &str, text: &str) -> bool {
+    let line = one_line(text);
+    if line.is_empty() || tmux(&["send-keys", "-t", pane, "-l", "--", &line]).is_none() {
+        return false;
+    }
+    // Codex makes a long line into a "[Pasted Content]" box first, and drops an Enter which comes before that.
+    std::thread::sleep(Duration::from_millis(if line.len() > 500 {
+        2000
+    } else {
+        700
+    }));
+    tmux(&["send-keys", "-t", pane, "Enter"]).is_some()
+}
+
+fn one_line(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Press one of the few keys a menu or a running turn needs.
+pub fn press(pane: &str, key: &str) -> bool {
+    matches!(key, "Enter" | "Escape" | "Up" | "Down")
+        && tmux(&["send-keys", "-t", pane, key]).is_some()
+}
+
 /// The newest Remote Control link in `text`, if any.
 pub fn find_link(text: &str) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
@@ -313,6 +377,21 @@ pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_seats_are_the_sessions_with_a_helper() {
+        let seats = super::codex_seats(
+            "a1-x\tcodex\t%3\na1-x\thelper\t%4\nopus1-x\tclaude\t%5\nb1-x\thelper\t%7\nb1-x\tpy\t%6\n",
+        );
+        assert_eq!(seats.len(), 2);
+        assert_eq!(seats["a1-x"], "%3");
+        assert_eq!(seats["b1-x"], "%6");
+    }
+
+    #[test]
+    fn a_typed_line_has_no_control_characters() {
+        assert_eq!(super::one_line(" go\non\u{1b}[A\tnow "), "go on [A now");
+    }
 
     // Screens read from live probe seats on 2026-12-18.
     const CLAUDE_ASK: &str = "\u{276f} Use the AskUserQuestion tool to ask me.\n\u{2500}\u{2500}\u{2500}\n  Ask \u{b7} Color\n  Should the color be red or blue?\n  \u{276f} 1. Red\n       Use red as the color.\n    2. Blue\n    3. Type something else\n  \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel\n";

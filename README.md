@@ -78,7 +78,8 @@ The original stdio mode still works ( `task-graph-mcp --stdio` ), one server pro
 ## Security
 
 The HTTP API refuses a non-loopback address without a token ( `--http-token` / `TASK_GRAPH_TOKEN` ). **The
-dashboard has no login, and its SQL page and bulk routes can change the database**: keep it on loopback, or reach it
+dashboard has no login, its SQL page and bulk routes can change the database, and a Codex seat's page types to
+that seat**: keep it on loopback, or reach it
 over a private network you trust ( a tailnet ), never the open internet.
 
 ## Optional parts
@@ -88,6 +89,7 @@ over a private network you trust ( a tailnet ), never the open internet.
 | Quota page and directives | `quota/` running, with Claude Code's status line hook and/or `agy` | the Quota page is empty; no wind-down orders |
 | Remote Control links | Claude Code or agy with Remote Control on | names are plain text |
 | Questions seen on screen | seats in tmux on the server's machine | `ask` still works |
+| A Codex seat's screen, and typing to it, from the dashboard | the seat in tmux on the server's machine, started by `tools/tg-start-seat` | its name is plain text |
 | Phone alerts | `TASK_GRAPH_NTFY_URL` ( an ntfy topic ) | questions show on the dashboard only |
 | Link to your own monitor | `TG_MONITOR_URL` ( an http or https address ) | no "Phone monitor" link in the dashboard's menu |
 | Starting seats | `tools/tg-start-seat`, tmux ( psmux on Windows ) | start sessions by hand |

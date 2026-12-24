@@ -30,6 +30,9 @@ pub const NOTICES_TEMPLATE: &str = include_str!("templates/notices.html");
 /// The machines page: each machine's load, memory and disks, and who holds its CPUs.
 pub const MACHINES_TEMPLATE: &str = include_str!("templates/machines.html");
 
+/// A Codex seat's page: its live screen, and a box to type to it.
+pub const SEAT_TEMPLATE: &str = include_str!("templates/seat.html");
+
 /// The file marks coordination page template.
 pub const FILE_MARKS_TEMPLATE: &str = include_str!("templates/file_marks.html");
 

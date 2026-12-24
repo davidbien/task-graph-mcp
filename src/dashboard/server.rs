@@ -200,7 +200,16 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
 
 /// A seat's name, as a link to its Remote Control page when it gave one at connect. The link
 /// opens in a new tab and does not toggle a row it sits in.
+///
+/// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
+    if remote_url == Some(codex_link(id).as_str()) {
+        return format!(
+            r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a>"#,
+            html_escape(&codex_link(id)),
+            html_escape(id)
+        );
+    }
     match remote_url.filter(|u| crate::tools::agents::valid_remote_url(u)) {
         Some(u) => format!(
             r#"<a class="remote-link" href="{}" target="_blank" rel="noopener noreferrer" title="Remote Control: {}" onclick="event.stopPropagation()">{}</a>"#,
@@ -210,6 +219,30 @@ fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
         ),
         None => html_escape(id),
     }
+}
+
+fn codex_link(id: &str) -> String {
+    let id: String = id
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("/seat/{id}")
+}
+
+/// Every link this machine's tmux sessions give: Remote Control pages, and our own page for a Codex seat.
+fn local_links() -> std::collections::HashMap<String, String> {
+    let mut links = crate::remote_links::local_remote_links();
+    for seat in crate::remote_links::local_codex_seats().into_keys() {
+        let link = codex_link(&seat);
+        links.entry(seat).or_insert(link);
+    }
+    links
 }
 
 /// The mark of a seat whose client shows a question nobody has answered ( task-SEAT-QUESTION-1 ): its name links to
@@ -375,14 +408,10 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
 async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String> {
     let workers = state.db().get_active_workers().unwrap_or_default();
-    let (links, prompts) = tokio::task::spawn_blocking(|| {
-        (
-            crate::remote_links::local_remote_links(),
-            crate::remote_links::local_prompts(),
-        )
-    })
-    .await
-    .unwrap_or_default();
+    let (links, prompts) =
+        tokio::task::spawn_blocking(|| (local_links(), crate::remote_links::local_prompts()))
+            .await
+            .unwrap_or_default();
     let mut workers = with_tmux_links(workers, &links);
     for w in workers.iter_mut() {
         w.waiting_on = prompts.get(&w.id).cloned();
@@ -554,7 +583,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
     }
 
     // The link a seat sent wins; its tmux pane's is the fallback.
-    let mut remote_urls = tokio::task::spawn_blocking(crate::remote_links::local_remote_links)
+    let mut remote_urls = tokio::task::spawn_blocking(local_links)
         .await
         .unwrap_or_default();
     remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
@@ -2044,6 +2073,99 @@ async fn api_finding_grade(
     }
 }
 
+/// A Codex seat's page: its live screen, and a box to type to it.
+async fn seat_page() -> Html<String> {
+    page(templates::SEAT_TEMPLATE)
+}
+
+/// Whether a request for a seat's screen comes from our own page. The dashboard has no login, and a seat runs commands
+/// unasked, so no other web page open in the owner's browser may reach it: not by a form or a script of its own ( the
+/// Origin ), nor by a name of its own made to point here ( the Host ).
+fn from_our_page(headers: &axum::http::HeaderMap, typing: bool) -> bool {
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(host) = get("host") else {
+        return false;
+    };
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+        .map_or(host, |(n, _)| n)
+        .trim_matches(['[', ']']);
+    let ours = name.parse::<std::net::IpAddr>().is_ok()
+        || !name.contains('.')
+        || name.ends_with(".ts.net");
+    let same = |o: &str| o == format!("http://{host}") || o == format!("https://{host}");
+    ours && get("origin").map_or(!typing, same)
+}
+
+fn seat_error(status: axum::http::StatusCode, text: &str) -> axum::response::Response {
+    (status, axum::Json(serde_json::json!({ "error": text }))).into_response()
+}
+
+const NO_SEAT: &str = "no Codex seat of this name runs on this machine";
+
+/// `GET /api/seat/{id}/screen`: what the seat's terminal shows.
+async fn api_seat_screen(
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if !from_our_page(&headers, false) {
+        return seat_error(StatusCode::FORBIDDEN, "not from this dashboard");
+    }
+    let text = tokio::task::spawn_blocking(move || {
+        let pane = crate::remote_links::local_codex_seats().remove(&id)?;
+        crate::remote_links::screen(&pane)
+    })
+    .await
+    .ok()
+    .flatten();
+    match text {
+        Some(t) => axum::Json(serde_json::json!({ "screen": t.trim_end() })).into_response(),
+        None => seat_error(StatusCode::NOT_FOUND, NO_SEAT),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SeatInput {
+    text: Option<String>,
+    key: Option<String>,
+}
+
+/// `POST /api/seat/{id}/type` with `{"text"}` ( a line, sent ) or `{"key"}` ( Enter, Escape, Up, Down ).
+async fn api_seat_type(
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<SeatInput>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if !from_our_page(&headers, true) {
+        return seat_error(StatusCode::FORBIDDEN, "not from this dashboard");
+    }
+    if input.text.as_ref().is_some_and(|t| t.len() > 8000) {
+        return seat_error(
+            StatusCode::BAD_REQUEST,
+            "too long: 8,000 characters at most",
+        );
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        let pane = crate::remote_links::local_codex_seats().remove(&id)?;
+        Some(match (input.text, input.key) {
+            (Some(t), None) => crate::remote_links::type_line(&pane, &t),
+            (None, Some(k)) => crate::remote_links::press(&pane, &k),
+            _ => false,
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    match done {
+        Some(true) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
+        Some(false) => seat_error(StatusCode::BAD_REQUEST, "nothing was typed"),
+        None => seat_error(StatusCode::NOT_FOUND, NO_SEAT),
+    }
+}
+
 /// Machines page: each machine's load, memory and disks, and who holds its CPUs.
 async fn machines_page() -> Html<String> {
     page(templates::MACHINES_TEMPLATE)
@@ -3254,6 +3376,9 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/api/findings/{task_id}/grade", post(api_finding_grade))
         .route("/notices", get(notices_page))
         .route("/machines", get(machines_page))
+        .route("/seat/{id}", get(seat_page))
+        .route("/api/seat/{id}/screen", get(api_seat_screen))
+        .route("/api/seat/{id}/type", post(api_seat_type))
         .route("/api/machines", get(api_machines))
         .route("/api/notices/scheduled", get(api_list_scheduled_notices))
         .route(
@@ -3516,6 +3641,7 @@ mod tests {
             ("findings", t::FINDINGS_TEMPLATE),
             ("notices", t::NOTICES_TEMPLATE),
             ("machines", t::MACHINES_TEMPLATE),
+            ("seat", t::SEAT_TEMPLATE),
             ("file_marks", t::FILE_MARKS_TEMPLATE),
             ("metrics", t::METRICS_TEMPLATE),
             ("dep_graph", t::DEP_GRAPH_TEMPLATE),
@@ -3563,6 +3689,43 @@ mod tests {
                 assert!(!html.contains("MONITOR_LINK"));
             }
         }
+    }
+
+    #[test]
+    fn a_codex_seats_name_opens_its_screen() {
+        let html = seat_name_html("astra1-box-alpha", Some("/seat/astra1-box-alpha"));
+        assert!(html.contains(r#"href="/seat/astra1-box-alpha""#), "{html}");
+        assert_eq!(codex_link("a/\"b"), "/seat/a%2F%22b");
+        // Only its own page: no other path becomes a link.
+        assert_eq!(seat_name_html("a1", Some("/seat/b1")), "a1");
+    }
+
+    #[test]
+    fn only_our_own_page_reaches_a_seat() {
+        let ok = |host: &str, origin: Option<&str>, typing: bool| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            if let Some(o) = origin {
+                h.insert("origin", o.parse().unwrap());
+            }
+            from_our_page(&h, typing)
+        };
+        assert!(ok("127.0.0.1:31994", Some("http://127.0.0.1:31994"), true));
+        assert!(ok("box:31994", Some("http://box:31994"), true));
+        assert!(ok(
+            "box.tail1.ts.net",
+            Some("https://box.tail1.ts.net"),
+            true
+        ));
+        assert!(ok("127.0.0.1:31994", None, false));
+        assert!(!ok("127.0.0.1:31994", None, true));
+        assert!(!ok("127.0.0.1:31994", Some("https://evil.example"), true));
+        assert!(!ok("127.0.0.1:31994", Some("https://evil.example"), false));
+        assert!(!ok(
+            "evil.example:31994",
+            Some("http://evil.example:31994"),
+            true
+        ));
     }
 
     #[test]
@@ -4025,6 +4188,7 @@ mod tests {
             ("findings", templates::FINDINGS_TEMPLATE),
             ("notices", templates::NOTICES_TEMPLATE),
             ("machines", templates::MACHINES_TEMPLATE),
+            ("seat", templates::SEAT_TEMPLATE),
             ("file_marks", templates::FILE_MARKS_TEMPLATE),
             ("metrics", templates::METRICS_TEMPLATE),
             ("dep_graph", templates::DEP_GRAPH_TEMPLATE),
