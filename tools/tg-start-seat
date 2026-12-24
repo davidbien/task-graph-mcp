@@ -29,7 +29,7 @@ What it does, in order:
 
 A codex seat differs: it has no Remote Control link ( steps 3 and 4 ), and step 5 is done by tg-codex-seat, a helper in a
 second window of the seat's tmux session, which also types task-graph's events into it and wakes it after /clear and
-/compact ( its own head says why ). Not on a --host yet.
+/compact ( its own head says why ). On a --host both tools are copied to the .local\\bin folder there first.
 
 Configuration ( a flag wins over the environment, the environment over ~/.config/task-graph-mcp.env, and that over
 tg-site.env beside this script: NAME=value lines, for settings every machine sharing this folder has in common ):
@@ -94,11 +94,41 @@ def check_codex_model(model, effort):
 CODEX_TRUST = "Trust and continue"
 
 
-def start_codex_seat(seat, tree, cmd, start_sentence, no_start):
+def to_host(files, home):
+    """Copy files ( path here -> name there ) into .local\\bin on the --host."""
+    folder = home + "\\.local\\bin"
+    ssh('if not exist "%s" mkdir "%s"' % (folder, folder))
+    for path, name in files.items():
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", path, "%s:%s/%s" % (HOST, folder.replace("\\", "/"), name)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit("tg-start-seat: could not copy %s to %s: %s" % (name, HOST, r.stderr.strip()[-300:]))
+    return folder
+
+
+def start_codex_helper(seat, pane_id, start_sentence, home):
+    if not HOST:
+        return tmux("new-window", "-d", "-t", "=%s:" % seat, "-n", "helper", sys.executable, codex_helper(), "watch",
+                    seat, "--pane", pane_id, "--start", start_sentence)
+    name = "tg-codex-start-%s.txt" % seat
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+        f.write(start_sentence)
+    try:
+        folder = to_host({f.name: name}, home)
+    finally:
+        os.unlink(f.name)
+    tmux("new-window", "-d", "-t", "=%s:" % seat, "-n", "helper", "py", "-3", folder + "\\tg-codex-seat", "watch", seat,
+         "--pane", pane_id, "--start-file", folder + "\\" + name)
+
+
+def start_codex_seat(seat, tree, cmd, start_sentence, no_start, home):
     """The seat's session, its folder trusted, and the helper beside it, which types the start sentence."""
-    out = tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", seat, "-x", "200", "-y", "50", "-c", tree,
-               *desktop_agent(), *cmd)
-    pane_id = out.strip()
+    if HOST:
+        to_host({codex_helper(): "tg-codex-seat", load_tg_wait().__file__: "tg-wait"}, home)
+        start_in_desktop(seat, tree, cmd, home)
+    else:
+        tmux("new-session", "-d", "-s", seat, "-x", "200", "-y", "50", "-c", tree, *desktop_agent(), *cmd)
+    pane_id = tmux("list-panes", "-t", "=%s:" % seat, "-F", "#{pane_id}").split()[0].lstrip("%")
     if not wait_settled(seat):
         print("tg-start-seat: %s's screen did not settle in 90 s; going on" % seat, file=sys.stderr)
     if CODEX_TRUST in pane(seat):
@@ -112,8 +142,7 @@ def start_codex_seat(seat, tree, cmd, start_sentence, no_start):
         raise SystemExit("tg-start-seat: codex ended at once; run it by hand to see why: " + " ".join(cmd))
     if no_start:
         return
-    tmux("new-window", "-d", "-t", "=%s:" % seat, "-n", "helper", sys.executable, codex_helper(), "watch", seat,
-         "--pane", pane_id, "--start", start_sentence)
+    start_codex_helper(seat, pane_id, start_sentence, home)
     for _ in range(60):          # the helper gives a person 8 s, names the chat, then types
         time.sleep(1)
         if "esc to interrupt" in pane(seat):
@@ -215,7 +244,7 @@ def client_command(client, seat, model, effort):
         return [exe, "--model", model, "--dangerously-skip-permissions",
                 "--settings", json.dumps(AGY_TURBO, separators=(",", ":"))]
     if client == "codex":     # unattended, as the other two: no approval prompts, no sandbox
-        return [sys.executable, codex_helper(), "launch", "-m", model, "-c", 'model_reasoning_effort="%s"' % effort,
+        return [sys.executable, codex_helper(), "launch", "-m", model, "-c", "model_reasoning_effort=%s" % effort,
                 "--dangerously-bypass-approvals-and-sandbox"]
     raise SystemExit("tg-start-seat: client must be claude, agy or codex, not %r" % client)
 
@@ -538,6 +567,9 @@ def remote_client_command(client, model, effort, home, copy_settings=True):
             raise SystemExit("tg-start-seat: could not copy agy's settings to %s: %s" % (HOST, r.stderr.strip()[-300:]))
         return [home + "\\.gemini\\bin\\agy.exe", "--model", model, "--dangerously-skip-permissions",
                 "--settings", path]
+    if client == "codex":
+        return ["py", "-3", home + "\\.local\\bin\\tg-codex-seat", "launch", "-m", model, "-c",
+                "model_reasoning_effort=%s" % effort, "--dangerously-bypass-approvals-and-sandbox"]
     if client == "claude":   # no CLI install assumed on Windows: the newest VS Code extension's own claude.exe
         ext = home + "\\.vscode\\extensions"
         dirs = [d for d in ssh('dir /b /ad "%s"' % ext).stdout.split() if d.startswith("anthropic.claude-code-")]
@@ -605,8 +637,8 @@ def main():
     template = setting("TG_START_SENTENCE", a.start_sentence, DEFAULT_START_SENTENCE)
 
     if a.client == "codex":
-        if HOST or a.resume:
-            print("tg-start-seat: a codex seat takes no --host and no --resume yet", file=sys.stderr)
+        if a.resume:
+            print("tg-start-seat: a codex seat takes no --resume: kill its session and start it again", file=sys.stderr)
             return 2
         a.effort = a.effort or "medium"
         check_codex_model(a.model, a.effort)
@@ -667,7 +699,7 @@ def main():
         print("bound %s to %s" % (a.seat, bind["worktree"]))
 
     if a.client == "codex":
-        start_codex_seat(a.seat, tree, cmd, start_sentence, a.no_start)
+        start_codex_seat(a.seat, tree, cmd, start_sentence, a.no_start, home if HOST else None)
         print("%s runs %s at %s; Codex seats have no Remote Control link" % (a.seat, a.model, a.effort))
         print("started %s" % a.seat if not a.no_start else "%s is up, not started" % a.seat)
         return 0

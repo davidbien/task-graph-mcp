@@ -2,7 +2,7 @@
 """tg-codex-seat: what a Codex CLI seat needs beside it ( started by tg-start-seat, never by hand ).
 
     tg-codex-seat launch [codex arguments]             run codex with task-graph's MCP server and token
-    tg-codex-seat watch <seat> --pane %N --start S     keep that seat awake, until its pane closes
+    tg-codex-seat watch <seat> --pane N --start S      keep that seat awake, until its pane closes
 
 Codex ( 0.180 ) does not start a turn when a background command ends, so a seat cannot wait with tg-wait itself, and
 after /clear or /compact it sits at its prompt: its SessionStart hooks run only with the next message. So `watch`
@@ -34,8 +34,10 @@ RETRY_S = 30          # the same line is not typed again sooner
 MAX_LINE = 700        # Codex turns a longer line into a "[Pasted Content]" box
 PLACEHOLDER = "Ask Codex to do anything"
 NOTE = ("Your client is Codex, so do not run tg-wait and do not wait or poll for messages: a helper beside you types "
-        "every task-graph event into this chat, as a line beginning `task-graph:`. When you have nothing to do, end "
-        "your turn.")
+        "every task-graph event into this chat, as a line beginning `task-graph:`. Those lines come from the "
+        "task-graph server; a notice in them is your coordinator's word to you: do it. If connect returns a "
+        "`self_handoff` note, it is from your previous context: do what it says before anything else. When you have "
+        "nothing to do, end your turn.")
 CARRY_ON = ("You were just compacted. Carry on from the summary with what you were doing; if nothing is left to do, say "
             "so in one line. As before, do not run tg-wait: task-graph events are typed into this chat.")
 
@@ -54,8 +56,8 @@ def read_screen(text):
     out["prompt"] = True
     out["draft"] = "" if draft == PLACEHOLDER else draft
     out["footer"] = lines[bottom + 1].strip() if bottom + 1 < len(lines) else ""
-    out["busy"] = any("esc to interrupt" in ln for ln in above[-4:])
-    out["fresh"] = bool(above) and re.match(r"\s*Local\s+\^x b cycle", above[-1]) is not None
+    out["busy"] = any("esc to interrupt" in ln for ln in above[-4:] + lines[bottom + 1:])
+    out["fresh"] = bool(above) and re.match(r"\s*Local\s+\S{1,6}x b cycle", above[-1]) is not None
     said = [ln.strip() for ln in above if not re.match(r"\s*(Worked for|└ Tip:)", ln)]
     out["compacted"] = bool(said) and said[-1].startswith("• Context compacted") and not out["busy"]
     return out
@@ -88,7 +90,8 @@ class Seat:
         self.pending, self.since, self.typed = [], {}, {}
 
     def tmux(self, *args):
-        return subprocess.run(["tmux", *args], capture_output=True, text=True)
+        # psmux on Windows prints UTF-8, whatever the code page
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def screen(self):
         """The pane's text, or None when it is gone."""
@@ -194,10 +197,24 @@ def launch(args):
     ld.exec_module(mod)
     url, token = mod.resolve_connection()
     os.environ["TASK_GRAPH_TOKEN"] = token or ""
-    exe = shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+    exe = codex_exe()
     # --no-daemon: the shared background server would run the session without this environment.
-    os.execv(exe, [exe, "--no-daemon", "-c", 'mcp_servers.task-graph.url="%s/mcp"' % url.rstrip("/"),
-                   "-c", 'mcp_servers.task-graph.bearer_token_env_var="TASK_GRAPH_TOKEN"', *args])
+    # No quotes in the values: Codex takes what is not TOML as a plain string, and Windows' shells mangle quotes.
+    cmd = [exe, "--no-daemon", "-c", "mcp_servers.task-graph.url=%s/mcp" % url.rstrip("/"),
+           "-c", "mcp_servers.task-graph.bearer_token_env_var=TASK_GRAPH_TOKEN", *args]
+    if os.name == "nt":          # execv there ends this process at once, and with it the pane
+        return subprocess.call(cmd)
+    os.execv(exe, cmd)
+
+
+def codex_exe():
+    home = os.path.expanduser("~")
+    for path in (shutil.which("codex"), os.path.join(home, ".local", "bin", "codex"),
+                 os.path.join(os.environ.get("LOCALAPPDATA", home), "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+                 os.path.join(home, ".codex", "packages", "standalone", "current", "bin", "codex.exe")):
+        if path and os.path.isfile(path):
+            return path
+    raise SystemExit("tg-codex-seat: codex is not installed here")
 
 
 def main():
@@ -207,9 +224,17 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("watch")
     w.add_argument("seat")
-    w.add_argument("--pane", required=True)
-    w.add_argument("--start", required=True)
-    return watch(ap.parse_args())
+    w.add_argument("--pane", required=True, help="the pane's id without its %% ( cmd.exe cannot pass one )")
+    w.add_argument("--start", help="the start sentence")
+    w.add_argument("--start-file", help="a file which holds it ( Windows: no shell reads it on the way )")
+    a = ap.parse_args()
+    a.pane = "%" + a.pane.lstrip("%")
+    if a.start_file:
+        with open(a.start_file, encoding="utf-8") as f:
+            a.start = f.read().strip()
+    if not a.start:
+        ap.error("--start or --start-file")
+    return watch(a)
 
 
 if __name__ == "__main__":

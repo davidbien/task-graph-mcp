@@ -38,8 +38,11 @@ class Screen(unittest.TestCase):
     def test_reads_each_screen(self):
         keys = lambda t: {k for k, v in cs.read_screen(t).items() if v and k != "footer"}
         self.assertEqual(keys(FRESH), {"prompt", "fresh"})
+        self.assertEqual(keys(FRESH.replace("^x", "⌃x")), {"prompt", "fresh"})       # macOS
+        self.assertEqual(keys(FRESH.replace("^x", "ctrl+x")), {"prompt", "fresh"})
         self.assertEqual(keys(IDLE), {"prompt"})
         self.assertEqual(keys(BUSY), {"prompt", "busy"})
+        self.assertEqual(keys(IDLE.replace("? for shortcuts", "esc to interrupt")), {"prompt", "busy"})   # Windows
         self.assertEqual(keys(COMPACTED), {"prompt", "compacted"})
         self.assertEqual(keys(TRUST), set())
         self.assertEqual(keys(""), set())
@@ -123,7 +126,8 @@ class StartSeat(unittest.TestCase):
             self.assertNotIn("/remote-control", p.stdout)
             self.assertIn("codex has no model 'nope'", run("nope").stderr)
             self.assertIn("no effort 'max'", run("gpt-a", "--effort", "max").stderr)
-            self.assertEqual(run("gpt-a", "--host", "winbox").returncode, 2)
+            self.assertIn("py -3 %USERPROFILE%\\.local\\bin\\tg-codex-seat launch -m gpt-a", run("gpt-a", "--host", "winbox").stdout)
+            self.assertEqual(run("gpt-a", "--resume").returncode, 2)
 
 
 if __name__ == "__main__":
