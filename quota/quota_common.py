@@ -605,13 +605,30 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
     if not got["model"]:
         continue
     cwd = (got["cwd"] or "").replace("\\\\", "/").rstrip("/")
+    ctx = None  # its context: what the last reply read and wrote, or what a compaction since then left
+    for l in reversed(tail.splitlines()):
+        if '"usage"' not in l and '"compact_boundary"' not in l:
+            continue
+        try:
+            d = json.loads(l)
+            if d.get("subtype") == "compact_boundary":
+                ctx = d["compactMetadata"].get("postTokens")
+                break
+            if d.get("type") == "assistant" and not d.get("isSidechain") and d["message"].get("model") != "<synthetic>":
+                u = d["message"]["usage"]
+                ctx = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+                                                  "cache_creation_input_tokens", "output_tokens"))
+                break
+        except Exception:
+            continue
     name = got["title"] or got["agent"] or (cwd.split("/")[-1] if cwd else os.path.basename(os.path.dirname(f)))
     print("S " + json.dumps({"tool": "claude", "name": name, "model": got["model"], "effort": got["effort"],
-                             "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8]}))
+                             "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8], "context": ctx}))
 
 # Antigravity ( agy, the IDE ): ~/.gemini/antigravity*/conversation_summaries.db names each conversation ( title ),
 #  and its conversations/<id>.db holds a protobuf per generation, in gen_metadata: field 3.28 is the model with its
-#  level ( "gemini-4-neon-high" ), on the generations that carry the full settings; 1.19 the bare model. Found by
+#  level ( "gemini-4-neon-high" ), on the generations that carry the full settings; 1.19 the bare model; 1.9.10 the
+#  context: .1 the tokens in it, .4 its limit. Found by
 #  reading the files: no documented format, so a new agy may move it; the model then shows "?".
 import calendar, sqlite3
 def _varint(b, i):
@@ -624,7 +641,9 @@ def _field(b, want):
     i = 0
     while i < len(b):
         k, i = _varint(b, i); f, t = k >> 3, k & 7
-        if t == 0: _, i = _varint(b, i)
+        if t == 0:
+            v, i = _varint(b, i)
+            if f == want: return v
         elif t == 1: i += 8
         elif t == 5: i += 4
         elif t == 2:
@@ -654,14 +673,16 @@ for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigrav
             continue
         if now - last > MINUTES * 60:
             continue
-        model = effort = None
+        model = effort = ctx = lim = None
         try:
             d = sqlite3.connect("file:%s?mode=ro" % os.path.join(base, "conversations", cid + ".db"), uri=True)
             for (data,) in d.execute("select data from gen_metadata order by idx desc limit 200"):
                 try:
                     full = _path(data, 3, 28)
                     bare = model or _path(data, 1, 19)
-                except IndexError:
+                    if not ctx:
+                        ctx, lim = _path(data, 1, 9, 10, 1), _path(data, 1, 9, 10, 4)
+                except (IndexError, TypeError):
                     continue
                 if bare and not model:
                     model = bare.decode("utf-8", "replace")
@@ -676,7 +697,9 @@ for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigrav
         except Exception:
             cwd = ""
         print("S " + json.dumps({"tool": "agy", "name": title or cid[:8], "model": model or "?", "effort": effort,
-                                 "last_s": int(last), "cwd": cwd, "id": cid[:8]}))
+                                 "last_s": int(last), "cwd": cwd, "id": cid[:8],
+                                 "context": ctx if isinstance(ctx, int) else None,
+                                 "context_limit": lim if isinstance(lim, int) else None}))
 '''
 
 
@@ -715,6 +738,22 @@ def parse_sessions(text, machine):
         if old is None or (s.get("last_s") or 0) > (old.get("last_s") or 0):
             out[k] = s
     return sorted(out.values(), key=lambda s: -(s.get("last_s") or 0))
+
+
+# How large a Claude model's context may grow, in tokens: its transcript does not say. The first pattern the model
+#  matches counts; the config's `context_limits` ( same form ) go before these. Antigravity's records name their own.
+CONTEXT_LIMITS = {"claude-haiku-*": 200000, "claude-*": 1000000}
+
+
+def context_limit(session, limits=None):
+    """The session's context limit in tokens, or None when it is not known."""
+    if session.get("context_limit"):
+        return session["context_limit"]
+    for table in (limits or {}, CONTEXT_LIMITS):
+        for pat, n in table.items():
+            if fnmatch.fnmatch(session.get("model") or "", pat) and isinstance(n, int) and n > 0:
+                return n
+    return None
 
 
 def model_short(model):
@@ -894,7 +933,8 @@ payload = json.loads(sys.stdin.buffer.read() or b"{}")
 out = {}
 try:
     if "profiles" in payload:
-        out.update(call("/api/workers/profiles", {"profiles": payload["profiles"]}))
+        out.update(call("/api/workers/profiles",
+                        {k: payload[k] for k in ("profiles", "context_warn_pct") if k in payload}))
     if "directives" in payload:
         out["directives"] = call("/api/directives/sync", {"directives": payload["directives"]})
 except Exception as e:
@@ -916,9 +956,19 @@ def task_graph_directives(directives):
 
 
 def task_graph_profiles(sessions, machine):
-    """The profiles payload of one machine's sessions: name, model, effort; a session without a name is left out."""
-    out = []
-    for s in sessions or []:
-        if s.get("machine") == machine and s.get("name"):
-            out.append({"name": s["name"], "model": s.get("model"), "effort": s.get("effort")})
-    return {"profiles": out}
+    """The profiles payload for one machine's server: its own sessions' name, model and effort, and every machine's
+    sessions' context ( seats of other machines work with this server too ). A session without a name is left out; a
+    name seen on two machines sends its newest context."""
+    out = {}
+    for s in sorted(sessions or [], key=lambda s: s.get("last_s") or 0):
+        if not s.get("name"):
+            continue
+        p = {}
+        if s.get("machine") == machine:
+            p.update(model=s.get("model"), effort=s.get("effort"))
+        if s.get("context") is not None and s.get("context_limit"):
+            p.update(context_used=s["context"], context_limit=s["context_limit"],
+                     context_at=(s.get("last_s") or 0) * 1000)
+        if p:
+            out.setdefault(s["name"], {"name": s["name"]}).update(p)
+    return {"profiles": list(out.values())}

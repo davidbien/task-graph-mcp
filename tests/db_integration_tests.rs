@@ -10182,3 +10182,63 @@ mod gate_run_tests {
         assert!(call(a).is_err(), "result is pass or fail");
     }
 }
+
+/// A seat's context: its coordinators are told once when it is nearly full, a coordinator of its own, and again only
+/// after it has gone well down ( David, 2026-12-23 ).
+#[test]
+fn a_nearly_full_context_is_told_to_the_coordinator_once() {
+    use task_graph_mcp::db::agents::WorkerProfileInput;
+    let db = Database::open_in_memory().unwrap();
+    for (id, coordinator) in [("orc-qa", true), ("orc-other", true), ("w1-qa", false)] {
+        db.ensure_worker_registered(id, None).unwrap();
+        if coordinator {
+            db.with_conn(|c| {
+                c.execute(
+                    r#"UPDATE workers SET tags = '["coordinator"]' WHERE id = ?1"#,
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    let set = |id: &str, used: i64| {
+        db.sync_worker_profiles(&[WorkerProfileInput {
+            worker_id: id.to_string(),
+            model: None,
+            effort: None,
+            context_used: Some(used),
+            context_limit: Some(1000),
+            context_at: Some(7),
+        }])
+        .unwrap();
+        db.warn_full_contexts(80).unwrap()
+    };
+    let notices = |id: &str| -> Vec<String> {
+        db.get_worker_events_since(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == "notice" && e.worker_id == id)
+            .map(|e| e.details.unwrap_or_default())
+            .collect()
+    };
+    assert!(set("w1-qa", 799).is_empty());
+    assert_eq!(set("w1-qa", 800), ["w1-qa"]);
+    assert!(set("w1-qa", 900).is_empty(), "told once");
+    assert!(set("w1-qa", 750).is_empty());
+    assert!(set("w1-qa", 850).is_empty(), "not down far enough");
+    assert!(set("w1-qa", 100).is_empty());
+    assert_eq!(
+        set("w1-qa", 810),
+        ["w1-qa"],
+        "filled again after a compaction"
+    );
+    assert_eq!(notices("orc-qa").len(), 2);
+    assert!(notices("orc-qa")[0].contains("w1-qa's context is 80% full"));
+    assert!(notices("w1-qa").is_empty() && notices("orc-other").is_empty());
+    assert_eq!(set("orc-qa", 900), ["orc-qa"]);
+    assert!(notices("orc-qa")[2].contains("Your own context"));
+    set("w1-qa", 0);
+    set("w1-qa", 990);
+    assert!(db.warn_full_contexts(0).unwrap().is_empty(), "0: never");
+}

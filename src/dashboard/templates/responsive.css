@@ -57,3 +57,12 @@ nav .nav-links { flex-wrap: wrap; row-gap: 0.25rem; }
     table.stackable tr > td:last-of-type { padding-bottom: 0.6rem; border-bottom: 1px solid var(--bg-tertiary, #2b2452); }
     table.stackable input, table.stackable select, table.stackable textarea { max-width: 100%; }
 }
+
+/* What is left of a seat's context ( Workers page ) */
+.ctx { display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ctx-bar { width: 3.5rem; height: 0.4rem; border-radius: 0.2rem; background: var(--bg-tertiary, #2b2452); overflow: hidden; }
+.ctx-bar i { display: block; height: 100%; background: var(--info, #a5b4fc); }
+.ctx.high { color: var(--warning, #fbbf24); }
+.ctx.high .ctx-bar i { background: var(--warning, #fbbf24); }
+.ctx.full { color: var(--accent-hover, #ff6b6b); }
+.ctx.full .ctx-bar i { background: var(--accent-hover, #ff6b6b); }

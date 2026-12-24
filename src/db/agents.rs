@@ -755,7 +755,8 @@ impl Database {
                         CASE WHEN w.worktree_id IS NULL THEN NULL
                              WHEN wt.active_worker_id = w.id THEN 'active'
                              WHEN wt.pending_worker_id = w.id THEN 'pending'
-                             ELSE 'standby' END as lease_role
+                             ELSE 'standby' END as lease_role,
+                        w.context_used, w.context_limit, w.context_at
                  FROM workers w LEFT JOIN worktrees wt ON wt.id = w.worktree_id
                  ORDER BY w.registered_at DESC",
                 status_in, status_in_thought
@@ -782,6 +783,7 @@ impl Database {
                     effort: row.get(14)?,
                     worktree_id: row.get(15)?,
                     lease_role: row.get(16)?,
+                    context: crate::types::ContextUse::from_columns(row.get(17)?, row.get(18)?, row.get(19)?),
                 };
 
                 Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile))
@@ -806,6 +808,7 @@ impl Database {
                     pool: profile.pool,
                     model_kind: profile.model_kind,
                     effort: profile.effort,
+                    context: profile.context,
                     worktree_id: profile.worktree_id,
                     lease_role: profile.lease_role,
                 }
@@ -849,7 +852,8 @@ impl Database {
                         CASE WHEN w.worktree_id IS NULL THEN NULL
                              WHEN wt.active_worker_id = w.id THEN 'active'
                              WHEN wt.pending_worker_id = w.id THEN 'pending'
-                             ELSE 'standby' END as lease_role
+                             ELSE 'standby' END as lease_role,
+                        w.context_used, w.context_limit, w.context_at
                  FROM workers w LEFT JOIN worktrees wt ON wt.id = w.worktree_id WHERE 1=1",
                 status_clause, status_clause
             );
@@ -906,6 +910,7 @@ impl Database {
                     effort: row.get(14)?,
                     worktree_id: row.get(15)?,
                     lease_role: row.get(16)?,
+                    context: crate::types::ContextUse::from_columns(row.get(17)?, row.get(18)?, row.get(19)?),
                 };
 
                     Ok((id, tags_json, max_claims, registered_at, last_heartbeat, claim_count, current_thought, last_status, last_phase, last_task_id, workflow, overlays_json, profile))
@@ -930,6 +935,7 @@ impl Database {
                         pool: profile.pool,
                         model_kind: profile.model_kind,
                         effort: profile.effort,
+                    context: profile.context,
                         worktree_id: profile.worktree_id,
                         lease_role: profile.lease_role,
                     }
@@ -1345,6 +1351,7 @@ struct WorkerProfileCols {
     effort: Option<String>,
     worktree_id: Option<String>,
     lease_role: Option<String>,
+    context: Option<crate::types::ContextUse>,
 }
 
 /// One seat's model and effort, as an outside observer (the quota poller) reads them from the
@@ -1358,12 +1365,22 @@ pub struct WorkerProfileInput {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Tokens in its context, the most it may hold, and when that was so ( ms ).
+    #[serde(default)]
+    pub context_used: Option<i64>,
+    #[serde(default)]
+    pub context_limit: Option<i64>,
+    #[serde(default)]
+    pub context_at: Option<i64>,
 }
+
+/// A seat told of once has to come down this many points below the warning before it is told of again.
+const CONTEXT_REARM_POINTS: i64 = 10;
 
 /// Result of [`Database::sync_worker_profiles`].
 #[derive(Debug, Default, serde::Serialize)]
 pub struct WorkerProfileSyncResult {
-    /// Seats whose model or effort changed.
+    /// Seats whose model, effort or context changed.
     pub updated: Vec<String>,
     /// Seats already showing what was sent.
     pub unchanged: Vec<String>,
@@ -1372,7 +1389,71 @@ pub struct WorkerProfileSyncResult {
 }
 
 impl Database {
-    /// Bulk-record model and effort for seats that already exist. Unknown names are reported,
+    /// Tell a seat's coordinators, once, that its context is `warn_pct` or more full: they choose the moment for a
+    /// compaction or a hand-off, and the seat's work is not interrupted. A coordinator is told of its own. Told again
+    /// only after it has gone well down. `warn_pct` 0: never. Returns the seats told of.
+    pub fn warn_full_contexts(&self, warn_pct: i64) -> Result<Vec<String>> {
+        if warn_pct <= 0 {
+            return Ok(Vec::new());
+        }
+        let full = self.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE workers SET context_warned = 0
+                 WHERE context_warned != 0 AND 100 * context_used < (?1 - ?2) * context_limit",
+                params![warn_pct, CONTEXT_REARM_POINTS],
+            )?;
+            let full = tx
+                .prepare(
+                    "UPDATE workers SET context_warned = 1
+                     WHERE context_warned = 0 AND context_limit > 0 AND 100 * context_used >= ?1 * context_limit
+                     RETURNING id, context_used, context_limit,
+                         EXISTS (SELECT 1 FROM json_each(workers.tags) WHERE value = 'coordinator')",
+                )?
+                .query_map(params![warn_pct], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            tx.commit()?;
+            Ok(full)
+        })?;
+        let mut told = Vec::new();
+        for (seat, used, limit, coordinator) in full {
+            let size = format!(
+                "{}% full ( {}k of {}k tokens )",
+                (100 * used / limit).min(100),
+                used / 1000,
+                limit / 1000
+            );
+            let (to, text) = if coordinator {
+                (
+                    seat.clone(),
+                    format!(
+                        "Your own context is {size}. At the next good point store your hand-off with handoff_self and \
+                         tell the owner you are ready for a fresh context, or ask for a /compact; start nothing long first."
+                    ),
+                )
+            } else {
+                (
+                    format!("coordinators:{}", crate::remote_links::seat_project(&seat)),
+                    format!(
+                        "{seat}'s context is {size}. Choose a good point for its compaction or hand-off, before it \
+                         compacts by itself mid-step; it has not been told."
+                    ),
+                )
+            };
+            self.post_notice(&[to], &[], "context-watch", &text)?;
+            told.push(seat);
+        }
+        Ok(told)
+    }
+
+    /// Bulk-record model, effort and context for seats that already exist. Unknown names are reported,
     /// never registered; a missing or empty value leaves the stored one alone. Heartbeats are not
     /// touched: being seen by the poller is not the seat being alive on this server.
     pub fn sync_worker_profiles(
@@ -1396,11 +1477,23 @@ impl Database {
                 let changed = tx.execute(
                     "UPDATE workers SET
                          model_kind = COALESCE(?2, model_kind),
-                         effort = COALESCE(?3, effort)
+                         effort = COALESCE(?3, effort),
+                         context_used = COALESCE(?4, context_used),
+                         context_limit = COALESCE(?5, context_limit),
+                         context_at = COALESCE(?6, context_at)
                      WHERE id = ?1
                        AND (model_kind IS NOT COALESCE(?2, model_kind)
-                            OR effort IS NOT COALESCE(?3, effort))",
-                    params![id, clean(&p.model), clean(&p.effort)],
+                            OR effort IS NOT COALESCE(?3, effort)
+                            OR context_used IS NOT COALESCE(?4, context_used)
+                            OR context_limit IS NOT COALESCE(?5, context_limit))",
+                    params![
+                        id,
+                        clean(&p.model),
+                        clean(&p.effort),
+                        p.context_used,
+                        p.context_limit,
+                        p.context_at
+                    ],
                 )?;
                 if changed > 0 {
                     out.updated.push(id.to_string());

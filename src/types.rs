@@ -193,12 +193,44 @@ pub struct WorkerInfo {
     /// Effort level the seat runs at (e.g. low, medium, high, xhigh, max)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// How full the seat's context is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUse>,
     /// Worktree (workspace) the seat is bound to, as `machine:/abs/path`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
     /// The seat's place on its worktree: active, pending (incoming swap) or standby
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_role: Option<String>,
+}
+
+/// How full a seat's context is, as the quota poller last read it from the session's own files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUse {
+    /// Tokens in it.
+    pub used: i64,
+    /// Tokens it may hold.
+    pub limit: i64,
+    /// When that was so ( ms ): the session's last reply.
+    pub at: i64,
+}
+
+impl ContextUse {
+    /// The three columns as read; `None` unless size and limit are both known.
+    pub fn from_columns(used: Option<i64>, limit: Option<i64>, at: Option<i64>) -> Option<Self> {
+        match (used, limit) {
+            (Some(used), Some(limit)) if limit > 0 => Some(Self {
+                used,
+                limit,
+                at: at.unwrap_or(0),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn percent(&self) -> i64 {
+        (100 * self.used / self.limit).clamp(0, 100)
+    }
 }
 
 /// Task priority as an integer (higher = more important).

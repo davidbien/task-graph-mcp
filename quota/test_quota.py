@@ -268,6 +268,35 @@ class Sessions(unittest.TestCase):
             self.assertEqual(len(ss), 1)
             self.assertEqual((ss[0]["name"], ss[0]["model"], ss[0]["effort"]), ("proj-worker", "claude-opus-5-5", "medium"))
 
+    def test_the_reader_reads_the_context_of_a_transcript(self):
+        def reply(n, **more):
+            return dict({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {
+                "input_tokens": 2, "cache_read_input_tokens": n, "cache_creation_input_tokens": 100, "output_tokens": 8}}}, **more)
+        boundary = {"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 9, "postTokens": 170}}
+        synthetic = {"type": "assistant", "message": {"model": "<synthetic>", "usage": {"input_tokens": 0}}}
+        cases = {"last": ([reply(500), reply(700), reply(3, isSidechain=True), synthetic], 810),
+                 "compacted": ([reply(700), boundary], 170), "after": ([reply(700), boundary, reply(200)], 310),
+                 "none": ([{"type": "assistant", "message": {"model": "claude-opus-5-5"}}], None)}
+        with tempfile.TemporaryDirectory() as home:
+            d = os.path.join(home, ".claude", "projects", "-x-proj")
+            os.makedirs(d)
+            for name, (entries, _) in cases.items():
+                with open(os.path.join(d, name + ".jsonl"), "w") as f:
+                    for e in [{"type": "custom-title", "customTitle": name}] + entries:
+                        f.write(json.dumps(e, separators=(",", ":")) + "\n")
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True,
+                                 env=dict(os.environ, HOME=home, USERPROFILE=home),
+                                 stdout=subprocess.PIPE, universal_newlines=True).stdout
+            self.assertEqual({s["name"]: s["context"] for s in qc.parse_sessions(out, "m")},
+                             {name: want for name, (_, want) in cases.items()})
+
+    def test_context_limit(self):
+        opus = {"model": "claude-opus-5-5", "context": 854000}
+        self.assertEqual(qc.context_limit(opus), 1000000)
+        self.assertEqual(qc.context_limit(opus, {"claude-opus-*": 500000}), 500000, "the config's goes first")
+        self.assertEqual(qc.context_limit({"model": "gemini-4-neon", "context_limit": 512000}), 512000)
+        self.assertIsNone(qc.context_limit({"model": "gemini-4-neon"}))
+
     def test_the_reader_reads_an_antigravity_conversation(self):
         import sqlite3
 
@@ -292,7 +321,8 @@ class Sessions(unittest.TestCase):
             d = sqlite3.connect(os.path.join(base, "conversations", "abcd1234-0.db"))
             d.execute("create table gen_metadata ( idx integer, data blob )")
             d.execute("insert into gen_metadata values ( 1, ? )", (ld(3, ld(28, b"gemini-4-neon-high")) + ld(1, ld(19, b"gemini-4-neon")),))
-            d.execute("insert into gen_metadata values ( 2, ? )", (ld(1, ld(19, b"gemini-4-neon")),))
+            used = ld(9, ld(10, vi(1 << 3) + vi(311928) + vi(4 << 3) + vi(512000)))
+            d.execute("insert into gen_metadata values ( 2, ? )", (ld(1, used + ld(19, b"gemini-4-neon")),))
             d.commit(); d.close()
             env = dict(os.environ, HOME=home, USERPROFILE=home)
             out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True, env=env,
@@ -300,6 +330,7 @@ class Sessions(unittest.TestCase):
             ss = qc.parse_sessions(out, "m")
             self.assertEqual([(s["tool"], s["name"], s["model"], s["effort"], s["cwd"]) for s in ss],
                              [("agy", "gem-w1", "gemini-4-neon", "high", "/x/proj")])
+            self.assertEqual((ss[0]["context"], ss[0]["context_limit"]), (311928, 512000))
             self.assertIsNone(qc.model_flag(ss[0], self.ALLOWED))
             self.assertEqual(qc.model_short("gemini-4-neon"), "gemini-4-neon")
 
@@ -417,6 +448,15 @@ class TaskGraphSync(unittest.TestCase):
         {"name": "server1", "targets": ["me@server1.example"], "task_graph": True},
         {"name": "laptop1", "targets": ["me@laptop1.example"]},
     ]}
+
+    def test_profiles_carry_every_machines_context(self):
+        ss = [{"machine": "server1", "name": "a", "model": "m", "effort": "low", "context": 5, "context_limit": 10, "last_s": 2},
+              {"machine": "other", "name": "b", "model": "m", "effort": "low", "context": 7, "context_limit": 10, "last_s": 3},
+              {"machine": "other", "name": "a", "model": "x", "context": 1, "context_limit": 10, "last_s": 1}]
+        got = {p["name"]: p for p in qc.task_graph_profiles(ss, "server1")["profiles"]}
+        self.assertEqual(got["a"], {"name": "a", "model": "m", "effort": "low", "context_used": 5, "context_limit": 10,
+                                    "context_at": 2000}, "the newest of two")
+        self.assertEqual(got["b"], {"name": "b", "context_used": 7, "context_limit": 10, "context_at": 3000})
 
     def test_profiles_of_one_machine_with_a_name(self):
         self.assertEqual(qc.task_graph_profiles(self.SESSIONS, "server1"),

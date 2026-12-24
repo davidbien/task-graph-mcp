@@ -322,6 +322,7 @@ def sessions_of(cfg, reports, seats=()):
             expected = cfg.get("expected_model")
             if seat.get("model") and (s.get("tool") or "claude") == "claude":
                 expected = qc.model_short(seat["model"]).split(" ")[0]
+            s["context_limit"] = qc.context_limit(s, cfg.get("context_limits"))
             s["flag"] = qc.model_flag(s, cfg.get("models_allowed"), expected)
             if seat.get("effort"):
                 s["wants"] = seat["effort"]
@@ -596,6 +597,7 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
         if not rep.get("reachable") or rep.get("os") not in ("Linux", "Darwin"):
             continue
         payload = qc.task_graph_profiles(sessions, m["name"])
+        payload["context_warn_pct"] = int(cfg.get("context_warn_pct", 80))
         if directives is not None:
             payload["directives"] = qc.task_graph_directives(directives)
         elif not payload["profiles"]:

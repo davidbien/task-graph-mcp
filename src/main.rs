@@ -1439,30 +1439,40 @@ enum WorkerProfilesPayload {
     List(Vec<task_graph_mcp::db::agents::WorkerProfileInput>),
     Envelope {
         profiles: Vec<task_graph_mcp::db::agents::WorkerProfileInput>,
+        /// Tell a seat's coordinator when its context is this full; left out or 0: tell nobody.
+        #[serde(default)]
+        context_warn_pct: i64,
     },
 }
 
-/// `POST /api/workers/profiles`: the quota poller's model and effort for each seat it sees.
+/// `POST /api/workers/profiles`: the quota poller's model, effort and context for each seat it sees; tells a seat's
+/// coordinator when its context has become `context_warn_pct` full.
 /// Updates seats that exist; reports, never creates, the rest.
 async fn api_sync_worker_profiles(
     State(server): State<TaskGraphServer>,
     Json(payload): Json<WorkerProfilesPayload>,
 ) -> Response {
-    let profiles = match payload {
-        WorkerProfilesPayload::List(v) => v,
-        WorkerProfilesPayload::Envelope { profiles } => profiles,
+    let (profiles, warn_pct) = match payload {
+        WorkerProfilesPayload::List(v) => (v, 0),
+        WorkerProfilesPayload::Envelope {
+            profiles,
+            context_warn_pct,
+        } => (profiles, context_warn_pct),
     };
     let db = Arc::clone(&server.tool_handler.load().db);
-    let res = tokio::task::spawn_blocking(move || db.sync_worker_profiles(&profiles))
-        .await
-        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
-        .and_then(|r| r);
+    let res = tokio::task::spawn_blocking(move || {
+        let synced = db.sync_worker_profiles(&profiles)?;
+        Ok((synced, db.warn_full_contexts(warn_pct)?))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))
+    .and_then(|r| r);
     match res {
-        Ok(result) => {
-            if !result.updated.is_empty() {
+        Ok((result, told)) => {
+            if !result.updated.is_empty() || !told.is_empty() {
                 server.broadcast_mutations(&[MutationKind::AgentChanged], "http_worker_profiles");
             }
-            Json(json!({ "ok": true, "updated": result.updated, "unchanged": result.unchanged, "unknown": result.unknown }))
+            Json(json!({ "ok": true, "context_warned": told, "updated": result.updated, "unchanged": result.unchanged, "unknown": result.unknown }))
                 .into_response()
         }
         Err(e) => (
@@ -3201,6 +3211,15 @@ mod http_tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["updated"], json!([]));
         assert_eq!(parsed["unchanged"], json!(["gem-1", "opus-1"]));
+
+        // Its context too; with nobody to tell, or no warning asked for, it is only kept.
+        let ctx =
+            r#"{"profiles":[{"name":"gem-1","context_used":9,"context_limit":10,"context_at":5}]}"#;
+        let (st, _, body) = raw_http(addr, "POST", "/api/workers/profiles", auth, ctx).await;
+        assert_eq!(st, 200, "context body={}", body);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["updated"], json!(["gem-1"]));
+        assert_eq!(parsed["context_warned"], json!([]));
 
         // Seats: one list - auth, each seat's tree, model and effort, a down flag.
         let (st_unauth, _, _) = raw_http(addr, "GET", "/api/seats", &[], "").await;

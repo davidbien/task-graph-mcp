@@ -1580,7 +1580,8 @@ impl Database {
             }
             let mut stmt = conn.prepare(
                 "SELECT w.id, wt.project, wt.machine, wt.path, w.model_kind, w.effort, w.pool, w.last_heartbeat,
-                        t.id, t.title, t.status, g.effort, g.class
+                        t.id, t.title, t.status, g.effort, g.class,
+                        w.context_used, w.context_limit, w.context_at
                  FROM workers w
                  LEFT JOIN worktrees wt ON wt.id = w.worktree_id
                  LEFT JOIN ( SELECT worker_id, id, title, status,
@@ -1607,11 +1608,12 @@ impl Database {
                     r.get::<_, Option<String>>(10)?,
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, Option<String>>(12)?,
+                    crate::types::ContextUse::from_columns(r.get(13)?, r.get(14)?, r.get(15)?),
                 ))
             })?;
             let mut seats = Vec::new();
             for r in rows {
-                let (id, project, machine, tree, model, effort, pool, hb, task, title, status, wanted, class) = r?;
+                let (id, project, machine, tree, model, effort, pool, hb, task, title, status, wanted, class, context) = r?;
                 let coordinates = coordinators.get(&id).cloned();
                 let project = project.or_else(|| coordinates.clone());
                 seats.push(json!({
@@ -1622,6 +1624,7 @@ impl Database {
                     "tree": tree,
                     "model": model,
                     "effort": effort,
+                    "context": context,
                     "pool": pool,
                     "task": task,
                     "task_title": title,

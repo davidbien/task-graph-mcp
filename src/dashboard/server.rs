@@ -326,7 +326,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
         let proj_html = html_escape(proj);
 
         html.push_str(&format!(
-            r#"<tr class="coord-row"><td><strong>{names_html}</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{model_html}</td><td>{effort_html}</td><td><span class="muted">coord</span></td></tr>"#
+            r#"<tr class="coord-row"><td><strong>{names_html}</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{model_html}</td><td>{effort_html}</td><td><span class="muted">coord</span></td></tr>"#,
         ));
         for w in &members {
             append_worker_row(&mut html, w);
@@ -452,6 +452,26 @@ fn format_time_ago(ms_ago: i64) -> (String, &'static str) {
     (text, class)
 }
 
+/// What is left of a seat's context: a bar and the percentage, amber once its coordinator is told ( the poller's
+/// default, 80 % full ), red where a session soon compacts by itself.
+fn context_html(c: Option<&crate::types::ContextUse>) -> String {
+    let Some(c) = c else {
+        return r#"<span class="time-ago">-</span>"#.to_string();
+    };
+    let left = 100 - c.percent();
+    let level = match left {
+        ..=10 => " full",
+        11..=20 => " high",
+        _ => "",
+    };
+    format!(
+        r#"<span class="ctx{level}" title="{}k of {}k tokens used, as of its last reply {}"><span class="ctx-bar"><i style="width:{left}%"></i></span>{left}%</span>"#,
+        c.used / 1000,
+        c.limit / 1000,
+        format_time_ago(now_ms() - c.at).0,
+    )
+}
+
 /// Rank of an effort level, for sorting: low < medium < high < xhigh < max; none or unknown first.
 fn effort_rank(effort: Option<&str>) -> u8 {
     match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
@@ -469,13 +489,14 @@ fn effort_rank(effort: Option<&str>) -> u8 {
 fn worker_sort_attrs(w: &crate::types::WorkerInfo, task: &str) -> String {
     let attr = html_escape;
     format!(
-        r#"data-k-id="{}" data-k-co="{}" data-k-project="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-workspace="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
+        r#"data-k-id="{}" data-k-co="{}" data-k-project="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-context="{}" data-k-workspace="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
         attr(&w.id.to_lowercase()),
         u8::from(worker_is_coordinator(w)),
         attr(&seat_project(&w.id).to_lowercase()),
         attr(&task.to_lowercase()),
         attr(&w.model_kind.as_deref().unwrap_or("").to_lowercase()),
         effort_rank(w.effort.as_deref()),
+        w.context.map_or(101, |c| 100 - c.percent()),
         attr(&w.worktree_id.as_deref().unwrap_or("").to_lowercase()),
         w.registered_at,
         w.last_heartbeat,
@@ -531,6 +552,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <th class="sortable" data-sort="task">Task</th>
                 <th class="sortable" data-sort="model">Model</th>
                 <th class="sortable" data-sort="effort" data-num="1">Effort</th>
+                <th class="sortable" data-sort="context" data-num="1">Context left</th>
                 <th class="sortable" data-sort="workspace">Workspace</th>
                 <th class="sortable" data-sort="registered" data-num="1">Registered</th>
                 <th class="sortable" data-sort="heartbeat" data-num="1">Last Heartbeat</th>
@@ -598,13 +620,14 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <td>{task_html}</td>
                 <td>{model_html}</td>
                 <td>{effort_html}</td>
+                <td>{context_html}</td>
                 <td>{workspace_html}</td>
                 <td><span class="time-ago">{registered_text}</span></td>
                 <td><span class="time-ago {heartbeat_class}">{heartbeat_text}</span></td>
                 <td>{claim_count}</td>
             </tr>
             <tr id="worker-detail-{worker_id_attr}" class="detail-row">
-                <td colspan="11">
+                <td colspan="12">
                     <div class="detail-content"
                          hx-get="/api/workers/{worker_id_attr}/details"
                          hx-trigger="load-details"
@@ -619,6 +642,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             worker_id_escaped = worker_id_escaped,
             model_html = model_html,
             effort_html = effort_html,
+            context_html = context_html(worker.context.as_ref()),
             workspace_html = workspace_html,
             status_class = status_class,
             co_html = if worker_is_coordinator(worker) { "&#10005;" } else { "" },
@@ -3510,19 +3534,31 @@ mod tests {
             pool: None,
             model_kind: Some("Neon".into()),
             effort: Some("High".into()),
+            context: Some(crate::types::ContextUse {
+                used: 854_000,
+                limit: 1_000_000,
+                at: 0,
+            }),
             worktree_id: None,
             lease_role: None,
         };
         let a = worker_sort_attrs(&w, "Working T-1: Fix");
         assert_eq!(
             a,
-            r#"data-k-id="neon1-box-alpha" data-k-co="0" data-k-project="alpha" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+            r#"data-k-id="neon1-box-alpha" data-k-co="0" data-k-project="alpha" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-context="15" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
         );
         let mut c = w.clone();
         c.id = "orc-alpha".into();
         c.tags = vec!["coordinator".into(), "project:alpha".into()];
         assert!(worker_sort_attrs(&c, "idle").contains(r#"data-k-co="1" data-k-project="alpha""#));
         assert!(effort_rank(None) < effort_rank(Some("low")));
+        let bar = context_html(w.context.as_ref());
+        assert!(
+            bar.contains(r#"class="ctx high""#)
+                && bar.contains("width:15%")
+                && bar.contains("854k of 1000k tokens used")
+        );
+        assert!(!context_html(None).contains("ctx"));
         let t = |id: &str, title: Option<&str>, st: &str| {
             (id.to_string(), title.map(String::from), st.to_string())
         };

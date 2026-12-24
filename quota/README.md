@@ -131,6 +131,8 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 |---|---|---|
 | `machines` | this machine alone, `"targets": ["local"]`, `"task_graph": true` | `[ { name, targets, task_graph?, enabled? } ]`. `targets` are `local` or `user@host` for SSH, tried in order ( a dual-boot machine may list one a system ). `task_graph`: post this machine's sessions and the directives to the task-graph server on it. |
 | `ssh` | | `identity`, `config_file`, `connect_timeout_s` ( 8 ), `probe_timeout_s` ( 60 ) |
+| `context_warn_pct` | `80` | A seat's context this full: its coordinator gets one notice; 0: never |
+| `context_limits` | `{}` | `{ model pattern: tokens }`, before the built-in ones ( `claude-haiku-*` 200000, other Claude models 1000000 ) |
 | `seats` | `[]` | `[ { name, role, pool?, model?, effort?, machine? } ]`: `role` is `coordinator` or `worker`. A worker seat with a `pool` gets the reserve's directives even when not running. `effort` and `model` are what the seat should run: the Sessions table marks a session `BELOW` or `above` its effort, and flags another model |
 | `seats_command` | | as `--seats-command` |
 | `coordinator_patterns` | `[]` | fnmatch patterns of seat names that are coordinators ( `"coord-*"` ) |
@@ -171,6 +173,11 @@ the SSH the probe used, so the token never leaves that machine and the server ma
 
 - `POST /api/workers/profiles`: each named session's model and effort. The server updates the seats it knows by
   name and never creates one, so the dashboard's Model and Effort columns show what each session really runs.
+  With them goes how full each session's context is, for the sessions of every machine: a Claude transcript has the
+  tokens of its last reply ( the limit is by model: `context_limits` ), Antigravity's record has both ( field 1.9.10,
+  found by reading the files; it is what `agy`'s own status line shows, checked with 1.6.3 ). The Workers page shows
+  what is left. A seat that is `context_warn_pct` full is told of to its project's coordinator, once, until it has
+  gone well down again; the seat itself is not disturbed.
 - `POST /api/directives/sync`: the poll's directives, whole; the server clears what is gone ( its own, never a
   coordinator's ). Every coordinator's next tool call and `tg-wait` carry them; workers get none.
 
