@@ -1794,14 +1794,14 @@ fn spawn_question_watch(server: TaskGraphServer) {
     }
     let here = std::env::var("TG_MACHINE").unwrap_or_else(|_| "the server's machine".into());
     watch_questions(server.clone(), here, QUESTION_WATCH_TICK, || {
-        Some(rl::local_prompts())
+        Some(rl::local_look())
     });
     for (machine, host) in rl::seat_hosts() {
         watch_questions(
             server.clone(),
             machine,
             REMOTE_QUESTION_WATCH_TICK,
-            move || rl::remote_prompts(&host),
+            move || rl::remote_look(&host),
         );
     }
 }
@@ -1812,7 +1812,7 @@ fn watch_questions(
     server: TaskGraphServer,
     machine: String,
     every: std::time::Duration,
-    read: impl Fn() -> Option<std::collections::HashMap<String, String>> + Send + Sync + 'static,
+    read: impl Fn() -> Option<task_graph_mcp::remote_links::Look> + Send + Sync + 'static,
 ) {
     use task_graph_mcp::remote_links as rl;
     let shutdown = server.shutdown_token.clone();
@@ -1831,9 +1831,17 @@ fn watch_questions(
             let machine = machine.clone();
             let (read, seen, ntfy_url) = (Arc::clone(&read), Arc::clone(&seen), ntfy_url.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let Some(prompts) = read() else {
+                let Some(rl::Look {
+                    prompts,
+                    claude_links,
+                }) = read()
+                else {
                     return Default::default();
                 };
+                let changed = rl::correct_links(&db, &claude_links);
+                if !changed.is_empty() {
+                    info!("Links set right: {}", changed.join(", "));
+                }
                 let Ok(mut seen) = seen.lock() else {
                     return Default::default();
                 };

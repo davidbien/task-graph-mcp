@@ -198,16 +198,60 @@ pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Va
     ask_host(host, &q)
 }
 
-/// The questions on the seats' screens of another machine, as local_prompts gives this one's; None when it did not answer.
-pub fn remote_prompts(host: &str) -> Option<HashMap<String, String>> {
-    let v = ask_host(host, &serde_json::json!({ "all": true }))?;
-    Some(
-        v.get("screens")?
+/// One look at a machine's seats: the questions on their screens, and the links its Claude sessions have now.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub prompts: HashMap<String, String>,
+    pub claude_links: HashMap<String, String>,
+}
+
+/// This machine's.
+pub fn local_look() -> Look {
+    Look {
+        prompts: local_prompts(),
+        claude_links: read_claude_sessions(),
+    }
+}
+
+/// Another machine's; None when it did not answer.
+pub fn remote_look(host: &str) -> Option<Look> {
+    look_from(&ask_host(host, &serde_json::json!({ "all": true }))?)
+}
+
+fn look_from(v: &serde_json::Value) -> Option<Look> {
+    let links = v.get("links").and_then(|l| l.as_object());
+    Some(Look {
+        prompts: v
+            .get("screens")?
             .as_object()?
             .iter()
             .filter_map(|(seat, text)| Some((seat.clone(), find_prompt(text.as_str()?)?)))
             .collect(),
-    )
+        claude_links: links
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, id)| {
+                let id = id.as_str().filter(|i| i.starts_with("session_"))?;
+                Some((name.clone(), format!("https://claude.ai/code/{id}")))
+            })
+            .filter(|(_, l)| crate::tools::agents::valid_remote_url(l))
+            .collect(),
+    })
+}
+
+/// Set right the link of each known seat whose Claude session has another now: one restarted, or connected again, gets
+/// a new link, and the one it sent opens an archived session ( David, 2026-12-24 ). Gives the seats changed.
+pub fn correct_links(db: &crate::db::Database, live: &HashMap<String, String>) -> Vec<String> {
+    let stored = db.worker_remote_urls().unwrap_or_default();
+    let mut changed: Vec<String> = live
+        .iter()
+        .filter(|(seat, link)| stored.get(*seat) != Some(*link))
+        .filter(|(seat, _)| matches!(db.get_worker(seat), Ok(Some(_))))
+        .filter(|(seat, link)| db.set_worker_remote_url(seat, Some(link)).is_ok())
+        .map(|(seat, _)| seat.clone())
+        .collect();
+    changed.sort();
+    changed
 }
 
 /// Run seat_screen.py on `host` with the request `q`: its answer.

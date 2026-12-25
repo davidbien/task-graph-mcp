@@ -1969,6 +1969,23 @@ async fn a_dropped_seat_is_brought_back_by_its_wait_with_its_tags() {
     assert!(!w["events"].to_string().contains("[seat]"), "{}", w);
 }
 
+/// A link a seat sent which its session no longer has is set right, whoever else is listed.
+#[tokio::test]
+async fn a_stale_claude_link_is_set_right() {
+    let (db, _notify, handler, ctx) = make_env();
+    let link = |n: &str| format!("https://claude.ai/code/session_{n}");
+    let args = json!({ "worker_id": "opus8-qa", "remote_url": link("old") });
+    handler.call_tool("connect", args, &ctx).await.unwrap();
+    let live = std::collections::HashMap::from([
+        ("opus8-qa".to_string(), link("new")),
+        ("no seat".to_string(), link("other")),
+    ]);
+    use task_graph_mcp::remote_links::correct_links;
+    assert_eq!(correct_links(&db, &live), vec!["opus8-qa".to_string()]);
+    assert_eq!(db.worker_remote_urls().unwrap()["opus8-qa"], link("new"));
+    assert!(correct_links(&db, &live).is_empty());
+}
+
 /// task-SEAT-QUESTION-1: a question on a seat's screen goes to its project's coordinators by notice and to the owner's
 /// phone, with its link, once a question; again only when it shows another, or asks again after an answer.
 #[tokio::test]
