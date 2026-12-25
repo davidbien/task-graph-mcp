@@ -281,7 +281,11 @@ fn ask_host(host: &str, q: &serde_json::Value) -> Option<serde_json::Value> {
 /// The command line for the other machine's shell, sh or cmd.exe: the script as base64, which neither reads wrongly.
 fn remote_command() -> String {
     use base64::Engine;
-    let code = base64::engine::general_purpose::STANDARD.encode(include_str!("seat_screen.py"));
+    let script: Vec<&str> = include_str!("seat_screen.py")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let code = base64::engine::general_purpose::STANDARD.encode(script.join("\n"));
     let run = format!("-c \"import base64;exec(base64.b64decode('{code}'))\"");
     format!("python3 {run} || py -3 {run}")
 }
@@ -458,7 +462,7 @@ pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String
     links
 }
 
-/// Every seat's link as David's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
+/// Every seat's link as the supervisor's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
 /// TG_DASHBOARD_URL ( no such address: no link ).
 pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     let base = std::env::var("TG_DASHBOARD_URL").ok();
@@ -484,8 +488,9 @@ pub fn ntfy_url() -> Option<String> {
         .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
 }
 
-/// The phone notice of a seat which needs the owner himself ( `ask` with `needs_david` ): title, body.
-pub fn needs_david_notice(seat: &str, question: &str, link: Option<&str>) -> (String, String) {
+/// The phone notice of a seat which needs the supervisor ( the person over the coordinators; `ask` with
+/// `needs_supervisor` ): title, body.
+pub fn needs_supervisor_notice(seat: &str, question: &str, link: Option<&str>) -> (String, String) {
     let line = one_line(question);
     let mut title: String = line.chars().take(120).collect();
     if title.len() < line.len() {
@@ -511,6 +516,21 @@ fn is_seat(db: &crate::db::Database, name: &str) -> bool {
             && db
                 .list_projects()
                 .is_ok_and(|ps| ps.iter().any(|p| p.key == seat_project(name))))
+}
+
+/// The questions which stood on their screens at the look before too ( `last`, which becomes this one's ): one there for a
+/// moment is being answered, as Claude Code's folder-trust screen is by tg-start-seat.
+pub fn standing(
+    last: &mut HashMap<String, String>,
+    now: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let both = now
+        .iter()
+        .filter(|(seat, q)| last.get(*seat) == Some(*q))
+        .map(|(seat, q)| (seat.clone(), q.clone()))
+        .collect();
+    *last = now;
+    both
 }
 
 /// What one look at the seats' screens did ( task-SEAT-QUESTION-1 ).
@@ -604,6 +624,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_question_there_for_a_moment_is_none() {
+        let look = |q: &str| HashMap::from([("a1-x".to_string(), q.to_string())]);
+        let mut last = HashMap::new();
+        assert!(standing(&mut last, look("Trust this folder?")).is_empty());
+        assert!(standing(&mut last, HashMap::new()).is_empty());
+        assert!(standing(&mut last, look("Run this?")).is_empty());
+        assert_eq!(standing(&mut last, look("Run this?")), look("Run this?"));
+        assert!(standing(&mut last, look("Another?")).is_empty());
+    }
+
+    #[test]
     fn a_codex_seats_link_is_whole_on_the_phone() {
         let base = Some("https://box.ts.net/");
         assert_eq!(
@@ -618,14 +649,15 @@ mod tests {
     #[test]
     fn the_phone_notice_names_the_seat_and_carries_its_link() {
         let q = "Unlock the Studio's keychain:\nsecurity unlock-keychain";
-        let (title, body) = needs_david_notice("sol1-box-alpha", q, Some("https://box/seat/s"));
+        let (title, body) =
+            needs_supervisor_notice("sol1-box-alpha", q, Some("https://box/seat/s"));
         assert_eq!(
             title,
             "sol1-box-alpha needs you: Unlock the Studio's keychain: security unlock-keychain"
         );
         assert!(body.starts_with(q) && body.ends_with("https://box/seat/s"));
         assert!(
-            needs_david_notice("a", &"\u{e9}".repeat(300), None)
+            needs_supervisor_notice("a", &"\u{e9}".repeat(300), None)
                 .0
                 .ends_with('\u{2026}')
         );

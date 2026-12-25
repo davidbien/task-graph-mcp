@@ -265,11 +265,18 @@ def codex_exe():
     raise SystemExit("tg-codex-seat: codex is not installed here")
 
 
+def pane_target(seat, pane, place="0.0", windows=os.name == "nt"):
+    """How tmux is told which pane: its id, but on Windows its place in the seat's session, as psmux calls the first pane
+    of every session %1, and an id reaches any of them ( the cabin PC, 2026-12-24 )."""
+    return "=%s:%s" % (seat, place) if windows else pane
+
+
 def stop(seat, timeout=60):
     """Escape until the seat's turn has ended, then its tmux session. 0: ended; 1: still working, so left as it is."""
     tmux = lambda *a: subprocess.run(["tmux", *a], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    rows = [ln.split() for ln in tmux("list-panes", "-s", "-t", "=" + seat, "-F", "#{pane_id} #{window_name}").stdout.splitlines()]
-    panes = [r[0] for r in rows if len(r) > 1 and r[1] != "helper"]
+    rows = [ln.split() for ln in tmux("list-panes", "-s", "-t", "=" + seat, "-F",
+                                     "#{pane_id} #{window_name} #{window_index}.#{pane_index}").stdout.splitlines()]
+    panes = [pane_target(seat, r[0], r[2]) for r in rows if len(r) > 2 and r[1] != "helper"]
     if not panes:
         print("tg-codex-seat: no tmux session %s with a Codex seat" % seat, file=sys.stderr)
         return 2
@@ -317,7 +324,7 @@ def main():
     w.add_argument("--start", help="the start sentence")
     w.add_argument("--start-file", help="a file which holds it ( Windows: no shell reads it on the way )")
     a = ap.parse_args()
-    a.pane = "%" + a.pane.lstrip("%")
+    a.pane = pane_target(a.seat, "%" + a.pane.lstrip("%"))
     if a.start_file:
         with open(a.start_file, encoding="utf-8") as f:
             a.start = f.read().strip()

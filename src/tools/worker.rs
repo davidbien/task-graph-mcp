@@ -82,12 +82,12 @@ pub fn get_tools() -> Vec<Tool> {
         ),
         make_tool(
             "ask",
-            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow). With needs_david=true it also goes to David's phone, with the link to your session: only for what David himself must do or decide.",
+            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow). With needs_supervisor=true it also goes to the phone of the supervisor ( the person over the coordinators ), with the link to your session: only for what the supervisor alone must do or decide.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
                 "task_id": { "type": "string", "description": "Task ID the question is about." },
                 "question": { "type": "string", "description": "Question for the coordinator." },
-                "needs_david": { "type": "boolean", "description": "true: only David can give this ( a sign-in, a permission, a locked screen, a decision that is his ). Sends the question to his phone with your session's link; he answers in your session. Its first line says what he must do. Never for status or progress." },
+                "needs_supervisor": { "type": "boolean", "description": "true: only the supervisor, the person over the coordinators, can give this ( a sign-in, a permission, a locked screen, a decision that is theirs ). Sends the question to the supervisor's phone with your session's link; it is answered in your session. Its first line says what to do. Never for status or progress." },
                 "status": { "type": "string", "description": "Leave this out. Optional status to move the task to (default: consult, where the workflow has it); the coordinator is woken whatever it is." }
             }),
             vec!["worker_id", "task_id", "question"],
@@ -733,7 +733,10 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         get_string(&args, "task_id").ok_or_else(|| ToolError::missing_field("task_id"))?;
     let question =
         get_string(&args, "question").ok_or_else(|| ToolError::missing_field("question"))?;
-    let needs_david = args.get("needs_david").and_then(Value::as_bool) == Some(true);
+    // `needs_david`: its name for its first hours, which seats started then still use.
+    let is_true = |k: &str| args.get(k).and_then(Value::as_bool) == Some(true);
+    let old_name = is_true("needs_david");
+    let needs_supervisor = is_true("needs_supervisor") || old_name;
     let target_status = get_string(&args, "status").unwrap_or_else(|| "consult".to_string());
 
     ensure_worker(handler, &worker_id, None)?;
@@ -749,11 +752,13 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         None,
     )?;
 
-    // The phone first, so that the coordinator's event says whether David has it.
-    let phone = needs_david.then(|| tell_david(handler, &worker_id, &question));
+    // The phone first, so that the coordinator's event says whether the supervisor has it.
+    let phone = needs_supervisor.then(|| tell_supervisor(handler, &worker_id, &question));
     let question = match phone {
-        Some(true) => format!("[on David's phone, he answers in the seat] {question}"),
-        Some(false) => format!("[for David, but his phone was NOT reached: pass it on] {question}"),
+        Some(true) => format!("[on the supervisor's phone, answered in the seat] {question}"),
+        Some(false) => {
+            format!("[for the supervisor, whose phone was NOT reached: pass it on] {question}")
+        }
         None => question,
     };
 
@@ -807,7 +812,10 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         "status": current_status
     });
     if let Some(sent) = phone {
-        out["on_davids_phone"] = json!(sent);
+        out["on_supervisors_phone"] = json!(sent);
+        if old_name {
+            out["on_davids_phone"] = json!(sent);
+        }
     }
     if let Some(n) = note {
         out["note"] = Value::String(n);
@@ -815,13 +823,13 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Send a seat's question to David's phone, with the link to its session. False when it could not be sent.
-fn tell_david(handler: &ToolHandler, seat: &str, question: &str) -> bool {
+/// Send a seat's question to the supervisor's phone, with the link to its session. False when it could not be sent.
+fn tell_supervisor(handler: &ToolHandler, seat: &str, question: &str) -> bool {
     use crate::remote_links as rl;
     let Some(url) = rl::ntfy_url() else {
         return false;
     };
     let link = rl::phone_links(&handler.db).remove(seat);
-    let (title, body) = rl::needs_david_notice(seat, question, link.as_deref());
+    let (title, body) = rl::needs_supervisor_notice(seat, question, link.as_deref());
     rl::send_ntfy(&url, &title, &body, link.as_deref())
 }

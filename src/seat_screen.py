@@ -11,7 +11,8 @@ def tmux(*a):
         return None
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 def answer():
-    fmt = "#{session_name}\t#{window_name}\t#{pane_id}"
+    # Not by #{pane_id}: psmux calls the first pane of every session %1.
+    fmt = "#{session_name}\t#{window_name}\t=#{session_name}:#{window_index}.#{pane_index}"
     rows = [l.split("\t") for l in (tmux("list-panes", "-a", "-F", fmt) or "").splitlines()]
     if Q.get("all"):
         first = {}

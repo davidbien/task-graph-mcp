@@ -1818,7 +1818,11 @@ fn watch_questions(
     let shutdown = server.shutdown_token.clone();
     let ntfy_url = rl::ntfy_url();
     let read = Arc::new(read);
-    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // ( the questions at the look before, those told ).
+    let seen = Arc::new(std::sync::Mutex::new((
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    )));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1845,6 +1849,8 @@ fn watch_questions(
                 let Ok(mut seen) = seen.lock() else {
                     return Default::default();
                 };
+                let (last, told) = &mut *seen;
+                let prompts = rl::standing(last, prompts);
                 let links = if prompts.is_empty() {
                     Default::default()
                 } else {
@@ -1852,7 +1858,7 @@ fn watch_questions(
                 };
                 rl::alert_new_questions(
                     &db,
-                    &mut seen,
+                    told,
                     &prompts,
                     &links,
                     &machine,

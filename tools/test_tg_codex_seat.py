@@ -158,5 +158,12 @@ class StartSeat(unittest.TestCase):
             self.assertEqual(run("gpt-a", "--resume").returncode, 2)
 
 
+class PaneTarget(unittest.TestCase):
+    def test_on_windows_a_pane_is_named_by_its_seat(self):
+        # psmux gives the first pane of every session the id %1.
+        self.assertEqual(cs.pane_target("sol1-pc-alpha", "%1", windows=True), "=sol1-pc-alpha:0.0")
+        self.assertEqual(cs.pane_target("sol1-box-alpha", "%7", windows=False), "%7")
+
+
 if __name__ == "__main__":
     unittest.main()

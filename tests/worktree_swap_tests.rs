@@ -2123,9 +2123,9 @@ async fn ask_is_offered_on_the_full_profile() {
     );
 }
 
-/// `needs_david` with no phone set up: the coordinator is told that David was not reached, and so is the seat.
+/// `needs_supervisor` with no phone set up: the coordinator is told that nobody was reached, and so is the seat.
 #[tokio::test]
-async fn a_question_for_david_which_did_not_reach_his_phone_says_so() {
+async fn a_question_for_the_supervisor_which_reached_no_phone_says_so() {
     let (db, _notify, handler, ctx) = make_env();
     let seat = "sol8-qa";
     for (tool, args) in [
@@ -2138,9 +2138,14 @@ async fn a_question_for_david_which_did_not_reach_his_phone_says_so() {
     ] {
         handler.call_tool(tool, args, &ctx).await.unwrap();
     }
-    let args = json!({ "worker_id": seat, "task_id": "qa-ask-3", "question": "Sign in", "needs_david": true });
-    let r = jv(handler.call_tool("ask", args, &ctx).await.unwrap());
-    assert_eq!(r["on_davids_phone"], false, "{r}");
+    // By its old name too, which seats started on 2026-12-24 use.
+    for (name, old) in [("needs_supervisor", false), ("needs_david", true)] {
+        let mut args = json!({ "worker_id": seat, "task_id": "qa-ask-3", "question": "Sign in" });
+        args[name] = json!(true);
+        let r = jv(handler.call_tool("ask", args, &ctx).await.unwrap());
+        assert_eq!(r["on_supervisors_phone"], false, "{r}");
+        assert_eq!(r.get("on_davids_phone").is_some(), old, "{r}");
+    }
     let evs = db.get_sequence_events_since(0, 1000).unwrap();
     assert!(evs.iter().any(|e| e.reason.as_deref().is_some_and(|r| {
         r.starts_with("question: ") && r.contains("NOT reached") && r.ends_with("Sign in")
