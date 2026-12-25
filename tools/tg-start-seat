@@ -697,6 +697,9 @@ def main():
             home = "%USERPROFILE%"
         else:
             home = ssh("echo %USERPROFILE%").stdout.strip()
+            if " " in home:   # "C:\\Users\\Ann Lee": schtasks, cmd and psmux each cut a path at its space. Its 8.3 name has none.
+                short = ssh('for %I in ("%USERPROFILE%") do @echo %~sI', check=False).stdout.strip()
+                home = short if short and " " not in short else home
             if ssh('if exist "%s\\*" (exit 0) else (exit 1)' % tree, check=False).returncode != 0:
                 print("tg-start-seat: %s is not a directory on %s" % (tree, HOST), file=sys.stderr)
                 return 2
