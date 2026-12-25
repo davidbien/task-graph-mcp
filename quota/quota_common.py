@@ -737,12 +737,19 @@ def _path(b, *fs):
     for f in fs:
         b = _field(b, f) if b else None
     return b
+def _rows(p, sql):
+    # On a Mac a database which agy has closed for now ( no -wal beside it ) opens only as one nobody writes.
+    try:
+        return sqlite3.connect("file:%s?mode=ro" % p, uri=True).execute(sql).fetchall()
+    except sqlite3.OperationalError:
+        if os.path.exists(p + "-wal"):
+            raise
+        return sqlite3.connect("file:%s?immutable=1" % p, uri=True).execute(sql).fetchall()
 LEVELS = ("low", "medium", "high", "xhigh", "max", "minimal")
 for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigravity*")):
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % os.path.join(base, "conversation_summaries.db"), uri=True)
-        rows = c.execute("select conversation_id, title, last_modified_time, workspace_uris from conversation_summaries"
-                         " where killed = 0").fetchall()
+        rows = _rows(os.path.join(base, "conversation_summaries.db"), "select conversation_id, title, last_modified_time,"
+                     " workspace_uris from conversation_summaries where killed = 0")
     except Exception:
         continue
     for cid, title, lmt, ws in rows:
@@ -754,8 +761,8 @@ for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigrav
             continue
         model = effort = ctx = lim = None
         try:
-            d = sqlite3.connect("file:%s?mode=ro" % os.path.join(base, "conversations", cid + ".db"), uri=True)
-            for (data,) in d.execute("select data from gen_metadata order by idx desc limit 200"):
+            for (data,) in _rows(os.path.join(base, "conversations", cid + ".db"),
+                                 "select data from gen_metadata order by idx desc limit 200"):
                 try:
                     full = _path(data, 3, 28)
                     bare = model or _path(data, 1, 19)

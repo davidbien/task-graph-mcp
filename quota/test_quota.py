@@ -435,6 +435,21 @@ class Sessions(unittest.TestCase):
             self.assertEqual((ss[0]["context"], ss[0]["context_limit"]), (311928, 512000))
             self.assertIsNone(qc.model_flag(ss[0], self.ALLOWED))
             self.assertEqual(qc.model_short("gemini-4-neon"), "gemini-4-neon")
+            # One which agy has closed for now, on a Mac: it cannot be opened to read ( here as its folder takes no new file ),
+            # and its context stayed at an old 0% on the Workers page ( David, 2026-12-24 ).
+            if os.name != "nt" and os.getuid():
+                convs = os.path.join(base, "conversations")
+                d = sqlite3.connect(os.path.join(convs, "abcd1234-0.db"))
+                d.execute("pragma journal_mode = wal"); d.close()
+                os.chmod(convs, 0o555)
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        sqlite3.connect("file:%s/abcd1234-0.db?mode=ro" % convs, uri=True).execute("select * from gen_metadata")
+                    out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True, env=env,
+                                         stdout=subprocess.PIPE, universal_newlines=True).stdout
+                finally:
+                    os.chmod(convs, 0o755)
+                self.assertEqual(qc.parse_sessions(out, "m")[0]["context"], 311928)
 
     def test_a_model_change_commits_and_effort_does_not(self):
         cfg = {"commit_on_move_pts": 10, "heartbeat_hours": 12, "models_allowed": self.ALLOWED, "expected_model": "opus"}
