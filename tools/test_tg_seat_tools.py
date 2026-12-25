@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -166,6 +167,35 @@ def run_checks():
                 dict(no_cfg, PATH=ssh_bin + os.pathsep + os.environ.get("PATH", "")))
         check("start-seat --host names a Claude session for its seat",
               p.returncode == 0 and "claude.exe --name opus1-pc-beta --model opus" in p.stdout, p.stdout + p.stderr)
+
+        # tg-start-seat: a client which is nowhere is said before anything starts, one off the PATH is found where it
+        # installs itself, and one which ends at once is not waited for ( the MacBook Air, 2026-12-24 )
+        if shutil.which("tmux"):
+            only = os.path.join(home, "onlybin")
+            os.makedirs(only, exist_ok=True)
+            for name in ("tmux", "sh", "zsh", "bash"):
+                if shutil.which(name):
+                    os.symlink(shutil.which(name), os.path.join(only, name))
+            own = tempfile.mkdtemp()         # a tmux server of its own
+            bare = dict(no_cfg, PATH=only, TMUX_TMPDIR=own)
+            seat_args = ["opus1-box-alpha", tree, "claude", "opus", "--no-bind", "--no-start"]
+            real = [d for d in ("/opt/homebrew/bin", "/usr/local/bin") if os.path.exists(os.path.join(d, "claude"))]
+            if not real:
+                p = run(START_SEAT, seat_args, home, bare)
+                check("start-seat: no claude anywhere: said, exit 2, nothing started",
+                      p.returncode == 2 and "claude is not on the PATH" in p.stderr, p.stdout + p.stderr)
+            local = os.path.join(home, ".local", "bin")
+            os.makedirs(local, exist_ok=True)
+            with open(os.path.join(local, "claude"), "w") as f:
+                f.write("#!/bin/sh\nexit 3\n")
+            os.chmod(os.path.join(local, "claude"), 0o755)
+            t0 = time.time()
+            p = run(START_SEAT, seat_args, home, bare)
+            check("start-seat: a client found off the PATH which ends at once is said at once",
+                  p.returncode == 1 and "session closed at once" in p.stderr and os.path.join(local, "claude") in p.stderr
+                  and time.time() - t0 < 20, p.stdout + p.stderr)
+            os.unlink(os.path.join(local, "claude"))
+            subprocess.run(["tmux", "kill-server"], env=dict(os.environ, TMUX_TMPDIR=own), capture_output=True)
 
         # tg-start-seat: an agy model must be a whole id of `agy models` ( a fake agy on PATH lists two and a
         # level-less one ); its level is the id's last word, and an --effort that disagrees is refused

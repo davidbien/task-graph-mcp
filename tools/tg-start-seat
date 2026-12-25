@@ -138,7 +138,9 @@ def start_codex_seat(seat, tree, cmd, start_sentence, no_start, home, model, eff
     else:
         tmux("new-session", "-d", "-s", seat, "-x", "200", "-y", "50", "-c", tree, *desktop_agent(), *cmd)
     pane_id = tmux("list-panes", "-t", "=%s:" % seat, "-F", "#{pane_id}").split()[0].lstrip("%")
-    if not wait_settled(seat):
+    settled = wait_settled(seat)
+    check_running(seat, cmd)
+    if not settled:
         print("tg-start-seat: %s's screen did not settle in 90 s; going on" % seat, file=sys.stderr)
     if CODEX_TRUST in pane(seat):
         if not re.search(r"›\s+1\.\s+" + CODEX_TRUST, pane(seat)):
@@ -219,7 +221,7 @@ def agy_models(home=None):
     if HOST:
         r = desktop_output('"%s\\.gemini\\bin\\agy.exe" models' % home, home)
     else:
-        exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
+        exe = find_client("agy")
         try:
             r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -277,12 +279,37 @@ AGY_TURBO = {"agentMode": "accept-edits", "allowNonWorkspaceAccess": True, "enab
              "artifactReviewPolicy": "always-proceed"}
 
 
+CLIENT_PLACES = ("~/.local/bin", "~/.npm-global/bin", "~/.gemini/bin", "/opt/homebrew/bin", "/usr/local/bin")
+
+
+def find_client(name):
+    """The client's full path: from the PATH, else from where the clients install themselves, as a tmux window's shell may
+    have a short PATH ( the MacBook Air's `keep`, 2026-12-24 ). Its bare name when it is nowhere."""
+    found = [os.path.join(os.path.expanduser(d), name) for d in CLIENT_PLACES]
+    return shutil.which(name) or next((f for f in found if os.access(f, os.X_OK)), name)
+
+
+def check_client(cmd):
+    """Before anything is bound or started: the client must be there, or its session closes at once."""
+    if not shutil.which(cmd[0]):
+        print("tg-start-seat: %s is not on the PATH, nor in %s ( PATH: %s )" % (
+            cmd[0], ", ".join(CLIENT_PLACES), os.environ.get("PATH", "")), file=sys.stderr)
+        raise SystemExit(2)
+
+
+def check_running(seat, cmd):
+    """A session which closed while its screen was awaited: said at once."""
+    if not has_session(seat):
+        raise SystemExit("tg-start-seat: %s's session closed at once: its program ended. To see why, run it by hand in the "
+                         "seat's tree: %s" % (seat, " ".join(cmd)))
+
+
 def client_command(client, seat, model, effort):
     if client == "claude":
-        exe = shutil.which("claude") or os.path.expanduser("~/.npm-global/bin/claude")
+        exe = find_client("claude")
         return [exe, "-n", seat, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
     if client == "agy":
-        exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
+        exe = find_client("agy")
         return [exe, "--model", model, "--dangerously-skip-permissions",
                 "--settings", json.dumps(AGY_TURBO, separators=(",", ":"))]
     if client == "codex":     # unattended, as the other two: no approval prompts, no sandbox
@@ -405,6 +432,8 @@ def wait_settled(seat, timeout=90, quiet=3.0):
             last, since = text, time.time()
         elif text.strip() and time.time() - since >= quiet and time.time() - start >= 5:
             return True
+        if not text.strip() and not has_session(seat):
+            return False
         time.sleep(0.5)
     return False
 
@@ -740,6 +769,8 @@ def main():
         print("tg-start-seat: a tmux session %s already runs; stop it first" % a.seat, file=sys.stderr)
         return 2
 
+    if not HOST and not a.resume:
+        check_client(cmd)
     mcp = None
     if not a.no_bind:
         mcp = Mcp()
@@ -759,7 +790,9 @@ def main():
         start_in_desktop(a.seat, tree, cmd, home)
     else:
         tmux("new-session", "-d", "-s", a.seat, "-x", "200", "-y", "50", "-c", tree, *desktop_agent(), *cmd)
-    if not wait_settled(a.seat):
+    settled = wait_settled(a.seat)
+    check_running(a.seat, cmd)
+    if not settled:
         print("tg-start-seat: %s's screen did not settle in 90 s; going on" % a.seat, file=sys.stderr)
     for _ in range(8):      # a client's first run on a machine: each screen answered, in any order
         if claude_first_run(a.seat):
