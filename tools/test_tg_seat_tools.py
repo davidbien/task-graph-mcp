@@ -6,6 +6,8 @@ Run: python3 tools/test_tg_seat_tools.py   ( Windows: py tools\\test_tg_seat_too
 """
 import http.server
 import concurrent.futures
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -84,6 +86,24 @@ class FakeServer:
         self.srv.server_close()
 
 
+class FakeTime:
+    """time for a function that waits: sleeping only moves its clock."""
+    now = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def load_start_seat():
+    loader = importlib.machinery.SourceFileLoader("tg_start_seat", START_SEAT)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_start_seat", loader))
+    loader.exec_module(module)
+    return module
+
+
 def run_checks():
     failures = 0
 
@@ -112,6 +132,30 @@ def run_checks():
               d.get("bind", {}).get("machine") == short and d["bind"].get("project") == "alpha"
               and d["bind"].get("worktree") == "%s:%s" % (short, tree) and d["bind"].get("pool") == "claude",
               str(d))
+
+        # tg-start-seat: agy's /mcp panel, on a made-up screen: opened, read and always closed again
+        for shown, want in (("MCP Servers\n>  \u2713 task-graph  Tools: ask, files, +61 more", True),
+                            ("MCP Servers\n>  task-graph  initializing...", False)):
+            m = load_start_seat()
+            m.time = FakeTime()
+            screen = {"text": ">", "typed": []}
+
+            def tmux(*args, **_):
+                if args[0] == "capture-pane":
+                    return screen["text"]
+                screen["typed"].append(args[-1])
+                if args[-1] == "Enter":
+                    screen["text"] = shown
+                else:
+                    screen["text"] = ">" if args[-1] == "Escape" else "> " + args[-1]
+                return ""
+
+            m.tmux = tmux
+            got = m.load_mcp_tools("worker1-alpha")
+            check("start-seat %s agy's task-graph tools in its /mcp panel, and closes it"
+                  % ("sees" if want else "gives up on"),
+                  got is want and screen["text"] == ">" and screen["typed"].count("/mcp") == (1 if want else 2),
+                  str((got, screen)))
 
         # tg-start-seat: environment
         p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--dry-run"], home,

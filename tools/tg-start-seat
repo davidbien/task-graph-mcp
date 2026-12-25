@@ -25,9 +25,11 @@ What it does, in order:
      and reads the link it prints: https://antigravity.google.com/r/... or https://claude.ai/code/session_...
      ( Claude Code: else from ~/.claude/sessions/<pid>.json, by the seat's name ).
   4. set_remote_url in task-graph: the dashboard shows the seat's link at once.
-  5. Types the start sentence ( default: "You are <seat>; connect to task-graph and start." ).
+  5. agy only: opens its /mcp panel until task-graph's tools are listed, then closes it. agy connects its MCP servers
+     when the first message is sent, too late for that turn, however long it stood open before.
+  6. Types the start sentence ( default: "You are <seat>; connect to task-graph and start." ).
 
-A codex seat differs: Remote Control is the whole machine's, in the ChatGPT app, with no link ( steps 3 and 4 ), and step 5 is done by tg-codex-seat, a helper in a
+A codex seat differs: Remote Control is the whole machine's, in the ChatGPT app, with no link ( steps 3 and 4 ), and step 6 is done by tg-codex-seat, a helper in a
 second window of the seat's tmux session, which also types task-graph's events into it and wakes it after /clear and
 /compact ( its own head says why ). On a --host both tools are copied to the .local\\bin folder there first.
 
@@ -560,6 +562,36 @@ def turn_on_remote_control(seat, client, tries=3, timeout=25):
     return None
 
 
+MCP_PANEL = "MCP Servers"
+
+
+def load_mcp_tools(seat, tries=2, timeout=20):
+    """agy 1.6.4 connects its MCP servers when the first message is sent, so a server across the LAN misses that whole
+    turn: the seat has no task-graph tools and hunts the disk for a way in ( Air and cabin PC, 2026-12-25; waiting
+    longer first did not help ). Its /mcp panel connects them at once: open it until task-graph's tools are listed,
+    then close it. True when they were listed."""
+    listed = False
+    for _ in range(tries):
+        tmux("send-keys", "-t", "=%s:" % seat, "-l", "/mcp")
+        time.sleep(1.0)
+        if "/mcp" not in pane(seat):
+            tmux("send-keys", "-t", "=%s:" % seat, "C-u")
+            continue
+        tmux("send-keys", "-t", "=%s:" % seat, "Enter")
+        start = time.time()
+        while time.time() - start < timeout and not listed:
+            time.sleep(0.5)
+            listed = re.search(r"task-graph\s+Tools:", pane(seat)) is not None
+        for _ in range(5):      # never leave the panel open: it would swallow the start sentence
+            if MCP_PANEL not in pane(seat):
+                break
+            tmux("send-keys", "-t", "=%s:" % seat, "Escape")
+            time.sleep(1.0)
+        if listed:
+            break
+    return listed
+
+
 # ---- task-graph -----------------------------------------------------------------------------------------------------
 
 def connection():
@@ -832,6 +864,12 @@ def main():
         print("remote control: %s" % link)
     else:
         print("tg-start-seat: no Remote Control link seen in %s's pane" % a.seat, file=sys.stderr)
+    if a.client == "agy" and mcp:
+        if load_mcp_tools(a.seat):
+            print("task-graph's tools are loaded")
+        else:
+            print("tg-start-seat: %s's /mcp panel did not list task-graph's tools; its first turn may lack them"
+                  % a.seat, file=sys.stderr)
     if not a.no_start:
         wait_settled(a.seat, timeout=20, quiet=2.0)
         type_line(a.seat, start_sentence)
