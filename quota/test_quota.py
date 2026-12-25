@@ -749,6 +749,18 @@ class QuotaSettings(unittest.TestCase):
                                                                  "swap": True, "switch_to": "x"}}})["pools"],
                          {"claude": {"allow_credits": True, "time_limit": False}})
 
+    def test_an_early_refill_starts_the_rate_anew(self):
+        # Claude, 2026-12-25: 15 % to 100 %, the reset's time unchanged; its burn rates then showed 0.
+        old = [r("claude", "weekly", 20 - m / 10.0, 80 * H, age=(100 - m) * 60) for m in range(0, 51, 10)]
+        new = [r("claude", "weekly", 100 - m / 10.0, 80 * H, age=(40 - m) * 60) for m in range(0, 31, 10)]
+        now = r("claude", "weekly", 96, 80 * H)
+        rate, _ = qc.burn_rate(now, old + new, NOW, P)
+        self.assertAlmostEqual(rate, 6, delta=0.3)
+        for e in qc.shown_rates(now, old + new, NOW, P)[:2]:
+            self.assertAlmostEqual(e["rate_pct_per_hour"], 6, delta=0.3)
+        # Just refilled: no rate yet, not the average of a week which began before it.
+        self.assertIsNone(qc.burn_rate(r("claude", "weekly", 100, 80 * H), old, NOW, P)[0])
+
     def test_time_limit_off_ignores_the_burn_rate(self):
         hist = [r("antigravity_gemini", "weekly", 3 + 30 * m / 60.0, 3 * H, age=m * 60) for m in (45, 30, 15)]
         now = r("antigravity_gemini", "weekly", 3, 3 * H)

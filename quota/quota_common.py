@@ -379,12 +379,25 @@ def same_period(a, b):
     return abs(a["resets_at"] - b["resets_at"]) <= 300
 
 
+# A rise of this many points within one period is a refill, given early with the reset's time left as it was ( Gemini on
+#  2026-12-24, Claude on 2026-12-25 ); a smaller one is two machines' readings disagreeing.
+REFILL_PTS = 10
+
+
+def since_refill(r, history):
+    """( this period's readings up to r, oldest first, from its last refill on; whether there was a refill )."""
+    pts = [h for h in (history or ()) if h["pool"] == r["pool"] and h["window"] == r["window"] and same_period(h, r)]
+    pts = sorted({h["observed_at"] or 0: h for h in pts + [r]}.values(), key=lambda h: h["observed_at"] or 0)
+    for i in range(len(pts) - 1, 0, -1):
+        if pts[i]["remaining_pct"] - pts[i - 1]["remaining_pct"] >= REFILL_PTS:
+            return pts[i:], True
+    return pts, False
+
+
 def slope_over(r, history, now, minutes, min_span_minutes):
     """( percentage points an hour, basis ): the least-squares slope of this period's readings over the last
     `minutes`, once they span `min_span_minutes`; else None."""
-    pts = [h for h in (history or ()) if h["pool"] == r["pool"] and h["window"] == r["window"]
-           and same_period(h, r) and (h["observed_at"] or 0) >= now - minutes * 60]
-    pts = sorted({h["observed_at"]: h for h in pts + [r]}.values(), key=lambda h: h["observed_at"])
+    pts = [h for h in since_refill(r, history)[0] if (h["observed_at"] or 0) >= now - minutes * 60 or h is r]
     if len(pts) < 2 or pts[-1]["observed_at"] - pts[0]["observed_at"] < min_span_minutes * 60:
         return None
     ts = [(h["observed_at"] - pts[0]["observed_at"]) / 3600.0 for h in pts]
@@ -423,7 +436,7 @@ def burn_rate(r, history, now, policy):
         # The faster of the two: the short slope catches a burst, the long one sparse, coarse readings ( two 1%
         # steps 30 min apart read 2%/h while 3%/h was spent ).
         return max(found, key=lambda f: f[0])
-    if r.get("resets_at"):
+    if r.get("resets_at") and not since_refill(r, history)[1]:   # after a refill the window's start says nothing
         length = WINDOW_SECONDS.get(r["window"], WINDOW_SECONDS["weekly"])
         elapsed = now - (r["resets_at"] - length)
         if policy["rate_min_elapsed_minutes"] * 60 <= elapsed < length:

@@ -178,8 +178,10 @@
     // disagree by one or two. Null with under half an hour of the same week in hand.
     const HOVER_S = 3 * 3600, HOVER_MIN_S = 30 * 60;
     function rateAt(points, at) {
-        const near = points.filter(p => p[0] <= at[0] && p[0] >= at[0] - HOVER_S
+        let near = points.filter(p => p[0] <= at[0] && p[0] >= at[0] - HOVER_S
             && !(p[2] && at[2] && Math.abs(p[2] - at[2]) > 600));
+        // A rise of 10 points is an early refill ( the reset's time stays ): only what came after it counts.
+        for (let i = near.length - 1; i > 0; i--) if (near[i][1] - near[i - 1][1] >= 10) { near = near.slice(i); break; }
         if (near.length < 2 || at[0] - near[0][0] < HOVER_MIN_S) return null;
         const mean = k => near.reduce((a, p) => a + p[k], 0) / near.length, mt = mean(0), mv = mean(1);
         const up = near.reduce((a, p) => a + (p[0] - mt) * (p[1] - mv), 0), down = near.reduce((a, p) => a + (p[0] - mt) ** 2, 0);
