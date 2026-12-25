@@ -82,11 +82,12 @@ pub fn get_tools() -> Vec<Tool> {
         ),
         make_tool(
             "ask",
-            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow).",
+            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow). With needs_david=true it also goes to David's phone, with the link to your session: only for what David himself must do or decide.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
                 "task_id": { "type": "string", "description": "Task ID the question is about." },
                 "question": { "type": "string", "description": "Question for the coordinator." },
+                "needs_david": { "type": "boolean", "description": "true: only David can give this ( a sign-in, a permission, a locked screen, a decision that is his ). Sends the question to his phone with your session's link; he answers in your session. Its first line says what he must do. Never for status or progress." },
                 "status": { "type": "string", "description": "Leave this out. Optional status to move the task to (default: consult, where the workflow has it); the coordinator is woken whatever it is." }
             }),
             vec!["worker_id", "task_id", "question"],
@@ -732,6 +733,7 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         get_string(&args, "task_id").ok_or_else(|| ToolError::missing_field("task_id"))?;
     let question =
         get_string(&args, "question").ok_or_else(|| ToolError::missing_field("question"))?;
+    let needs_david = args.get("needs_david").and_then(Value::as_bool) == Some(true);
     let target_status = get_string(&args, "status").unwrap_or_else(|| "consult".to_string());
 
     ensure_worker(handler, &worker_id, None)?;
@@ -746,6 +748,14 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         None,
         None,
     )?;
+
+    // The phone first, so that the coordinator's event says whether David has it.
+    let phone = needs_david.then(|| tell_david(handler, &worker_id, &question));
+    let question = match phone {
+        Some(true) => format!("[on David's phone, he answers in the seat] {question}"),
+        Some(false) => format!("[for David, but his phone was NOT reached: pass it on] {question}"),
+        None => question,
+    };
 
     // The coordinator's wait must wake on every question. Only a real move to `consult` does that by itself: a
     // `status` the task already has changes nothing and leaves no event, and a wait does not watch `working` or
@@ -796,8 +806,22 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
         "task_id": task_id,
         "status": current_status
     });
+    if let Some(sent) = phone {
+        out["on_davids_phone"] = json!(sent);
+    }
     if let Some(n) = note {
         out["note"] = Value::String(n);
     }
     Ok(out)
+}
+
+/// Send a seat's question to David's phone, with the link to its session. False when it could not be sent.
+fn tell_david(handler: &ToolHandler, seat: &str, question: &str) -> bool {
+    use crate::remote_links as rl;
+    let Some(url) = rl::ntfy_url() else {
+        return false;
+    };
+    let link = rl::phone_links(&handler.db).remove(seat);
+    let (title, body) = rl::needs_david_notice(seat, question, link.as_deref());
+    rl::send_ntfy(&url, &title, &body, link.as_deref())
 }

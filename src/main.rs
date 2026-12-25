@@ -1700,9 +1700,7 @@ const NOTICE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_sec
 /// Post scheduled notices as they fall due ( N1 ), until the server shuts down.
 fn spawn_notice_scheduler(server: TaskGraphServer) {
     let shutdown = server.shutdown_token.clone();
-    let ntfy_url = std::env::var("TASK_GRAPH_NTFY_URL")
-        .ok()
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    let ntfy_url = task_graph_mcp::remote_links::ntfy_url();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(NOTICE_SCHEDULER_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1774,7 +1772,7 @@ async fn report_held_scheduled(
             format!("Held: scheduled notice #{}", f.id),
         );
         let _ = tokio::task::spawn_blocking(move || {
-            task_graph_mcp::remote_links::send_ntfy(&url, &title, &text, None)
+            task_graph_mcp::remote_links::send_ntfy(&url, &title, &text, None);
         })
         .await;
     }
@@ -1783,20 +1781,46 @@ async fn report_held_scheduled(
 /// How often the seats' screens are read for a question nobody has answered ( task-SEAT-QUESTION-1 ).
 const QUESTION_WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Watch the seats' tmux screens on this machine for a client's question ( a permission prompt, a multiple-choice
-/// question ): tell the seat's coordinators by notice and the owner by ntfy ( `TASK_GRAPH_NTFY_URL` ), with its Remote
-/// Control link, once a question ( task-SEAT-QUESTION-1 ).
+/// The same for the machines of TG_SEAT_HOSTS, each asked by ssh.
+const REMOTE_QUESTION_WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Watch the seats' tmux screens, on this machine and those of TG_SEAT_HOSTS, for a client's question ( a permission
+/// prompt, a multiple-choice question ): tell the seat's coordinators by notice and the owner by ntfy
+/// ( `TASK_GRAPH_NTFY_URL` ), with the seat's link, once a question ( task-SEAT-QUESTION-1 ).
 fn spawn_question_watch(server: TaskGraphServer) {
-    let shutdown = server.shutdown_token.clone();
-    let ntfy_url = std::env::var("TASK_GRAPH_NTFY_URL")
-        .ok()
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
-    if ntfy_url.is_none() {
+    use task_graph_mcp::remote_links as rl;
+    if rl::ntfy_url().is_none() {
         info!("Question watch: TASK_GRAPH_NTFY_URL not set, coordinators only");
     }
+    let here = std::env::var("TG_MACHINE").unwrap_or_else(|_| "the server's machine".into());
+    watch_questions(server.clone(), here, QUESTION_WATCH_TICK, || {
+        Some(rl::local_prompts())
+    });
+    for (machine, host) in rl::seat_hosts() {
+        watch_questions(
+            server.clone(),
+            machine,
+            REMOTE_QUESTION_WATCH_TICK,
+            move || rl::remote_prompts(&host),
+        );
+    }
+}
+
+/// One machine's watch, on its own: a machine that does not answer ( `read` gives None ) holds up no other, and its
+/// questions already told are not told again when it is back.
+fn watch_questions(
+    server: TaskGraphServer,
+    machine: String,
+    every: std::time::Duration,
+    read: impl Fn() -> Option<std::collections::HashMap<String, String>> + Send + Sync + 'static,
+) {
+    use task_graph_mcp::remote_links as rl;
+    let shutdown = server.shutdown_token.clone();
+    let ntfy_url = rl::ntfy_url();
+    let read = Arc::new(read);
     let seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(QUESTION_WATCH_TICK);
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -1804,23 +1828,29 @@ fn spawn_question_watch(server: TaskGraphServer) {
                 _ = tick.tick() => {}
             }
             let db = Arc::clone(&server.tool_handler.load().db);
-            let seen = Arc::clone(&seen);
-            let ntfy_url = ntfy_url.clone();
+            let machine = machine.clone();
+            let (read, seen, ntfy_url) = (Arc::clone(&read), Arc::clone(&seen), ntfy_url.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let prompts = task_graph_mcp::remote_links::local_prompts();
-                let mut links = task_graph_mcp::remote_links::local_remote_links();
-                links.extend(db.worker_remote_urls().unwrap_or_default());
+                let Some(prompts) = read() else {
+                    return Default::default();
+                };
                 let Ok(mut seen) = seen.lock() else {
                     return Default::default();
                 };
-                task_graph_mcp::remote_links::alert_new_questions(
+                let links = if prompts.is_empty() {
+                    Default::default()
+                } else {
+                    rl::phone_links(&db)
+                };
+                rl::alert_new_questions(
                     &db,
                     &mut seen,
                     &prompts,
                     &links,
+                    &machine,
                     &|title, body, click| {
                         if let Some(u) = ntfy_url.as_deref() {
-                            task_graph_mcp::remote_links::send_ntfy(u, title, body, click);
+                            rl::send_ntfy(u, title, body, click);
                         }
                     },
                 )

@@ -33,13 +33,13 @@ const PROMPT_TTL: Duration = Duration::from_secs(15);
 
 /// Footer words only a client's question or menu shows ( task-SEAT-QUESTION-1, read from live screens on
 /// 2026-12-18 ): Claude Code `↑/↓ to navigate · enter to select · esc to cancel`, `enter to confirm · esc to ...`;
-/// agy `↑/↓ Navigate · enter Select · esc Skip`.
+/// agy `↑/↓ Navigate · enter Select · esc Skip`; Codex ( 2026-12-24 ) `Press enter to confirm or esc to cancel`.
 const PROMPT_FOOTERS: &[&str] = &["enter to select", "enter to confirm", "enter select"];
 
 fn is_option_line(l: &str) -> bool {
     let t = l.trim_start();
     let rest = t
-        .strip_prefix('\u{276f}')
+        .strip_prefix(['\u{276f}', '\u{203a}'])
         .or_else(|| t.strip_prefix('>'))
         .map(str::trim_start);
     rest.is_some_and(|r| r.starts_with("1.") || r.starts_with("1)"))
@@ -64,7 +64,8 @@ pub fn find_prompt(screen: &str) -> Option<String> {
     let option_at = tail.iter().position(|l| is_option_line(l));
     let footer = lower.iter().enumerate().any(|(i, l)| {
         PROMPT_FOOTERS.iter().any(|f| l.contains(f))
-            || (option_at.is_some_and(|o| i > o) && l.contains("esc to cancel"))
+            || (option_at.is_some_and(|o| i > o)
+                && (l.contains("esc to cancel") || l.contains("enter continue")))
     });
     if !agy_needs && !footer {
         return None;
@@ -88,6 +89,10 @@ pub fn find_prompt(screen: &str) -> Option<String> {
                 .find(|l| !l.is_empty())
         })
         .unwrap_or_else(|| "waits for an answer".to_string());
+    // Codex shows the command on the line above the choices.
+    if let Some(cmd) = question.strip_prefix("$ ") {
+        question = format!("Run this command? {}", cmd);
+    }
     if let Some(r) = lower
         .iter()
         .rposition(|l| l.trim().starts_with("requesting permission for"))
@@ -190,6 +195,23 @@ pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Va
         SeatOp::Press(k) if KEYS.contains(&k.as_str()) => q["key"] = k.as_str().into(),
         SeatOp::Press(_) => return Some(serde_json::json!({ "ok": false })),
     }
+    ask_host(host, &q)
+}
+
+/// The questions on the seats' screens of another machine, as local_prompts gives this one's; None when it did not answer.
+pub fn remote_prompts(host: &str) -> Option<HashMap<String, String>> {
+    let v = ask_host(host, &serde_json::json!({ "all": true }))?;
+    Some(
+        v.get("screens")?
+            .as_object()?
+            .iter()
+            .filter_map(|(seat, text)| Some((seat.clone(), find_prompt(text.as_str()?)?)))
+            .collect(),
+    )
+}
+
+/// Run seat_screen.py on `host` with the request `q`: its answer.
+fn ask_host(host: &str, q: &serde_json::Value) -> Option<serde_json::Value> {
     let mut child = Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
         .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
@@ -359,9 +381,92 @@ pub fn local_remote_links() -> HashMap<String, String> {
     links
 }
 
+/// A Codex seat's page on our dashboard, which shows its screen.
+pub fn codex_link(id: &str) -> String {
+    let id: String = id
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("/seat/{id}")
+}
+
+/// The links seats have without sending one: the Remote Control pages in this machine's tmux sessions, and our own page
+/// for each Codex seat, here or on a machine of TG_SEAT_HOSTS.
+pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String, String> {
+    let mut links = local_remote_links();
+    let hosts = seat_hosts();
+    let elsewhere = db.codex_seat_machines().unwrap_or_default();
+    let elsewhere = elsewhere
+        .into_iter()
+        .filter(|(_, machine)| hosts.contains_key(machine))
+        .map(|(seat, _)| seat);
+    let here = local_codex_seats().into_keys();
+    for seat in here.chain(elsewhere) {
+        let link = codex_link(&seat);
+        links.entry(seat).or_insert(link);
+    }
+    links
+}
+
+/// Every seat's link as David's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
+/// TG_DASHBOARD_URL ( no such address: no link ).
+pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
+    let base = std::env::var("TG_DASHBOARD_URL").ok();
+    let mut links = local_links(db);
+    links.extend(db.worker_remote_urls().unwrap_or_default());
+    links
+        .into_iter()
+        .filter_map(|(seat, l)| Some((seat, absolute(&l, base.as_deref())?)))
+        .collect()
+}
+
+fn absolute(link: &str, base: Option<&str>) -> Option<String> {
+    if link.starts_with('/') {
+        return base.map(|b| format!("{}{}", b.trim_end_matches('/'), link));
+    }
+    Some(link.to_string())
+}
+
+/// The owner's ntfy topic, TASK_GRAPH_NTFY_URL.
+pub fn ntfy_url() -> Option<String> {
+    std::env::var("TASK_GRAPH_NTFY_URL")
+        .ok()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+}
+
+/// The phone notice of a seat which needs the owner himself ( `ask` with `needs_david` ): title, body.
+pub fn needs_david_notice(seat: &str, question: &str, link: Option<&str>) -> (String, String) {
+    let line = one_line(question);
+    let mut title: String = line.chars().take(120).collect();
+    if title.len() < line.len() {
+        title.push('\u{2026}');
+    }
+    let body = match link {
+        Some(l) => format!("{}\n\nAnswer it at {}", question.trim(), l),
+        None => format!("{}\n\n( {} has no link )", question.trim(), seat),
+    };
+    (format!("{} needs you: {}", seat, title), body)
+}
+
 /// A seat's project: its name's last part ( `neon2-box-alpha` -> `alpha` ).
 pub fn seat_project(seat: &str) -> &str {
     seat.rsplit_once('-').map(|(_, p)| p).unwrap_or(seat)
+}
+
+/// Whether a tmux session is a seat: task-graph knows it ( tg-start-seat registers it before it starts ), or it is named
+/// for a registered project.
+fn is_seat(db: &crate::db::Database, name: &str) -> bool {
+    matches!(db.get_worker(name), Ok(Some(_)))
+        || (name.contains('-')
+            && db
+                .list_projects()
+                .is_ok_and(|ps| ps.iter().any(|p| p.key == seat_project(name))))
 }
 
 /// What one look at the seats' screens did ( task-SEAT-QUESTION-1 ).
@@ -373,20 +478,22 @@ pub struct QuestionAlerts {
 
 /// Tell the owner and the coordinators of each seat whose client shows a question nobody has answered: once a question,
 /// again only when the seat shows another. `seen` keeps seat -> question between looks; a seat whose screen no
-/// longer asks is taken out of it. `prompts` and `links` are the screens' questions and the seats' Remote Control
+/// longer asks is taken out of it. A tmux session which is no seat is nobody's business ( David, 2026-12-24: a
+/// throwaway probe's screen reached his phone ). `machine` is where the screens are. `prompts` and `links` are the screens' questions and the seats' Remote Control
 /// links; `ntfy` sends the phone notice ( title, body, link ).
 pub fn alert_new_questions(
     db: &crate::db::Database,
     seen: &mut HashMap<String, String>,
     prompts: &HashMap<String, String>,
     links: &HashMap<String, String>,
+    machine: &str,
     ntfy: &dyn Fn(&str, &str, Option<&str>),
 ) -> QuestionAlerts {
     seen.retain(|seat, q| prompts.get(seat) == Some(q));
     let mut out = QuestionAlerts::default();
     let mut fresh: Vec<(&String, &String)> = prompts
         .iter()
-        .filter(|(seat, q)| seen.get(*seat) != Some(*q))
+        .filter(|(seat, q)| seen.get(*seat) != Some(*q) && is_seat(db, seat))
         .collect();
     fresh.sort();
     if fresh.is_empty() {
@@ -397,7 +504,10 @@ pub fn alert_new_questions(
         let link = links.get(seat).map(String::as_str);
         let body = match link {
             Some(l) => format!("{}\nAnswer it at {}", q, l),
-            None => format!("{}\n( no Remote Control link: tmux attach -t {} )", q, seat),
+            None => format!(
+                "{}\n( no link; on {}: tmux attach -t {} )",
+                q, machine, seat
+            ),
         };
         ntfy(&format!("{} asks: {}", seat, q), &body, link);
         let coords: Vec<String> = workers
@@ -413,7 +523,7 @@ pub fn alert_new_questions(
                 seat,
                 q,
                 link.map(|l| format!("answer it at {}", l))
-                    .unwrap_or_else(|| format!("tmux attach -t {}", seat))
+                    .unwrap_or_else(|| format!("on {}: tmux attach -t {}", machine, seat))
             );
             let _ = db.post_notice(&coords, &[], seat, &text);
         }
@@ -424,11 +534,13 @@ pub fn alert_new_questions(
 }
 
 /// Send a notice to the owner's phone by ntfy ( `url` the topic's, `TASK_GRAPH_NTFY_URL` ), as the Claude hooks do.
-pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) {
+/// Whether ntfy took it.
+pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) -> bool {
     let title = title.replace(['\n', '\r'], " ");
     let mut cmd = Command::new("curl");
     cmd.args([
         "-s",
+        "-f",
         "-m",
         "10",
         "-H",
@@ -440,12 +552,40 @@ pub fn send_ntfy(url: &str, title: &str, body: &str, click: Option<&str>) {
         cmd.args(["-H", &format!("Click: {}", c)]);
     }
     cmd.args(["--data-binary", body, url]);
-    let _ = cmd.output();
+    cmd.output().is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_seats_link_is_whole_on_the_phone() {
+        let base = Some("https://box.ts.net/");
+        assert_eq!(
+            absolute("/seat/a1-x", base).as_deref(),
+            Some("https://box.ts.net/seat/a1-x")
+        );
+        assert_eq!(absolute("/seat/a1-x", None), None);
+        let claude = "https://claude.ai/code/session_1";
+        assert_eq!(absolute(claude, base).as_deref(), Some(claude));
+    }
+
+    #[test]
+    fn the_phone_notice_names_the_seat_and_carries_its_link() {
+        let q = "Unlock the Studio's keychain:\nsecurity unlock-keychain";
+        let (title, body) = needs_david_notice("sol1-box-alpha", q, Some("https://box/seat/s"));
+        assert_eq!(
+            title,
+            "sol1-box-alpha needs you: Unlock the Studio's keychain: security unlock-keychain"
+        );
+        assert!(body.starts_with(q) && body.ends_with("https://box/seat/s"));
+        assert!(
+            needs_david_notice("a", &"\u{e9}".repeat(300), None)
+                .0
+                .ends_with('\u{2026}')
+        );
+    }
 
     #[test]
     fn codex_seats_are_the_sessions_with_a_helper() {
@@ -483,6 +623,22 @@ mod tests {
     const AGY_QUESTION: &str = "? Should the color be red or blue?\nQuestion\nQuestion 1/1: Should the color be red or blue?\n> 1. Red\n  2. Blue\n  3. Write-in...\n  \u{2191}/\u{2193} Navigate \u{b7} enter Select \u{b7} esc Skip\nesc to cancel   auto \u{b7} Gemini Neon \u{b7} medium \u{b7} \u{2691} 1 needs you\n";
     const CLAUDE_IDLE: &str = "\u{2733} Worked for 19s\n\u{2500}\u{2500}\n\u{276f}             \n\u{2500}\u{2500}\n  Opus 5.5 | ctx 22%\n  \u{23f5}\u{23f5} bypass permissions on \u{b7} 1 shell \u{b7} \u{2193} to manage\n";
     const AGY_WORKING: &str = "\u{25cb} Running (cmake --build ...) (ctrl+o to expand)\n  Still compiling.\n\u{2500}\u{2500}\n>\n\u{2500}\u{2500}\n? for shortcuts      auto \u{b7} Gemini Neon \u{b7} medium \u{b7} 3 task(s) \u{b7} /tasks\n";
+
+    // Read from Codex 0.180.0 on 2026-12-24.
+    const CODEX_APPROVAL: &str = "\u{203a} Run touch hello.txt\n    \u{25b8} Running touch hello.txt\n  Would you like to run the following command?\n  Environment: local\n  $ touch hello.txt\n\u{203a} 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `touch hello.txt` (p)\n  3. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to cancel\n";
+    const CODEX_TRUST: &str = "  Folder access\n  Trust this folder?\n\u{203a} 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue \u{b7} esc back \u{b7} ^c quit\n";
+
+    #[test]
+    fn finds_a_codex_question() {
+        assert_eq!(
+            find_prompt(CODEX_APPROVAL).as_deref(),
+            Some("Run this command? touch hello.txt")
+        );
+        assert_eq!(
+            find_prompt(CODEX_TRUST).as_deref(),
+            Some("Trust this folder?")
+        );
+    }
 
     #[test]
     fn finds_a_question_on_either_client_screen() {

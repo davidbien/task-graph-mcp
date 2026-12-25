@@ -2001,6 +2001,7 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &mut seen,
         &ask("Run this command? ls -la"),
         &links,
+        "box",
         &ntfy,
     );
     assert_eq!(a.alerted.len(), 1);
@@ -2017,12 +2018,19 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
     assert!(to_orc[0].contains("Run this command? ls -la") && to_orc[0].contains(link));
     assert!(notices_for(&db, "orc8-other").is_empty());
 
+    // A tmux session which is no seat: nobody is told.
+    let probe = std::collections::HashMap::from([("probe".to_string(), "Go on?".to_string())]);
+    let mut none_seen = std::collections::HashMap::new();
+    let a = alert_new_questions(&db, &mut none_seen, &probe, &links, "box", &ntfy);
+    assert!(a.alerted.is_empty() && sent.lock().unwrap().len() == 1);
+
     // The same question still shown: nothing more.
     let a = alert_new_questions(
         &db,
         &mut seen,
         &ask("Run this command? ls -la"),
         &links,
+        "box",
         &ntfy,
     );
     assert!(a.alerted.is_empty());
@@ -2032,12 +2040,13 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &mut seen,
         &ask("Should the color be red or blue?"),
         &links,
+        "box",
         &ntfy,
     );
     // Answered ( the screen asks nothing ), then the first question again: told again.
     let none = std::collections::HashMap::new();
     assert!(
-        alert_new_questions(&db, &mut seen, &none, &links, &ntfy)
+        alert_new_questions(&db, &mut seen, &none, &links, "box", &ntfy)
             .alerted
             .is_empty()
     );
@@ -2046,6 +2055,7 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &mut seen,
         &ask("Run this command? ls -la"),
         &links,
+        "box",
         &ntfy,
     );
     assert_eq!(sent.lock().unwrap().len(), 3);
@@ -2094,6 +2104,30 @@ async fn ask_is_offered_on_the_full_profile() {
             .any(|e| e.reason.as_deref() == Some("question: Which table: workers or seats?")),
         "no question event"
     );
+}
+
+/// `needs_david` with no phone set up: the coordinator is told that David was not reached, and so is the seat.
+#[tokio::test]
+async fn a_question_for_david_which_did_not_reach_his_phone_says_so() {
+    let (db, _notify, handler, ctx) = make_env();
+    let seat = "sol8-qa";
+    for (tool, args) in [
+        ("connect", json!({ "worker_id": seat })),
+        (
+            "create",
+            json!({ "worker_id": seat, "id": "qa-ask-3", "title": "x" }),
+        ),
+        ("claim", json!({ "worker_id": seat, "task": "qa-ask-3" })),
+    ] {
+        handler.call_tool(tool, args, &ctx).await.unwrap();
+    }
+    let args = json!({ "worker_id": seat, "task_id": "qa-ask-3", "question": "Sign in", "needs_david": true });
+    let r = jv(handler.call_tool("ask", args, &ctx).await.unwrap());
+    assert_eq!(r["on_davids_phone"], false, "{r}");
+    let evs = db.get_sequence_events_since(0, 1000).unwrap();
+    assert!(evs.iter().any(|e| e.reason.as_deref().is_some_and(|r| {
+        r.starts_with("question: ") && r.contains("NOT reached") && r.ends_with("Sign in")
+    })));
 }
 
 /// A question wakes the coordinator whatever `status` the seat names with it: the one the task already has changes

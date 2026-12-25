@@ -1,5 +1,5 @@
 # Run by remote_links::remote_seat on another machine, over ssh: python -c, nothing installed. Its one line of input is the request:
-# {"seat"} reads the seat's screen, with "text" it types a line, with "key" it presses a key. Prints one JSON object and
+# {"all"} reads every session's screen; {"seat"} reads the seat's screen, with "text" it types a line, with "key" it presses a key. Prints one JSON object and
 # always exits 0, as the caller tries a second Python when the first is not there.
 import json, os, subprocess, sys, time
 Q = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
@@ -13,6 +13,12 @@ def tmux(*a):
 def answer():
     fmt = "#{session_name}\t#{window_name}\t#{pane_id}"
     rows = [l.split("\t") for l in (tmux("list-panes", "-a", "-F", fmt) or "").splitlines()]
+    if Q.get("all"):
+        first = {}
+        for r in rows:
+            if len(r) == 3 and r[1] != "helper":
+                first.setdefault(r[0], r[2])
+        return {"screens": {s: tmux("capture-pane", "-p", "-J", "-t", p) or "" for s, p in first.items()}}
     rows = [r for r in rows if len(r) == 3 and r[0] == Q["seat"]]
     panes = [r[2] for r in rows if r[1] != "helper"]
     if not panes or len(panes) == len(rows):

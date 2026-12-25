@@ -203,10 +203,10 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
 ///
 /// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
-    if remote_url == Some(codex_link(id).as_str()) {
+    if remote_url == Some(crate::remote_links::codex_link(id).as_str()) {
         return format!(
             r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a>"#,
-            html_escape(&codex_link(id)),
+            html_escape(&crate::remote_links::codex_link(id)),
             html_escape(id)
         );
     }
@@ -219,38 +219,6 @@ fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
         ),
         None => html_escape(id),
     }
-}
-
-fn codex_link(id: &str) -> String {
-    let id: String = id
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("/seat/{id}")
-}
-
-/// The links seats have without sending one: the Remote Control pages in this machine's tmux sessions, and our own page
-/// for each Codex seat, here or on a machine of TG_SEAT_HOSTS.
-fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String, String> {
-    let mut links = crate::remote_links::local_remote_links();
-    let hosts = crate::remote_links::seat_hosts();
-    let elsewhere = db.codex_seat_machines().unwrap_or_default();
-    let elsewhere = elsewhere
-        .into_iter()
-        .filter(|(_, machine)| hosts.contains_key(machine))
-        .map(|(seat, _)| seat);
-    let here = crate::remote_links::local_codex_seats().into_keys();
-    for seat in here.chain(elsewhere) {
-        let link = codex_link(&seat);
-        links.entry(seat).or_insert(link);
-    }
-    links
 }
 
 /// The mark of a seat whose client shows a question nobody has answered ( task-SEAT-QUESTION-1 ): its name links to
@@ -418,12 +386,17 @@ async fn api_active_workers(State(state): State<DashboardServer>) -> Html<String
     let workers = state.db().get_active_workers().unwrap_or_default();
     let db = Arc::clone(state.db());
     let (mut links, prompts) = tokio::task::spawn_blocking(move || {
-        (local_links(&db), crate::remote_links::local_prompts())
+        (
+            crate::remote_links::local_links(&db),
+            crate::remote_links::local_prompts(),
+        )
     })
     .await
     .unwrap_or_default();
     // A Codex seat of another machine is known by its registration, not its screen: listed only while it is active.
-    links.retain(|seat, link| *link != codex_link(seat) || workers.iter().any(|w| w.id == *seat));
+    links.retain(|seat, link| {
+        *link != crate::remote_links::codex_link(seat) || workers.iter().any(|w| w.id == *seat)
+    });
     let mut workers = with_tmux_links(workers, &links);
     for w in workers.iter_mut() {
         w.waiting_on = prompts.get(&w.id).cloned();
@@ -596,9 +569,10 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
 
     // The link a seat sent wins; its tmux pane's is the fallback.
     let db = Arc::clone(state.db());
-    let mut remote_urls = tokio::task::spawn_blocking(move || local_links(&db))
-        .await
-        .unwrap_or_default();
+    let mut remote_urls =
+        tokio::task::spawn_blocking(move || crate::remote_links::local_links(&db))
+            .await
+            .unwrap_or_default();
     remote_urls.extend(state.db().worker_remote_urls().unwrap_or_default());
     let prompts = tokio::task::spawn_blocking(crate::remote_links::local_prompts)
         .await
@@ -2108,7 +2082,7 @@ fn secure_seat_url(host: &str, base: Option<&str>, id: &str) -> Option<String> {
     let here = ["127.0.0.1", "localhost", "[::1]"]
         .iter()
         .any(|h| host == *h || host.starts_with(&format!("{h}:")));
-    (!here && host != secure_host).then(|| format!("{base}{}", codex_link(id)))
+    (!here && host != secure_host).then(|| format!("{base}{}", crate::remote_links::codex_link(id)))
 }
 
 /// Whether a request for a seat's screen comes from our own page. The dashboard has no login, and a seat runs commands
@@ -3757,7 +3731,7 @@ mod tests {
     fn a_codex_seats_name_opens_its_screen() {
         let html = seat_name_html("astra1-box-alpha", Some("/seat/astra1-box-alpha"));
         assert!(html.contains(r#"href="/seat/astra1-box-alpha""#), "{html}");
-        assert_eq!(codex_link("a/\"b"), "/seat/a%2F%22b");
+        assert_eq!(crate::remote_links::codex_link("a/\"b"), "/seat/a%2F%22b");
         // Only its own page: no other path becomes a link.
         assert_eq!(seat_name_html("a1", Some("/seat/b1")), "a1");
     }
