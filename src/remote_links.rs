@@ -10,7 +10,7 @@
 //! `~/.claude/sessions/<pid>.json` ( `name`, `bridgeSessionId` ), gives `https://claude.ai/code/<bridgeSessionId>`
 //! while its process lives.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -159,6 +159,20 @@ fn codex_seats(panes: &str) -> HashMap<String, String> {
     seats
 }
 
+/// The pane a seat's client runs in on this machine, whichever client it is.
+pub fn local_seat_pane(seat: &str) -> Option<String> {
+    let fmt = "#{session_name}\t#{window_name}\t#{pane_id}";
+    seat_pane(&tmux(&["list-panes", "-a", "-F", fmt])?, seat)
+}
+
+fn seat_pane(panes: &str, seat: &str) -> Option<String> {
+    panes
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|r| r.len() == 3 && r[0] == seat && r[1] != "helper")
+        .map(|r| r[2].to_string())
+}
+
 /// The other machines whose Codex seats the dashboard shows: TG_SEAT_HOSTS, "machine=ssh name,machine2=name2", by
 /// task-graph's names for the machines.
 pub fn seat_hosts() -> HashMap<String, String> {
@@ -203,6 +217,49 @@ pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Va
 pub struct Look {
     pub prompts: HashMap<String, String>,
     pub claude_links: HashMap<String, String>,
+    /// The ids of agy's Remote Control links which Google refuses now.
+    pub refused: HashSet<String>,
+}
+
+/// Each machine's `Look::refused`, as last seen.
+static REFUSED: Mutex<BTreeMap<String, HashSet<String>>> = Mutex::new(BTreeMap::new());
+
+/// Keep what a look at `machine` said of agy's links.
+pub fn note_refused(machine: &str, refused: HashSet<String>) {
+    if let Ok(mut all) = REFUSED.lock() {
+        all.insert(machine.to_string(), refused);
+    }
+}
+
+/// Whether `link` is a Remote Control link of agy's which Google refuses now: an account has about 10 open at once, and
+/// a session over that number is told 429 until another ends ( David, 2026-12-25 ). The seat's own page serves meanwhile.
+pub fn link_refused(link: &str) -> bool {
+    let Some(rest) = link.strip_prefix(PREFIXES[0]) else {
+        return false;
+    };
+    let id = rest.split(['?', '/', '#']).next().unwrap_or(rest);
+    REFUSED
+        .lock()
+        .is_ok_and(|all| all.values().any(|ids| ids.contains(id)))
+}
+
+fn refused_from(v: &serde_json::Value) -> HashSet<String> {
+    let states = v.get("agy").and_then(|a| a.as_object());
+    states
+        .into_iter()
+        .flatten()
+        .filter(|(_, up)| up.as_bool() == Some(false))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// This machine's refused links, by the same script as the other machines'. No Python: none known.
+fn local_refused() -> HashSet<String> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", include_str!("seat_screen.py")]);
+    ask(cmd, &serde_json::json!({ "agy": true }))
+        .map(|v| refused_from(&v))
+        .unwrap_or_default()
 }
 
 /// This machine's.
@@ -210,6 +267,7 @@ pub fn local_look() -> Look {
     Look {
         prompts: local_prompts(),
         claude_links: read_claude_sessions(),
+        refused: local_refused(),
     }
 }
 
@@ -236,6 +294,7 @@ fn look_from(v: &serde_json::Value) -> Option<Look> {
             })
             .filter(|(_, l)| crate::tools::agents::valid_remote_url(l))
             .collect(),
+        refused: refused_from(v),
     })
 }
 
@@ -256,13 +315,19 @@ pub fn correct_links(db: &crate::db::Database, live: &HashMap<String, String>) -
 
 /// Run seat_screen.py on `host` with the request `q`: its answer.
 fn ask_host(host: &str, q: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
         .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
         // One connection kept for a minute: the page asks again and again.
         .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
         .args(["-o", "ControlPath=~/.ssh/tg-seat-%C"])
-        .args([host, &remote_command()])
+        .args([host, &remote_command()]);
+    ask(cmd, q)
+}
+
+/// Run `cmd`, which is seat_screen.py, with the request `q`: its answer.
+fn ask(mut cmd: Command, q: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -278,15 +343,21 @@ fn ask_host(host: &str, q: &serde_json::Value) -> Option<serde_json::Value> {
         .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
 }
 
-/// The command line for the other machine's shell, sh or cmd.exe: the script as base64, which neither reads wrongly.
+/// The command line for the other machine's shell, sh or cmd.exe: the script packed and as base64, which neither reads wrongly.
 fn remote_command() -> String {
     use base64::Engine;
     let script: Vec<&str> = include_str!("seat_screen.py")
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect();
-    let code = base64::engine::general_purpose::STANDARD.encode(script.join("\n"));
-    let run = format!("-c \"import base64;exec(base64.b64decode('{code}'))\"");
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let packed = z
+        .write_all(script.join("\n").as_bytes())
+        .and_then(|_| z.finish())
+        .unwrap_or_default();
+    let code = base64::engine::general_purpose::STANDARD.encode(packed);
+    let run =
+        format!("-c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('{code}')))\"");
     format!("python3 {run} || py -3 {run}")
 }
 
@@ -429,7 +500,7 @@ pub fn local_remote_links() -> HashMap<String, String> {
     links
 }
 
-/// A Codex seat's page on our dashboard, which shows its screen.
+/// A seat's page on our dashboard, which shows its screen: a Codex seat's only link, and any other's while its own is refused.
 pub fn codex_link(id: &str) -> String {
     let id: String = id
         .bytes()
@@ -463,14 +534,20 @@ pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String
 }
 
 /// Every seat's link as the supervisor's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
-/// TG_DASHBOARD_URL ( no such address: no link ).
+/// TG_DASHBOARD_URL ( no such address: no link ), and so any seat's whose own link Google refuses now.
 pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     let base = std::env::var("TG_DASHBOARD_URL").ok();
     let mut links = local_links(db);
     links.extend(db.worker_remote_urls().unwrap_or_default());
     links
         .into_iter()
-        .filter_map(|(seat, l)| Some((seat, absolute(&l, base.as_deref())?)))
+        .filter_map(|(seat, l)| {
+            let ours = link_refused(&l)
+                .then(|| absolute(&codex_link(&seat), base.as_deref()))
+                .flatten();
+            let link = ours.or_else(|| absolute(&l, base.as_deref()))?;
+            Some((seat, link))
+        })
         .collect()
 }
 
@@ -671,6 +748,71 @@ mod tests {
         assert_eq!(seats.len(), 2);
         assert_eq!(seats["a1-x"], "%3");
         assert_eq!(seats["b1-x"], "%6");
+    }
+
+    #[test]
+    fn any_clients_pane_is_found_but_no_helpers() {
+        let panes = "b1-x\thelper\t%7\nb1-x\tpy\t%6\nneon1-x\tagy\t%5\n";
+        assert_eq!(super::seat_pane(panes, "b1-x").as_deref(), Some("%6"));
+        assert_eq!(super::seat_pane(panes, "neon1-x").as_deref(), Some("%5"));
+        assert_eq!(super::seat_pane(panes, "neon1"), None);
+    }
+
+    #[test]
+    fn a_refused_link_is_known_until_the_next_look() {
+        let v =
+            serde_json::json!({ "screens": {}, "agy": { "t-down-v2": false, "t-up-v2": true } });
+        super::note_refused("t-box", super::look_from(&v).unwrap().refused);
+        let link = |id: &str| format!("https://antigravity.google.com/r/{id}");
+        assert!(super::link_refused(&link("t-down-v2")));
+        assert!(super::link_refused(&link("t-down-v2?p=c%2F1")));
+        assert!(!super::link_refused(&link("t-up-v2")));
+        assert!(!super::link_refused(
+            "https://claude.ai/code/session_t-down-v2"
+        ));
+        super::note_refused("t-box", Default::default());
+        assert!(!super::link_refused(&link("t-down-v2")));
+    }
+
+    /// The script itself, over logs like agy's.
+    #[test]
+    fn the_script_reads_which_links_are_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".gemini/antigravity-cli/log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |n: u8| format!("{n}1111111-1111-1111-1111-111111111111-v2");
+        let log = |n: u8, tail: &[&str]| {
+            let text: String = tail
+                .iter()
+                .map(|l| {
+                    format!(
+                        "I0101 01:00:00.000001 9 r.go:1] [remote-control-{}] {l}\n",
+                        id(n)
+                    )
+                })
+                .collect();
+            std::fs::write(dir.join(format!("cli-{n}.log")), text).unwrap();
+        };
+        let (up, down) = (
+            "Connection status: Connected",
+            "Reconnection attempt 4 failed. Retrying in 5s...",
+        );
+        log(1, &[up, down, up, down]);
+        log(2, &[up, down, up, "Applying refreshed keys"]);
+        log(3, &["Applying refreshed keys"]);
+        std::fs::write(
+            dir.join("cli-4.log"),
+            "I0101 01:00:00.0 9 s.go:1] no remote control\n",
+        )
+        .unwrap();
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-c", include_str!("seat_screen.py")])
+            .env("HOME", home.path());
+        let v = super::ask(cmd, &serde_json::json!({ "agy": true })).unwrap();
+        assert_eq!(
+            v["agy"],
+            serde_json::json!({ (id(1)): false, (id(2)): true, (id(3)): true })
+        );
     }
 
     #[test]

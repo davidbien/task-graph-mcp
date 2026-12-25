@@ -201,11 +201,19 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
 /// A seat's name, as a link to its Remote Control page when it gave one at connect. The link
 /// opens in a new tab and does not toggle a row it sits in.
 ///
-/// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen.
+/// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen. So does an agy seat's while
+/// Google refuses its link, with a mark which says so.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
     if remote_url == Some(crate::remote_links::codex_link(id).as_str()) {
         return format!(
             r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a>"#,
+            html_escape(&crate::remote_links::codex_link(id)),
+            html_escape(id)
+        );
+    }
+    if remote_url.is_some_and(crate::remote_links::link_refused) {
+        return format!(
+            r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a> <span class="our-page" title="Google refuses this seat's own link now: too many are open at once. Its name opens its screen on our page until the link works again.">our page</span>"#,
             html_escape(&crate::remote_links::codex_link(id)),
             html_escape(id)
         );
@@ -2060,7 +2068,7 @@ async fn api_finding_grade(
     }
 }
 
-/// A Codex seat's page: its live screen, and a box to type to it.
+/// A seat's page: its live screen, and a box to type to it.
 ///
 /// Its microphone works only on an https address or on this machine itself: asked for at another address, the page
 /// sends the browser to TG_DASHBOARD_URL ( the dashboard's https address ), when that is set.
@@ -2109,9 +2117,9 @@ fn seat_error(status: axum::http::StatusCode, text: &str) -> axum::response::Res
     (status, axum::Json(serde_json::json!({ "error": text }))).into_response()
 }
 
-const NO_SEAT: &str = "no Codex seat of this name runs";
+const NO_SEAT: &str = "no seat of this name runs";
 
-/// Read, type to or press a key of a Codex seat, here or on a machine of TG_SEAT_HOSTS: `{"screen"}` or `{"ok"}`.
+/// Read, type to or press a key of a seat, here or on a machine of TG_SEAT_HOSTS: `{"screen"}` or `{"ok"}`.
 async fn reach_seat(
     db: Arc<crate::db::Database>,
     id: String,
@@ -2121,7 +2129,10 @@ async fn reach_seat(
     use axum::http::StatusCode;
     let none = (StatusCode::NOT_FOUND, NO_SEAT);
     tokio::task::spawn_blocking(move || {
-        if let Some(pane) = rl::local_codex_seats().remove(&id) {
+        // Any client's session, but only a registered seat's: no other tmux session is reached from here.
+        let known = matches!(db.get_worker(&id), Ok(Some(_)));
+        let codex = rl::local_codex_seats().remove(&id);
+        if let Some(pane) = codex.or_else(|| known.then(|| rl::local_seat_pane(&id)).flatten()) {
             return match op {
                 SeatOp::Read => rl::screen(&pane)
                     .map(|t| serde_json::json!({ "screen": t }))
@@ -2130,7 +2141,7 @@ async fn reach_seat(
                 SeatOp::Press(k) => Ok(serde_json::json!({ "ok": rl::press(&pane, &k) })),
             };
         }
-        let machine = db.codex_seat_machines().unwrap_or_default().remove(&id);
+        let machine = db.seat_machine(&id);
         let host = machine.and_then(|m| rl::seat_hosts().remove(&m));
         let host = host.ok_or(none)?;
         match rl::remote_seat(&host, &id, &op) {
@@ -3734,6 +3745,19 @@ mod tests {
         assert_eq!(crate::remote_links::codex_link("a/\"b"), "/seat/a%2F%22b");
         // Only its own page: no other path becomes a link.
         assert_eq!(seat_name_html("a1", Some("/seat/b1")), "a1");
+    }
+
+    #[test]
+    fn a_refused_link_gives_way_to_our_page() {
+        let link = "https://antigravity.google.com/r/t-name-v2";
+        assert!(seat_name_html("neon1-x", Some(link)).contains(link));
+        crate::remote_links::note_refused("t-name", ["t-name-v2".to_string()].into());
+        let html = seat_name_html("neon1-x", Some(link));
+        assert!(
+            html.contains(r#"href="/seat/neon1-x""#) && html.contains("our-page"),
+            "{html}"
+        );
+        assert!(!html.contains(link));
     }
 
     #[test]

@@ -1956,10 +1956,12 @@ fn watch_questions(
                 let Some(rl::Look {
                     prompts,
                     claude_links,
+                    refused,
                 }) = read()
                 else {
                     return Default::default();
                 };
+                rl::note_refused(&machine, refused);
                 let changed = rl::correct_links(&db, &claude_links);
                 if !changed.is_empty() {
                     info!("Links set right: {}", changed.join(", "));

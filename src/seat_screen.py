@@ -1,7 +1,7 @@
 # Run by remote_links::remote_seat on another machine, over ssh: python -c, nothing installed. Its one line of input is the request:
-# {"all"} reads every session's screen and the links of Claude's; {"seat"} reads the seat's screen, with "text" it types a line, with "key" it presses a key. Prints one JSON object and
+# {"all"} reads every session's screen, the links of Claude's and the state of agy's; {"agy"} only the last; {"seat"} reads the seat's screen, with "text" it types a line, with "key" it presses a key. Prints one JSON object and
 # always exits 0, as the caller tries a second Python when the first is not there.
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 Q = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
 os.environ["PATH"] += os.pathsep + "/opt/homebrew/bin" + os.pathsep + "/usr/local/bin"
 def tmux(*a):
@@ -10,7 +10,31 @@ def tmux(*a):
     except OSError:
         return None
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+def agy():
+    # Google holds about 10 of an account's Remote Control links open at once and refuses the others ( 429 ); agy says so only in
+    # its log, and tries again every few seconds. Gives link id -> whether it is connected, for the sessions which run.
+    states, home, now = {}, os.path.expanduser("~/.gemini/antigravity-cli/log"), time.time()
+    moment = [time.strftime("%m%d %H:%M:%S", time.localtime(now - i)) for i in range(4)]
+    for f in os.listdir(home) if os.path.isdir(home) else []:
+        try:
+            p = os.path.join(home, f)
+            if not f.startswith("cli-") or now - os.stat(p).st_mtime > 600:
+                continue
+            with open(p, "rb") as h:
+                h.seek(max(0, os.path.getsize(p) - 65536))
+                t = h.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        ids = re.findall(r"\[remote-control-([0-9a-f-]{36}[-\w]*)\]", t)
+        if ids:
+            up, down = t.rfind("Connection status: Connected"), t.rfind("] Reconnection attempt ")
+            # A refused one is "Connected" for a fifth of a second first.
+            just = down >= 0 and t[t.rfind("\n", 0, max(up, 0)) + 2:][:13] in moment
+            states[ids[-1]] = down < 0 or (up > down and not just)
+    return states
 def answer():
+    if Q.get("agy"):
+        return {"agy": agy()}
     # Not by #{pane_id}: psmux calls the first pane of every session %1.
     fmt = "#{session_name}\t#{window_name}\t=#{session_name}:#{window_index}.#{pane_index}"
     rows = [l.split("\t") for l in (tmux("list-panes", "-a", "-F", fmt) or "").splitlines()]
@@ -27,10 +51,10 @@ def answer():
                 links[d["name"]] = max(v, links.get(d["name"], v))
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-        return {"links": {n: v[1] for n, v in links.items()}, "screens": {s: tmux("capture-pane", "-p", "-J", "-t", p) or "" for s, p in first.items()}}
+        return {"agy": agy(), "links": {n: v[1] for n, v in links.items()}, "screens": {s: tmux("capture-pane", "-p", "-J", "-t", p) or "" for s, p in first.items()}}
     rows = [r for r in rows if len(r) == 3 and r[0] == Q["seat"]]
     panes = [r[2] for r in rows if r[1] != "helper"]
-    if not panes or len(panes) == len(rows):
+    if not panes:
         return {"none": True}
     if Q.get("text"):
         if tmux("send-keys", "-t", panes[0], "-l", Q["text"]) is None:

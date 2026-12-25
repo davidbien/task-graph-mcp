@@ -1706,6 +1706,17 @@ impl Database {
     }
 
     /// The Codex seats which are bound to a tree: seat -> its machine.
+    /// The machine a registered seat's tree is on, by task-graph's name for it.
+    pub fn seat_machine(&self, id: &str) -> Option<String> {
+        let tree: Option<String> = self
+            .with_conn(|conn| {
+                let sql = "SELECT worktree_id FROM workers WHERE id = ?1";
+                Ok(conn.query_row(sql, [id], |r| r.get(0))?)
+            })
+            .ok()?;
+        Some(tree?.split_once(':')?.0.to_string())
+    }
+
     pub fn codex_seat_machines(&self) -> Result<std::collections::HashMap<String, String>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

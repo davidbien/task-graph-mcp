@@ -109,7 +109,7 @@ $("name").textContent = seat;
 document.title = seat + " - Task Graph";
 let shown = null;
 
-// Codex pads its lines to the window's width and rules lines across it: neither fits a phone.
+// A client pads its lines to the window's width and rules lines across it: neither fits a phone.
 const tidy = t => t.split("\n").map(l => l.trimEnd().replace(/^\s*\u2500{20,}$/, "\u2500".repeat(24))).join("\n").replace(/\n{3,}/g, "\n\n");
 
 async function read() {
@@ -123,7 +123,7 @@ async function read() {
       box.textContent = shown = text;
       if (atEnd) box.scrollTop = box.scrollHeight;
     }
-    $("state").textContent = text.includes("esc to interrupt") ? "Working. What you send is read at its next step." : "Waiting at its prompt.";
+    $("state").textContent = /esc to interrupt|^\s*esc to cancel/m.test(text.trimEnd().split("\n").slice(-6).join("\n")) ? "Working. What you send is read at its next step." : "Waiting at its prompt.";
   } catch (e) {
     $("state").textContent = "Cannot read its screen: " + e.message;
   }
