@@ -449,6 +449,15 @@ def judge_window(r, now, policy, history=None):
     rate, basis = burn_rate(r, history, now, policy)
     facts = {"rate_pct_per_hour": None if rate is None else round(rate, 2), "rate_basis": basis,
              "rates": shown_rates(r, history, now, policy)}
+    resets = r.get("resets_at")
+    # When it runs out is told whatever the settings say: the time limit switched off only keeps it from standing down.
+    # Not being used, or so slowly that it would outlast a year ( and its date the calendar ): no such time.
+    empties = now + int(rem / rate * 3600) if rate and rate > 0 and rem / rate <= 24 * 365 else None
+    if empties:
+        facts["empties_at"] = empties
+        facts["empties_at_iso"] = iso(empties)
+    if rate is not None:
+        facts["lasts_to_reset"] = empties is None or bool(resets and empties >= resets)
     # The stand-down mark ( pool_policy's; 0: none - the pool runs into its credits ).
     sd = policy.get("stand_down_pct")
     if sd is None:
@@ -465,19 +474,11 @@ def judge_window(r, now, policy, history=None):
         if rem < policy["no_rate_wind_down_pct"]:
             return "WIND_DOWN", "%.2f%% left, no rate yet" % rem, facts
         return "OK", "%.2f%% left, no rate yet" % rem, facts
-    if rate <= 0 or rem / rate > 24 * 365:
-        # Not being used, or so slowly that it would outlast a year ( and its date the calendar ).
-        facts["lasts_to_reset"] = True
+    if empties is None:
         return "OK", "%.2f%% left, not being used" % rem, facts
-    empties = now + int(rem / rate * 3600)
-    facts["empties_at"] = empties
-    facts["empties_at_iso"] = iso(empties)
-    resets = r.get("resets_at")
     if resets and empties >= resets:
-        facts["lasts_to_reset"] = True
         return "OK", "%.2f%% left at %.1f%%/h: lasts to the reset ( %s of use left, reset in %s )" % (
             rem, rate, hm(empties - now), hm(resets - now)), facts
-    facts["lasts_to_reset"] = False
     left = empties - now
     why = "%.2f%% left at %.1f%%/h ( %s ): empty in %s, %s before the reset" % (
         rem, rate, basis, hm(left), hm(resets - empties) if resets else "?")

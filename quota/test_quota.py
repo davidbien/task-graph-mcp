@@ -741,7 +741,11 @@ class QuotaSettings(unittest.TestCase):
         self.assertEqual(qc.judge_window(now, NOW, on, hist)[0], "STAND_DOWN")
         off = qc.pool_policy(P, qc.clean_settings({"pools": {"antigravity_gemini": {"time_limit": False}}}),
                              "antigravity_gemini")
-        self.assertEqual(qc.judge_window(now, NOW, off, hist)[0], "OK")
+        st, _, facts = qc.judge_window(now, NOW, off, hist)
+        self.assertEqual(st, "OK")
+        # When it runs out is still told ( the Quota page's Empties was a dash; David, 2026-12-24 ).
+        self.assertAlmostEqual(facts["empties_at"], NOW + 6 * 60, delta=60)
+        self.assertFalse(facts["lasts_to_reset"])
 
     def test_pct_marks_judge_a_window(self):
         r = {"remaining_pct": 15, "observed_at": 1000, "resets_at": 99999, "window": "five_hour"}
