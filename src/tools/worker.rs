@@ -296,6 +296,7 @@ fn my_task(handler: &ToolHandler, args: Value) -> Result<Value> {
         handler.db.set_worker_remote_url(&worker_id, Some(u))?;
     }
 
+    handler.db.take_free_worktree(&worker_id)?;
     // Check if this seat is currently parked on standby for a shared worktree
     if let WorkerLeasePosition::Standby {
         worktree_id,

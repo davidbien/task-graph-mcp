@@ -1320,10 +1320,21 @@ async fn api_wait_handler(
         args.insert("limit".into(), json!(v));
     }
 
-    let opts = event_tools::WaitOptions::from_args(
+    let mut opts = event_tools::WaitOptions::from_args(
         &Value::Object(args),
         handler.config.states.disconnect_state.clone(),
     );
+    match first_wait(&server, &mut opts).await {
+        Ok(Some(told)) => return Json(told).into_response(),
+        Ok(None) => {}
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
     match event_tools::wait_for_events_cancellable(
         Arc::clone(&handler.db),
         Arc::clone(&server.event_notify),
@@ -1339,6 +1350,53 @@ async fn api_wait_handler(
         )
             .into_response(),
     }
+}
+
+/// A seat's first wait has no cursor and starts from now, so a task dealt before it was never told: the seat stood
+/// idle with the task assigned to it ( neon8-linux-invalid, 2026-12-25 ). It is told here. The cursors are read before
+/// the task, so a deal in between is told twice at worst, never lost.
+async fn first_wait(
+    server: &TaskGraphServer,
+    opts: &mut event_tools::WaitOptions,
+) -> Result<Option<Value>> {
+    let Some(seat) = opts
+        .heartbeat_worker
+        .clone()
+        .filter(|_| opts.since_id.is_none())
+    else {
+        return Ok(None);
+    };
+    let handler = server.tool_handler.load_full();
+    let mut now = opts.clone();
+    now.timeout_s = 0;
+    let mut told = event_tools::wait_for_events_cancellable(
+        Arc::clone(&handler.db),
+        Arc::clone(&server.event_notify),
+        None,
+        now,
+    )
+    .await?;
+    let dealt = tokio::task::spawn_blocking(move || {
+        handler
+            .db
+            .next_dealt_task(&seat, &handler.config.states, &handler.config.deps)
+    })
+    .await??;
+    if let Some((id, title)) = dealt
+        && let Some(events) = told["events"].as_array_mut()
+    {
+        events.push(json!(format!(
+            "[dealt] {id} \"{title}\" was dealt to you before this wait began: call my_task and start"
+        )));
+        told["timed_out"] = json!(false);
+    }
+    if told["events"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Ok(Some(told));
+    }
+    opts.since_id = told["cursor"].as_i64();
+    opts.since_directive_id = told["directive_cursor"].as_i64();
+    opts.since_worker_event_id = told["worker_event_cursor"].as_i64();
+    Ok(None)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3622,6 +3680,47 @@ mod http_tests {
         let bad = r#"{"to":["orc-beta"],"from":"orc8","text":"x","at":"whenever"}"#;
         let (st, _, _) = raw_http(addr, "POST", "/api/notices", auth, bad).await;
         assert_eq!(st, 400);
+    }
+
+    #[tokio::test]
+    async fn a_first_wait_tells_of_a_task_dealt_before_it() {
+        let server = test_server();
+        let handler = server.tool_handler.load_full();
+        let ctx = task_graph_mcp::tools::ToolContext::new(Logger::new());
+        for (tool, args) in [
+            ("connect", json!({ "worker_id": "gem-1" })),
+            ("create", json!({ "id": "t-1", "title": "First" })),
+            (
+                "update",
+                json!({ "worker_id": "orc-a", "task": "t-1", "assignee": "gem-1" }),
+            ),
+        ] {
+            handler.call_tool(tool, args, &ctx).await.unwrap();
+        }
+        let app = build_http_router(server, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let wait = |more: String| async move {
+            let path = format!("/api/wait?timeout_s=0&worker_ids=gem-1{more}");
+            let (st, _, body) = raw_http(addr, "GET", &path, &[], "").await;
+            assert_eq!(st, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        };
+        let first = wait("&heartbeat_worker=gem-1".into()).await;
+        let line = first["events"][0].as_str().unwrap_or_default();
+        assert!(line.starts_with("[dealt] t-1 \"First\""), "{first}");
+        // Told once: the next wait has a cursor. Somebody only watching the seat is not told.
+        let next = wait(format!(
+            "&heartbeat_worker=gem-1&since_id={}",
+            first["cursor"]
+        ))
+        .await;
+        assert_eq!(next["events"], json!([]), "{next}");
+        let watcher = wait(String::new()).await;
+        assert_eq!(watcher["events"], json!([]), "{watcher}");
     }
 
     #[tokio::test]

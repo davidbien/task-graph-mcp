@@ -1353,6 +1353,22 @@ impl Database {
         })
     }
 
+    /// The seat asking takes the tree it is bound to when nobody holds it and nobody is promised it. A seat bound
+    /// while the tree's last holder was still registered stands by; when that one left, nothing gave it the tree, and
+    /// it stood idle on "standby, active holder: none" ( neon8-linux-invalid, 2026-12-25 ).
+    pub fn take_free_worktree(&self, worker_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            let taken = conn.execute(
+                "UPDATE worktrees SET active_worker_id = ?1, lease_state = 'active', updated_at = ?2
+                 WHERE id = (SELECT worktree_id FROM workers WHERE id = ?1)
+                   AND active_worker_id IS NULL AND pending_worker_id IS NULL AND lease_state = 'idle'
+                   AND retired = 0",
+                params![worker_id, now_ms()],
+            )?;
+            Ok(taken > 0)
+        })
+    }
+
     /// Inspect `worker_id`'s current lease position (unbound, active, or standby).
     pub fn get_worker_lease_position(&self, worker_id: &str) -> Result<WorkerLeasePosition> {
         struct LeaseQueryRow {
@@ -1436,6 +1452,7 @@ impl Database {
         &self,
         worker_id: &str,
     ) -> Result<Option<PendingHandoffNotice>> {
+        self.take_free_worktree(worker_id)?;
         match self.get_worker_lease_position(worker_id)? {
             WorkerLeasePosition::Unbound => Ok(None),
             WorkerLeasePosition::Active {

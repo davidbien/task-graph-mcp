@@ -2198,3 +2198,37 @@ async fn a_question_wakes_the_coordinator_whatever_status_it_names() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_seat_standing_by_takes_the_tree_once_its_holder_has_left() {
+    let (db, _notify, handler, ctx) = make_env();
+    let bind = |seat: &str| json!({ "worker_id": seat, "worktree": "box:/srv/t1" });
+    for (tool, args) in [
+        ("bind_worktree", bind("old-1")),
+        ("bind_worktree", bind("new-1")),
+        ("create", json!({ "id": "t-1", "title": "Dealt" })),
+        (
+            "update",
+            json!({ "worker_id": "orc-a", "task": "t-1", "assignee": "new-1" }),
+        ),
+    ] {
+        handler.call_tool(tool, args, &ctx).await.unwrap();
+    }
+    let mine = || async {
+        worker::call_tool(&handler, "my_task", json!({ "worker_id": "new-1" })).unwrap()
+    };
+    let held = mine().await;
+    assert_eq!(held["worktree_status"], "standby", "{held}");
+    assert_eq!(held["active_holder"], "old-1", "{held}");
+
+    db.unregister_worker("old-1", "pending").unwrap();
+    let got = mine().await;
+    assert_eq!(got["task"]["id"], "t-1", "{got}");
+    assert!(db.check_worker_write_fence("new-1").is_ok());
+    // Another seat bound to it now stands by as before.
+    handler
+        .call_tool("bind_worktree", bind("third-1"), &ctx)
+        .await
+        .unwrap();
+    assert!(db.check_worker_write_fence("third-1").is_err());
+}
