@@ -70,6 +70,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_START_SENTENCE = "You are {seat}; connect to task-graph and start."
@@ -182,10 +183,41 @@ def parse_agy_models(text):
     return out
 
 
+def desktop_output(command, home):
+    """What a command prints in the user's desktop logon on HOST - where the seat will run, and where the user is signed in.
+    An ssh key login sees none of the user's sign-ins, so `agy models` straight over ssh says "Please sign in" ( cabin PC,
+    2026-12-24 ). Run as start_in_desktop() starts a seat: a one-off scheduled task ( /it ), deleted afterwards."""
+    task = "tg-desktop-output-" + uuid.uuid4().hex[:8]   # its own names: two starts may ask at once
+    base = home + "\\.local\\bin\\" + task
+    out, done, script = base + ".txt", base + ".done", base + ".cmd"
+    ssh('if not exist "%s\\.local\\bin" mkdir "%s\\.local\\bin"' % (home, home))
+    with tempfile.NamedTemporaryFile("w", suffix=".cmd", delete=False, newline="") as f:
+        f.write('@echo off\r\n%s > "%s" 2>&1\r\necho done > "%s"\r\n' % (command, out, done))
+    try:
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", f.name, "%s:%s" % (HOST, script.replace("\\", "/"))],
+                           capture_output=True, text=True)
+    finally:
+        os.unlink(f.name)
+    if r.returncode != 0:
+        raise SystemExit("tg-start-seat: could not copy %s to %s: %s" % (script, HOST, r.stderr.strip()[-300:]))
+    try:
+        ssh('schtasks /create /tn %s /tr "%s" /sc once /st 23:59 /it /f' % (task, script))
+        ssh("schtasks /run /tn " + task)
+        for _ in range(30):
+            time.sleep(1)
+            if ssh('if exist "%s" (exit 0) else (exit 1)' % done, check=False).returncode == 0:
+                return ssh('type "%s"' % out, check=False)
+        raise SystemExit("tg-start-seat: %s printed nothing in the desktop logon of %s in 30 s ( is the user's desktop "
+                         "logon signed in? )" % (command, HOST))
+    finally:
+        ssh("schtasks /delete /tn %s /f" % task, check=False)
+        ssh('del /q "%s" "%s" "%s"' % (out, done, script), check=False)
+
+
 def agy_models(home=None):
     """The models agy offers on the machine the seat starts on ( `agy models` there ): { id: label }."""
     if HOST:
-        r = ssh('"%s\\.gemini\\bin\\agy.exe" models' % home, check=False)
+        r = desktop_output('"%s\\.gemini\\bin\\agy.exe" models' % home, home)
     else:
         exe = shutil.which("agy") or os.path.expanduser("~/.gemini/bin/agy")
         try:
