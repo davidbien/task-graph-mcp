@@ -10,6 +10,7 @@ pub mod error;
 pub mod export;
 pub mod format;
 pub mod gates;
+pub mod heat;
 pub mod logging;
 pub mod paths;
 pub mod prompts;

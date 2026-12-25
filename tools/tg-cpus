@@ -46,6 +46,7 @@ Exit: 2 usage, 69 the server cannot be reached or refuses, 75 --wait ran out. St
 import argparse
 import importlib.machinery
 import importlib.util
+import glob
 import json
 import os
 import re
@@ -308,6 +309,32 @@ def disk_paths():
     return out
 
 
+def thermal_zones(text):
+    """typeperf's CSV of the thermal zones -> { "temp_c", "heat_limit" }: the hottest zone, and the percent its processors may
+    run at ( under 100: slowed for heat ). A zone with no sensor says one fixed low figure ( the cabin PC: 16.85 )."""
+    import csv
+    rows = [r for r in csv.reader(text.splitlines()) if len(r) > 1]
+    if len(rows) < 2:
+        return {}
+    pairs = [(n, float(v)) for n, v in zip(rows[0][1:], rows[1][1:]) if v.strip()]
+    temps = [v / 10 - 273.15 for n, v in pairs if n.endswith("High Precision Temperature")]
+    temps = [round(t, 1) for t in temps if 20 < t < 150]
+    limits = [v for n, v in pairs if n.endswith("% Passive Limit")]
+    return dict(temp_c=max(temps), **({"heat_limit": round(min(limits))} if limits else {})) if temps else {}
+
+
+def heat(hwmon="/sys/class/hwmon"):
+    """The processor's temperature; a Mac tells it to root only."""
+    if WINDOWS:
+        zone = "\\Thermal Zone Information(*)\\"
+        return thermal_zones(output("typeperf", "-sc", "1", zone + "High Precision Temperature", zone + "% Passive Limit"))
+    temps = []
+    for d in glob.glob(hwmon + "/hwmon*"):
+        if _read(d + "/name") in ("coretemp", "k10temp", "zenpower"):
+            temps += [int(_read(f)) / 1000 for f in glob.glob(d + "/temp*_input") if _read(f)]
+    return {"temp_c": round(max(temps), 1)} if temps else {}
+
+
 def machine_stats(since=None):
     """What this machine can say of itself; what it cannot is left out."""
     def disks():
@@ -328,6 +355,10 @@ def machine_stats(since=None):
                 out[key] = f()
         except Exception:   # never a reason to disturb the command
             pass
+    try:
+        out.update(heat())
+    except Exception:
+        pass
     return out
 
 

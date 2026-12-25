@@ -1617,11 +1617,71 @@ async fn api_set_machine_stats(
     State(server): State<TaskGraphServer>,
     Json(p): Json<MachineStatsPayload>,
 ) -> Response {
+    static WATCH: std::sync::LazyLock<std::sync::Mutex<task_graph_mcp::heat::HeatWatch>> =
+        std::sync::LazyLock::new(|| {
+            let limits = std::env::var("TG_HEAT_ALERT").unwrap_or_default();
+            std::sync::Mutex::new(task_graph_mcp::heat::HeatWatch::new(&limits))
+        });
+    let now = task_graph_mcp::db::now_ms();
+    let hot = WATCH
+        .lock()
+        .ok()
+        .and_then(|mut w| w.take(&p.machine, &p.stats, now));
+    if let Some(text) = hot {
+        warn!("{}", text);
+        tokio::task::spawn_blocking(move || {
+            use task_graph_mcp::remote_links as rl;
+            let page = std::env::var("TG_DASHBOARD_URL")
+                .ok()
+                .map(|b| format!("{}/machines", b.trim_end_matches('/')));
+            if let Some(url) = rl::ntfy_url() {
+                rl::send_ntfy(
+                    &url,
+                    &text,
+                    "Tap to see it on the Machines page.",
+                    page.as_deref(),
+                );
+            }
+        });
+    }
     cpu_call(&server, move |db| {
-        db.set_machine_stats(&p.machine, &p.stats, task_graph_mcp::db::now_ms())?;
+        db.set_machine_stats(&p.machine, &p.stats, now)?;
         Ok(json!({ "ok": true }))
     })
     .await
+}
+
+/// Ask the machines of TG_STATS_COMMANDS for their stats once a minute, until the server shuts down.
+fn spawn_stats_watch(server: &TaskGraphServer) {
+    let raw = std::env::var("TG_STATS_COMMANDS").unwrap_or_default();
+    for (host, command) in task_graph_mcp::heat::stats_commands(&raw) {
+        let shutdown = server.shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut answered = true;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let (h, c) = (host.clone(), command.clone());
+                let ok = tokio::task::spawn_blocking(move || {
+                    task_graph_mcp::heat::ask_for_stats(&h, &c)
+                })
+                .await
+                .unwrap_or(false);
+                if ok != answered {
+                    warn!(
+                        "Stats of {}: {}",
+                        host,
+                        if ok { "back" } else { "no answer" }
+                    );
+                }
+                answered = ok;
+            }
+        });
+    }
 }
 
 /// `POST /api/cpus`: ask for CPUs. The answer is `held` with its CPUs, or `waiting`.
@@ -2550,6 +2610,7 @@ async fn run_http_server(
         warn!("CPU reservations: {}", e);
     }
     spawn_question_watch(server.clone());
+    spawn_stats_watch(&server);
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;

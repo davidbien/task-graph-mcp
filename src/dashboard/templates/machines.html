@@ -124,9 +124,9 @@ function size(b) {
   return g >= 1000 ? `${(g / 1000).toFixed(1)} TB` : g >= 10 ? `${Math.round(g)} GB` : `${g.toFixed(1)} GB`;
 }
 
-function meter(name, percent, text) {
+function meter(name, percent, text, heat) {
   const p = Math.min(100, Math.max(0, percent));
-  const cls = p >= 95 ? "full" : p >= 85 ? "high" : "";
+  const cls = heat !== undefined ? heat : p >= 95 ? "full" : p >= 85 ? "high" : "";
   return `<div class="meter"><div class="top"><span>${esc(name)}</span><span>${esc(text)}</span></div>
     <div class="track"><div class="fill ${cls}" style="width:${p}%"></div></div></div>`;
 }
@@ -137,6 +137,10 @@ function statsHtml(m, now) {
   const out = [];
   const cpus = m.layout ? m.layout.p_cores.flat().length + m.layout.e_cpus.length : 0;
   if (s.cpu_percent != null) out.push(meter("CPU in use", s.cpu_percent, `${Math.round(s.cpu_percent)}%`));
+  // Red from 88 °C, or when the processor is slowed for heat.
+  const slowed = s.heat_limit != null && s.heat_limit < 100;
+  if (s.temp_c != null) out.push(meter("Temperature", s.temp_c, `${Math.round(s.temp_c)} °C` + (slowed ? `, slowed to ${s.heat_limit}%` : ""),
+    s.temp_c >= 88 || slowed ? "full" : s.temp_c >= 80 ? "high" : ""));
   if (s.load) out.push(meter("Load", cpus ? 100 * s.load[0] / cpus : 0,
     s.load.map(x => x.toFixed(1)).join(" / ") + (cpus ? ` on ${cpus} CPUs` : "")));
   if (s.memory && s.memory.total) out.push(meter("Memory", 100 * (1 - s.memory.available / s.memory.total),

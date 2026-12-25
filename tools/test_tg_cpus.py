@@ -159,6 +159,26 @@ class TgCpus(unittest.TestCase):
         self.assertEqual((rc, out.strip()), (7, "%s 3 3 19" % want), err)
         self.assertEqual(self.rows(), [])
 
+    def test_the_heat_is_read(self):
+        import importlib.machinery
+        import importlib.util
+        ld = importlib.machinery.SourceFileLoader("tg_cpus_heat", TOOL)
+        t = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_cpus_heat", ld))
+        sys.dont_write_bytecode = True
+        ld.exec_module(t)
+        head = '"(PDH-CSV 4.0)","\\\\BOX\\Thermal Zone Information(z)\\High Precision Temperature","\\\\BOX\\Thermal Zone Information(z)\\% Passive Limit"'
+        csv = lambda k, lim: "\n%s\n\"12/25/2026 01:24:53.072\",\"%s\",\"%s\"\nExiting, please wait...\n" % (head, k, lim)
+        self.assertEqual(t.thermal_zones(csv("3431.5", "100.0")), {"temp_c": 70.0, "heat_limit": 100})   # the NucBox
+        self.assertEqual(t.thermal_zones(csv("3631.5", "60.0")), {"temp_c": 90.0, "heat_limit": 60})
+        self.assertEqual(t.thermal_zones(csv("2900.0", "100.0")), {})      # no sensor: a fixed figure
+        self.assertEqual(t.thermal_zones("Error: No valid counters.\n"), {})
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/hwmon3")
+            for f, v in (("name", "coretemp"), ("temp1_input", "70000"), ("temp2_input", "73500")):
+                with open("%s/hwmon3/%s" % (d, f), "w") as o:
+                    o.write(v + "\n")
+            self.assertEqual(t.heat(d), {"temp_c": 73.5})
+
     def test_a_run_tells_the_machines_stats(self):
         def row():
             with sqlite3.connect(self.home + "/tasks.db") as c:
