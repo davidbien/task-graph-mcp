@@ -155,6 +155,18 @@ def run_checks():
         check("start-seat --host with no mapping names the machine by its ssh name",
               dry_run_lines(p).get("bind", {}).get("machine") == "winbox", p.stdout + p.stderr)
 
+        # tg-start-seat: Claude on a Windows --host is started with the seat's name, as here ( a fake ssh lists the
+        # extension ): without it the session titled itself "Fable1-pc-invalid CLAUDE.md setup" ( 2026-12-24 )
+        ssh_bin = os.path.join(home, "sshbin")
+        os.makedirs(ssh_bin, exist_ok=True)
+        with open(os.path.join(ssh_bin, "ssh"), "w") as f:
+            f.write("#!/bin/sh\necho anthropic.claude-code-9.9.9-win32-x64\n")
+        os.chmod(os.path.join(ssh_bin, "ssh"), 0o755)
+        p = run(START_SEAT, ["opus1-pc-beta", "C:/w", "claude", "opus", "--host", "winbox", "--dry-run"], home,
+                dict(no_cfg, PATH=ssh_bin + os.pathsep + os.environ.get("PATH", "")))
+        check("start-seat --host names a Claude session for its seat",
+              p.returncode == 0 and "claude.exe --name opus1-pc-beta --model opus" in p.stdout, p.stdout + p.stderr)
+
         # tg-start-seat: an agy model must be a whole id of `agy models` ( a fake agy on PATH lists two and a
         # level-less one ); its level is the id's last word, and an --effort that disagrees is refused
         fake_bin = os.path.join(home, "fakebin")

@@ -591,7 +591,7 @@ def _version(name):
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
-def remote_client_command(client, model, effort, home, copy_settings=True):
+def remote_client_command(client, seat, model, effort, home, copy_settings=True):
     if client == "agy":   # cmd.exe cannot be given the settings' quotes: they go in a file there, named by its path
         path = home + "\\.gemini\\tg-turbo-settings.json"
         if not copy_settings:   # a dry run touches nothing on the host ( no ssh )
@@ -616,7 +616,8 @@ def remote_client_command(client, model, effort, home, copy_settings=True):
         if not dirs:
             raise SystemExit("tg-start-seat: no Claude Code extension under %s on %s" % (ext, HOST))
         exe = "%s\\%s\\resources\\native-binary\\claude.exe" % (ext, max(dirs, key=_version))
-        return [exe, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
+        # Without its name Claude Code titles the session itself, from the first message.
+        return [exe, "--name", seat, "--model", model, "--effort", effort, "--dangerously-skip-permissions"]
     raise SystemExit("tg-start-seat: client must be claude or agy, not %r" % client)
 
 
@@ -707,7 +708,7 @@ def main():
             models = agy_models(home)
             a.effort, label = check_agy_model(a.model, a.effort, models)
         a.effort = a.effort or "medium"
-        cmd = remote_client_command(a.client, a.model, a.effort, home, copy_settings=not a.dry_run)
+        cmd = remote_client_command(a.client, a.seat, a.model, a.effort, home, copy_settings=not a.dry_run)
         start_sentence = render_start_sentence(template, a.seat, home, "\\")
     else:
         a.machine = a.machine or default_machine()
