@@ -218,7 +218,7 @@ document.getElementById("machines").addEventListener("pointermove", e => {
     + (p[2] != null ? `<br>CPU in use ${Math.round(p[2])}%` : "") + (p[3] > 0 ? `<br>slowed for heat ${secs(p[3])}` : "");
   tip.style.display = cross.style.display = "block";
   Object.assign(cross.style, { left: `${px}px`, top: `${r.top}px`, height: `${r.height}px` });
-  Object.assign(tip.style, { left: `${Math.max(4, px + 12 + tip.offsetWidth > innerWidth ? px - 12 - tip.offsetWidth : px + 12)}px`, top: `${r.top}px` });
+  Object.assign(tip.style, { left: `${Math.max(4, px + 12 + tip.offsetWidth > document.documentElement.clientWidth ? px - 12 - tip.offsetWidth : px + 12)}px`, top: `${r.top}px` });
 });
 for (const ev of ["pointerleave", "pointercancel"]) document.getElementById("machines").addEventListener(ev, () => { tip.style.display = cross.style.display = "none"; });
 addEventListener("scroll", () => { tip.style.display = cross.style.display = "none"; }, { passive: true });
