@@ -66,7 +66,7 @@ impl HeatWatch {
     }
 }
 
-/// TG_STATS_COMMANDS: ( ssh name, command ).
+/// TG_STATS_COMMANDS: ( ssh name or `local`, command ).
 pub fn stats_commands(raw: &str) -> Vec<(String, String)> {
     raw.split(';')
         .filter_map(|p| p.split_once('='))
@@ -75,8 +75,15 @@ pub fn stats_commands(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Have a machine send its stats. False when it did not.
+/// Have a machine send its stats. False when it did not. The host `local` is this machine: no ssh.
 pub fn ask_for_stats(host: &str, command: &str) -> bool {
+    if host == "local" {
+        return std::process::Command::new("sh")
+            .args(["-c", command])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
     std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
         .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
@@ -122,5 +129,11 @@ mod tests {
         let c = stats_commands("box=python C:\\x\\tg-cpus stats; -oX=y ;b=c d");
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].1, "python C:\\x\\tg-cpus stats");
+    }
+
+    #[test]
+    fn this_machine_is_asked_without_ssh() {
+        assert!(ask_for_stats("local", "true"));
+        assert!(!ask_for_stats("local", "exit 3"));
     }
 }
