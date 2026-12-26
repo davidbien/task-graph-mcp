@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""run-with-env FILE COMMAND [arguments]: launchd's want of systemd's EnvironmentFile. FILE holds NAME=value lines, taken
+as they stand ( no quotes, no shell ); the command then replaces this process."""
+import os
+import sys
+
+with open(os.path.expanduser(sys.argv[1]), encoding="utf-8") as f:
+    for line in f:
+        name, eq, value = line.strip().partition("=")
+        if eq and not name.startswith("#"):
+            os.environ[name.strip()] = value.strip()
+os.execvp(sys.argv[2], sys.argv[2:])

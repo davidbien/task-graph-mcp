@@ -1,0 +1,51 @@
+#!/bin/bash
+# Build the server from this tree and run it as a launchd agent of this user, on a Mac. Run it again to put a new build live.
+#
+#   packaging/macos/install [--no-build] [--with-poller]
+#
+# - What runs is a copy, in ~/.local/share/task-graph-mcp/app: launchd may not read a removable disk, where a tree may be.
+# - Settings: ~/.config/task-graph-server.env, NAME=value lines ( TASK_GRAPH_TOKEN, TASK_GRAPH_HTTP_ADDR, TG_... ).
+# - Data: ~/.local/share/task-graph-mcp. Log: its logs/server.log.
+# - --with-poller: the quota poller too, every 120 s ( ~/.local/share/quota-poller; TG_QUOTA_CONFIG in the settings: its config ).
+# A user's agents start when the user logs in.
+set -euo pipefail
+export PATH=/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+TREE=$(cd "$(dirname "$0")/../.." && pwd)
+DATA=$HOME/.local/share/task-graph-mcp; APP=$DATA/app; ENVF=$HOME/.config/task-graph-server.env
+AGENTS=$HOME/Library/LaunchAgents; ME=gui/$(id -u); PREFIX=${TG_LABEL_PREFIX:-org.task-graph}
+BUILD=1; POLLER=
+for a in "$@"; do case $a in --no-build) BUILD=;; --with-poller) POLLER=1;; *) echo "unknown: $a" >&2; exit 2;; esac; done
+[ -f "$ENVF" ] || { echo "no $ENVF" >&2; exit 1; }
+
+[ -z "$BUILD" ] || (cd "$TREE" && cargo build --release ${JOBS:+-j $JOBS})
+mkdir -p "$APP" "$DATA/logs" "$DATA/media" "$AGENTS"
+put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }      # a running program's file is replaced, never written into
+put "$TREE/target/release/task-graph-mcp" "$APP/task-graph-mcp"
+put "$TREE/packaging/macos/run-with-env" "$APP/run-with-env"; chmod +x "$APP/run-with-env"
+
+agent() {  # agent NAME "<more keys>" command...: write its plist, start it anew
+  local label=$PREFIX.$1 more=$2 f; shift 2; f=$AGENTS/$label.plist
+  { echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    echo "<plist version=\"1.0\"><dict><key>Label</key><string>$label</string><key>ProgramArguments</key><array>"
+    for x in "$@"; do echo "<string>$x</string>"; done
+    echo "</array><key>EnvironmentVariables</key><dict><key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>"
+    echo "<key>WorkingDirectory</key><string>$DATA</string><key>RunAtLoad</key><true/>$more"
+    echo "<key>StandardOutPath</key><string>$DATA/logs/$label.log</string><key>StandardErrorPath</key><string>$DATA/logs/$label.log</string></dict></plist>"
+  } > "$f"
+  plutil -lint -s "$f"
+  launchctl bootout "$ME/$label" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl bootstrap "$ME" "$f" 2>/dev/null && return; sleep 1; done
+  launchctl bootstrap "$ME" "$f"
+}
+RUN="$APP/run-with-env"
+agent server '<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer>' /usr/bin/python3 "$RUN" "$ENVF" \
+  "$APP/task-graph-mcp" --http "${TASK_GRAPH_HTTP_ADDR:-127.0.0.1:31995}" --ui web --ui-port 31994 \
+  -d "$DATA/tasks.db" -m "$DATA/media" --log-dir "$DATA/logs"
+if [ -n "$POLLER" ]; then
+  rm -rf "$APP/quota.new"; cp -R "$TREE/quota" "$APP/quota.new"; rm -rf "$APP/quota"; mv "$APP/quota.new" "$APP/quota"
+  CFG=$(sed -n 's/^TG_QUOTA_CONFIG=//p' "$ENVF"); CFG=${CFG/#\~/$HOME}
+  agent quota-poller '<key>StartInterval</key><integer>120</integer><key>Nice</key><integer>19</integer>' /usr/bin/python3 "$RUN" "$ENVF" \
+    /usr/bin/python3 "$APP/quota/quota-poller" poll ${CFG:+--config "$CFG"}
+fi
+sleep 2; launchctl list | grep "$PREFIX" || true
