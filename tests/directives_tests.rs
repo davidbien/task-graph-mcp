@@ -130,7 +130,7 @@ fn sync_with_only_the_reason_changed_wakes_no_one() {
 }
 
 #[test]
-fn sync_directives_reset_a_second_off_wakes_nobody() {
+fn sync_with_only_the_end_changed_wakes_no_one() {
     let db = Database::open_in_memory().unwrap();
     let sd = |until: Option<&str>| DirectiveInput {
         target: "*".into(),
@@ -143,7 +143,8 @@ fn sync_directives_reset_a_second_off_wakes_nobody() {
     let sync = |until| db.sync_directives(&[sd(until)]).unwrap();
     assert_eq!(sync(Some("2027-01-02T03:44:07Z")), 1);
     assert_eq!(sync(Some("2027-01-02T03:44:06Z")), 0);
-    // Another reset, or none, is news.
-    assert_eq!(sync(Some("2027-01-02T08:44:06Z")), 2);
-    assert_eq!(sync(None), 2);
+    assert_eq!(sync(Some("2027-01-02T08:44:06Z")), 0);
+    let active = db.list_directives(None, None, false).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].until.as_deref(), Some("2027-01-02T08:44:06Z"));
 }

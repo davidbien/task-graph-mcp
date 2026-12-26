@@ -27,19 +27,6 @@ pub const VALID_DIRECTIVE_ACTIONS: &[&str] = &[
 /// (`SWITCH_POOL` may coexist alongside `WIND_DOWN` / `STAND_DOWN` / `WAIT`.)
 const LIFECYCLE_ACTIONS: &[&str] = &["WIND_DOWN", "STAND_DOWN", "WAIT", "STAND_UP"];
 
-/// Ends this close are one end: a service names its reset anew at each poll, a second or so off.
-const SAME_UNTIL_SECONDS: i64 = 600;
-
-fn same_until(a: &Option<String>, b: &Option<String>) -> bool {
-    let parsed = |v: &Option<String>| {
-        v.as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-    };
-    a == b
-        || matches!((parsed(a), parsed(b)), (Some(x), Some(y))
-            if (x - y).num_seconds().abs() <= SAME_UNTIL_SECONDS)
-}
-
 /// A stored directive row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directive {
@@ -322,13 +309,13 @@ impl Database {
             for cur in &current {
                 let key = (cur.target.clone(), cur.pool.clone(), cur.action.clone());
                 match desired_map.get(&key) {
-                    Some(d) if same_until(&d.until, &cur.until) && d.switch_to == cur.switch_to => {
-                        // Only the reason moved ( "0.59% left" -> "0.48% left" ), or the end by a little: update the reason in place, with no new
-                        // row, so no wait wakes for the same directive.
-                        if d.reason != cur.reason {
+                    Some(d) if d.switch_to == cur.switch_to => {
+                        // The same directive, whatever became of its reason or its end: brought up to date in place,
+                        // with no new row, so no wait wakes for it ( David, 2026-12-26 ).
+                        if d.reason != cur.reason || d.until != cur.until {
                             tx.execute(
-                                "UPDATE directives SET reason = ?1, updated_at = ?2 WHERE id = ?3",
-                                params![d.reason, now, cur.id],
+                                "UPDATE directives SET reason = ?1, until = ?2, updated_at = ?3 WHERE id = ?4",
+                                params![d.reason, d.until, now, cur.id],
                             )?;
                         }
                         matched_keys.insert(key);
