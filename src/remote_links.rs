@@ -446,8 +446,20 @@ fn read_panes() -> HashMap<String, String> {
     links
 }
 
+/// Whether a process of this id runs: by /proc on Linux, by `ps` where there is none ( macOS ).
+fn process_runs(pid: u64) -> bool {
+    let proc = std::path::Path::new("/proc");
+    if proc.join("self").exists() {
+        return proc.join(pid.to_string()).exists();
+    }
+    Command::new("ps")
+        .args(["-o", "pid=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// Claude Code sessions on this machine with Remote Control on: session name -> its link. Only a live process's
-/// file counts ( /proc/<pid> exists ).
+/// file counts.
 fn read_claude_sessions() -> HashMap<String, String> {
     let mut links = HashMap::new();
     let Some(home) = std::env::var_os("HOME") else {
@@ -474,7 +486,7 @@ fn read_claude_sessions() -> HashMap<String, String> {
         let link = format!("https://claude.ai/code/{}", bridge);
         if !name.is_empty()
             && bridge.starts_with("session_")
-            && std::path::Path::new(&format!("/proc/{}", pid)).exists()
+            && process_runs(pid)
             && crate::tools::agents::valid_remote_url(&link)
         {
             links.insert(name.to_string(), link);
@@ -813,6 +825,14 @@ mod tests {
             v["agy"],
             serde_json::json!({ (id(1)): false, (id(2)): true, (id(3)): true })
         );
+    }
+
+    #[test]
+    fn a_running_process_is_told_from_one_which_ended() {
+        assert!(super::process_runs(std::process::id().into()));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(!super::process_runs(child.id().into()));
     }
 
     #[test]

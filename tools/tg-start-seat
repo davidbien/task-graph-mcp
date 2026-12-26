@@ -446,13 +446,27 @@ def type_line(seat, text):
     tmux("send-keys", "-t", "=%s:" % seat, "Enter")
 
 
+def process_runs(pid):
+    if os.path.isdir("/proc/self"):
+        return os.path.exists("/proc/%d" % pid)
+    if os.name == "nt" or pid <= 0:   # os.kill ends a process on Windows, whatever the signal
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def claude_session_link(seat):
     for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
         try:
             d = json.load(open(f))
         except (OSError, ValueError):
             continue
-        if d.get("name") == seat and d.get("bridgeSessionId") and os.path.exists("/proc/%d" % d.get("pid", 0)):
+        if d.get("name") == seat and d.get("bridgeSessionId") and process_runs(d.get("pid", 0)):
             return "https://claude.ai/code/" + d["bridgeSessionId"]
     return None
 
