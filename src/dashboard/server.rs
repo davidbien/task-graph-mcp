@@ -2237,6 +2237,38 @@ async fn api_machines(State(state): State<DashboardServer>) -> axum::response::R
     }
 }
 
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    hours: Option<i64>,
+}
+
+/// `GET /api/machines/history?hours=24`: each machine's temperature, CPU use and time slowed for heat, in some 300 stretches.
+async fn api_machine_history(
+    State(state): State<DashboardServer>,
+    Query(q): Query<HistoryQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let hours = q.hours.unwrap_or(24).clamp(1, 30 * 24);
+    let step = match hours {
+        ..=6 => 1,
+        7..=24 => 5,
+        25..=168 => 30,
+        _ => 120,
+    } * 60_000;
+    let now = crate::db::now_ms();
+    match state.db().machine_history(now - hours * 3_600_000, step) {
+        Ok(machines) => axum::Json(serde_json::json!({
+            "now": now, "from": now - hours * 3_600_000, "step": step, "machines": machines,
+        }))
+        .into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Scheduled notices page ( S1 ): list and cancel scheduled notices.
 async fn notices_page() -> Html<String> {
     page(templates::NOTICES_TEMPLATE)
@@ -3427,6 +3459,7 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/api/seat/{id}/screen", get(api_seat_screen))
         .route("/api/seat/{id}/type", post(api_seat_type))
         .route("/api/machines", get(api_machines))
+        .route("/api/machines/history", get(api_machine_history))
         .route("/api/notices/scheduled", get(api_list_scheduled_notices))
         .route(
             "/api/notices/scheduled/{id}",

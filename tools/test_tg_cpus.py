@@ -182,6 +182,12 @@ class TgCpus(unittest.TestCase):
                 with open("%s/hwmon3/%s" % (d, f), "w") as o:
                     o.write(v + "\n")
             self.assertEqual(t.heat(d), {"temp_c": 73.5})
+            self.assertEqual(t.throttled(d), {})           # not told: not Intel
+            for cpu, ms in ("cpu0", "40"), ("cpu1", "70"):
+                os.makedirs(os.path.join(d, cpu, "thermal_throttle"))
+                with open(os.path.join(d, cpu, "thermal_throttle", "package_throttle_total_time_ms"), "w") as f:
+                    f.write(ms + "\n")
+            self.assertEqual(t.throttled(d), {"throttled_ms": 70})
 
     def test_a_run_tells_the_machines_stats(self):
         def row():

@@ -370,6 +370,12 @@ def heat(hwmon="/sys/class/hwmon"):
     return {"temp_c": round(max(temps), 1)} if temps else {}
 
 
+def throttled(cpus="/sys/devices/system/cpu"):
+    """Linux on Intel: how long the processor has been slowed for heat since the machine started, in ms."""
+    got = [_read(f) for f in glob.glob(cpus + "/cpu[0-9]*/thermal_throttle/package_throttle_total_time_ms")]
+    return {"throttled_ms": max(int(x) for x in got if x)} if any(got) else {}
+
+
 def machine_stats(since=None, sensors=False):
     """What this machine can say of itself; what it cannot is left out. `sensors`: ask LibreHardwareMonitor too ( a second )."""
     def disks():
@@ -392,6 +398,7 @@ def machine_stats(since=None, sensors=False):
             pass
     try:
         out.update(heat() or (lhm_heat() if sensors and WINDOWS else {}))
+        out.update(throttled())
     except Exception:
         pass
     return out

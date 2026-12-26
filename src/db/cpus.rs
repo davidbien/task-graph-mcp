@@ -117,6 +117,30 @@ fn with_temperature(stats: &serde_json::Value, before: &str, now: i64) -> serde_
     stats
 }
 
+const HISTORY_KEPT_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// How long the processor was slowed for heat since the stats before, `before_at`: by its own count, `throttled_ms`,
+/// which starts anew with the machine; or, where only a limit is told, all the time while it is under 100 %.
+fn slowed_ms(
+    stats: &serde_json::Value,
+    before: &serde_json::Value,
+    before_at: i64,
+    now: i64,
+) -> i64 {
+    if let Some(n) = stats["throttled_ms"].as_i64() {
+        return (before["throttled_ms"].as_i64()).map_or(0, |b| if n >= b { n - b } else { n });
+    }
+    let limited = stats["heat_limit"].as_f64().is_some_and(|l| l < 100.0);
+    if limited {
+        (now - before_at).clamp(0, 60_000)
+    } else {
+        0
+    }
+}
+
+/// One stretch of a machine's history: ( its start in ms, highest temperature, mean CPU use in percent, seconds slowed ).
+pub type HistoryPoint = (i64, Option<f64>, Option<f64>, f64);
+
 fn with_sample(s: &Samples, now: i64, value: f64) -> Result<String> {
     let mut s: Samples = s
         .iter()
@@ -753,15 +777,39 @@ impl Database {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let machine = resolve_machine_in_tx(&tx, machine, "machine")?;
-            let last: Option<(String, String)> = tx
+            let last: Option<(String, String, i64)> = tx
                 .query_row(
-                    "SELECT recent_cpu, stats FROM machine_stats WHERE machine = ?1",
+                    "SELECT recent_cpu, stats, at FROM machine_stats WHERE machine = ?1",
                     params![machine],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (mut recent, before) = last.unwrap_or_else(|| ("[]".into(), "{}".into()));
-            let text = with_temperature(stats, &before, now).to_string();
+            let (mut recent, before, before_at) =
+                last.unwrap_or_else(|| ("[]".into(), "{}".into(), now));
+            let old: serde_json::Value = serde_json::from_str(&before).unwrap_or_default();
+            let mut kept = with_temperature(stats, &before, now);
+            if !kept["throttled_ms"].is_number() && old["throttled_ms"].is_number() {
+                kept["throttled_ms"] = old["throttled_ms"].clone(); // an older tg-cpus does not send it
+            }
+            let text = kept.to_string();
+            tx.execute(
+                "INSERT INTO machine_history (machine, at, temp_c, cpu_percent, slowed_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(machine, at) DO UPDATE SET
+                     temp_c = MAX(COALESCE(temp_c, excluded.temp_c), COALESCE(excluded.temp_c, temp_c)),
+                     cpu_percent = COALESCE(excluded.cpu_percent, cpu_percent),
+                     slowed_ms = slowed_ms + excluded.slowed_ms",
+                params![
+                    machine,
+                    now - now.rem_euclid(60_000),
+                    stats["temp_c"].as_f64(),
+                    stats["cpu_percent"].as_f64(),
+                    slowed_ms(stats, &old, before_at, now)
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM machine_history WHERE machine = ?1 AND at < ?2",
+                params![machine, now - HISTORY_KEPT_MS],
+            )?;
             if let Some(p) = stats["cpu_percent"].as_f64() {
                 recent = with_sample(&serde_json::from_str(&recent).unwrap_or_default(), now, p)?;
             }
@@ -772,6 +820,33 @@ impl Database {
             )?;
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// Each machine's history since `since`, in stretches of `step` ms; a stretch with nothing sent is left out.
+    pub fn machine_history(
+        &self,
+        since: i64,
+        step: i64,
+    ) -> Result<std::collections::BTreeMap<String, Vec<HistoryPoint>>> {
+        let step = step.max(60_000);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT machine, at / ?2 * ?2 AS t, MAX(temp_c), AVG(cpu_percent), SUM(slowed_ms) / 1000.0
+                 FROM machine_history WHERE at >= ?1 GROUP BY machine, t ORDER BY machine, t",
+            )?;
+            let rows = stmt.query_map(params![since, step], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                ))
+            })?;
+            let mut out = std::collections::BTreeMap::<String, Vec<HistoryPoint>>::new();
+            for row in rows {
+                let (machine, point) = row?;
+                out.entry(machine).or_default().push(point);
+            }
+            Ok(out)
         })
     }
 
@@ -894,6 +969,46 @@ mod tests {
         assert_eq!(json(&next), (Some(71.3), Some(1000)));
         let late = with_temperature(&none, &next.to_string(), 200_000);
         assert_eq!(json(&late), (None, None));
+    }
+
+    #[test]
+    fn a_machines_history_is_kept_by_the_minute() {
+        let db = setup();
+        let m = 60_000;
+        let t0 = 30_000_000 * m;
+        let send = |at: i64, stats| db.set_machine_stats("box", &stats, at).unwrap();
+        send(
+            t0,
+            serde_json::json!({"temp_c": 80.0, "cpu_percent": 10.0, "throttled_ms": 5000}),
+        );
+        send(
+            t0 + 30_000,
+            serde_json::json!({"temp_c": 90.0, "throttled_ms": 7000}),
+        );
+        send(t0 + 40_000, serde_json::json!({"cpu_percent": 30.0})); // an older tg-cpus: no heat, no count
+        send(
+            t0 + m,
+            serde_json::json!({"temp_c": 85.0, "cpu_percent": 50.0, "throttled_ms": 7500}),
+        );
+        send(
+            t0 + 5 * m,
+            serde_json::json!({"temp_c": 60.0, "throttled_ms": 1000}),
+        ); // restarted
+        let by = |step| db.machine_history(t0, step).unwrap().remove("box").unwrap();
+        assert_eq!(
+            by(m),
+            [
+                (t0, Some(90.0), Some(30.0), 2.0), // what was counted before the first stats is not ours
+                (t0 + m, Some(85.0), Some(50.0), 0.5),
+                (t0 + 5 * m, Some(60.0), None, 1.0),
+            ]
+        );
+        assert_eq!(by(5 * m)[0], (t0, Some(90.0), Some(40.0), 2.5));
+        // Only a limit is told, as on Windows; and what is over 30 days old goes.
+        let late = t0 + 31 * 24 * 60 * m;
+        send(late, serde_json::json!({"heat_limit": 60}));
+        send(late + 30_000, serde_json::json!({"heat_limit": 60}));
+        assert_eq!(by(m), [(late, None, None, 90.0)]);
     }
 
     #[test]

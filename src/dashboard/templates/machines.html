@@ -65,6 +65,17 @@
         .cpu.held { background: var(--series-1); }
         .cpu.shared { background: var(--success); }
         .cpu.e { border-radius: 50%; }
+        .hist { position: relative; margin: 0.5rem 0 2rem 2.6rem; height: 110px; }
+        .hist svg { width: 100%; height: 100%; display: block; overflow: visible; }
+        .hist .y, .hist .x { position: absolute; font-size: 0.72rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .hist .y { right: 100%; padding-right: 0.4rem; transform: translateY(-50%); }
+        .hist .x { top: 100%; padding-top: 0.2rem; transform: translateX(-50%); }
+        .histhead { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: baseline; }
+        #tip, #cross { position: fixed; pointer-events: none; display: none; z-index: 10; }
+        #tip { background: var(--bg-tertiary); color: var(--text-primary); border-radius: 0.375rem; padding: 0.35rem 0.6rem; font-size: 0.8rem; white-space: nowrap; }
+        #cross { width: 1px; background: var(--text-secondary); }
+        #range { margin-bottom: 1.25rem; font-size: 0.875rem; color: var(--text-secondary); }
+        #range select { background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--bg-tertiary); border-radius: 0.375rem; padding: 0.25rem 0.5rem; font: inherit; }
         table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 0.6rem; }
         th, td { text-align: left; padding: 0.45rem 0.65rem; border-bottom: 1px solid var(--bg-tertiary); vertical-align: top; }
         th { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
@@ -104,7 +115,11 @@
         <div class="sub">Load ( over 1, 5 and 15 minutes ), memory and disks are as each machine last sent them, which it does while a tg-cpus command runs there. Reservations are live.</div>
         <div id="err"></div>
         <div id="pick" role="group" aria-label="Machines to show"></div>
+        <div id="range"><label>Temperature history: <select id="hours">
+            <option value="6">last 6 hours</option><option value="24">last 24 hours</option>
+            <option value="168">last 7 days</option><option value="720">last 30 days</option></select></label></div>
         <div id="machines"></div>
+        <div id="cross"></div><div id="tip"></div>
     </main>
 <script type="module">
 const REFRESH_MS = 5000;
@@ -149,6 +164,82 @@ function statsHtml(m, now) {
     `${size(d.free)} free of ${size(d.total)}`));
   return `<div class="meters">${out.join("")}</div>`;
 }
+
+// The temperature's history: one line, on one scale for every machine; a red mark below where heat slowed the processor.
+const T_LOW = 30, T_HIGH = 100;
+let hist = null;
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const day = t => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
+const secs = s => s < 1 ? "under a second" : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
+
+function historyHtml(m) {
+  const points = hist && hist.machines[m.name];
+  const warm = (points || []).filter(p => p[1] != null);
+  if (!warm.length) return "";
+  const { from, now, step } = hist;
+  const x = t => Math.min(1000, Math.max(0, 1000 * (t - from) / (now - from)));
+  const y = c => 100 * (T_HIGH - Math.min(T_HIGH, Math.max(T_LOW, c))) / (T_HIGH - T_LOW);
+  const gap = Math.max(3 * step, 5 * 60000);   // nothing heard for longer: the line breaks
+  let d = "", before = null;
+  for (const p of warm) {
+    const at = `${x(p[0] + step / 2).toFixed(1)} ${y(p[1]).toFixed(1)}`;
+    d += before != null && p[0] - before <= gap ? `L${at}` : `M${at}h0.1`;
+    before = p[0];
+  }
+  const grid = [40, 60, 80, 100];
+  const slowed = points.filter(p => p[3] > 0);
+  const marks = slowed.map(p => `<rect x="${x(p[0]).toFixed(1)}" y="96" width="${Math.max(2, 1000 * step / (now - from)).toFixed(1)}" height="4" fill="var(--accent)"/>`).join("");
+  const top = Math.max(...warm.map(p => p[1]));
+  const tells = m.stats && (m.stats.throttled_ms ?? m.stats.heat_limit) != null;   // not every machine can say
+  const total = slowed.reduce((s, p) => s + p[3], 0);
+  const label = now - from > 36 * 3600000 ? day : clock;
+  const ticks = [0.1, 0.37, 0.63, 0.9].map(f => `<span class="x" style="left:${100 * f}%">${esc(label(from + f * (now - from)))}</span>`).join("");
+  return `<div class="histhead"><h3>Temperature history</h3><span class="muted">highest ${Math.round(top)} °C${
+      slowed.length ? `; <span class="stale">slowed for heat for ${secs(total)} ( red marks )</span>` : tells ? "; not slowed for heat" : ""}</span></div>
+    <div class="hist" data-machine="${esc(m.name)}">
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="Temperature of ${esc(m.name)}, highest ${Math.round(top)} °C">
+        ${grid.map(c => `<line x1="0" x2="1000" y1="${y(c)}" y2="${y(c)}" stroke="var(--bg-tertiary)" vector-effect="non-scaling-stroke"/>`).join("")}
+        <path d="${d}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>${marks}
+      </svg>
+      ${grid.map(c => `<span class="y" style="top:${y(c)}%">${c} °C</span>`).join("")}${ticks}
+    </div>`;
+}
+
+const tip = document.getElementById("tip"), cross = document.getElementById("cross");
+document.getElementById("machines").addEventListener("pointermove", e => {
+  const box = e.target.closest(".hist");
+  const points = box && hist && hist.machines[box.dataset.machine];
+  if (!points) { tip.style.display = cross.style.display = "none"; return; }
+  const r = box.getBoundingClientRect();
+  const t = hist.from + (e.clientX - r.left) / r.width * (hist.now - hist.from);
+  const p = points.reduce((a, b) => Math.abs(b[0] + hist.step / 2 - t) < Math.abs(a[0] + hist.step / 2 - t) ? b : a);
+  const px = r.left + Math.min(1, Math.max(0, (p[0] + hist.step / 2 - hist.from) / (hist.now - hist.from))) * r.width;
+  tip.innerHTML = `${esc(day(p[0]))} ${esc(clock(p[0]))}<br><b>${p[1] == null ? "no temperature" : `${Math.round(p[1])} °C`}</b>`
+    + (p[2] != null ? `<br>CPU in use ${Math.round(p[2])}%` : "") + (p[3] > 0 ? `<br>slowed for heat ${secs(p[3])}` : "");
+  tip.style.display = cross.style.display = "block";
+  Object.assign(cross.style, { left: `${px}px`, top: `${r.top}px`, height: `${r.height}px` });
+  Object.assign(tip.style, { left: `${Math.max(4, px + 12 + tip.offsetWidth > innerWidth ? px - 12 - tip.offsetWidth : px + 12)}px`, top: `${r.top}px` });
+});
+for (const ev of ["pointerleave", "pointercancel"]) document.getElementById("machines").addEventListener(ev, () => { tip.style.display = cross.style.display = "none"; });
+addEventListener("scroll", () => { tip.style.display = cross.style.display = "none"; }, { passive: true });
+
+const hours = document.getElementById("hours");
+hours.value = "24";
+try { hours.value = localStorage.getItem("machines-hours") || "24"; } catch {}
+if (!hours.value) hours.value = "24";
+async function loadHistory() {
+  const asked = hours.value;
+  try {
+    const r = await fetch(`/api/machines/history?hours=${asked}`);
+    if (!r.ok || asked !== hours.value) return;
+    hist = await r.json();
+    draw();
+  } catch {}   // load() tells of a server that does not answer
+}
+hours.addEventListener("change", () => {
+  try { localStorage.setItem("machines-hours", hours.value); } catch {}
+  loadHistory();
+});
 
 function cpusHtml(m) {
   const l = m.layout;
@@ -218,6 +309,7 @@ function card(m, now) {
     <div class="head"><h2>${esc(m.name)}</h2>
       ${m.aliases.length ? `<span class="muted">${esc(m.aliases.join(", "))}</span>` : ""}${up}${when}</div>
     ${statsHtml(m, now)}
+    ${historyHtml(m)}
     <h3>CPU reservations${l ? `: ${used} of ${total} CPUs held${twice ? `, ${twice} of them shared by two` : ""}` : ""}</h3>
     ${cpusHtml(m)}
     ${reservationsHtml(m, now)}
@@ -270,7 +362,9 @@ async function load() {
 }
 
 load();
+loadHistory();
 setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+setInterval(() => { if (!document.hidden) loadHistory(); }, 60000);
 </script>
 </body>
 </html>
