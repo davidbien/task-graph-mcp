@@ -7,6 +7,9 @@
 # - Settings: ~/.config/task-graph-server.env, NAME=value lines ( TASK_GRAPH_TOKEN, TASK_GRAPH_HTTP_ADDR, TG_... ).
 # - Data: ~/.local/share/task-graph-mcp. Log: its logs/server.log.
 # - --with-poller: the quota poller too, every 120 s ( ~/.local/share/quota-poller; TG_QUOTA_CONFIG in the settings: its config ).
+# - TG_CODESIGN in the settings: the signing identity ( `security find-identity -v -p codesigning` ). macOS ties what a user
+#   allows a program to its signature; an unsigned build is a new program every time. The keychain must be unlocked: run
+#   this at the desktop, or in a tmux server started there.
 # A user's agents start when the user logs in.
 set -euo pipefail
 export PATH=/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH
@@ -20,7 +23,11 @@ for a in "$@"; do case $a in --no-build) BUILD=;; --with-poller) POLLER=1;; *) e
 [ -z "$BUILD" ] || (cd "$TREE" && cargo build --release ${JOBS:+-j $JOBS})
 mkdir -p "$APP" "$DATA/logs" "$DATA/media" "$AGENTS"
 put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }      # a running program's file is replaced, never written into
-put "$TREE/target/release/task-graph-mcp" "$APP/task-graph-mcp"
+SIGN=$(sed -n 's/^TG_CODESIGN=//p' "$ENVF")
+cp "$TREE/target/release/task-graph-mcp" "$APP/signing"
+[ -z "$SIGN" ] || codesign -f -s "$SIGN" -i org.task-graph.server "$APP/signing"
+put "$APP/signing" "$APP/task-graph-mcp"; rm -f "$APP/signing"
+rm -rf "$APP/task-graph"; [ ! -d "$TREE/task-graph" ] || cp -R "$TREE/task-graph" "$APP/task-graph"      # this tree's config and skills
 put "$TREE/packaging/macos/run-with-env" "$APP/run-with-env"; chmod +x "$APP/run-with-env"
 
 agent() {  # agent NAME "<more keys>" command...: write its plist, start it anew
@@ -30,7 +37,7 @@ agent() {  # agent NAME "<more keys>" command...: write its plist, start it anew
     echo "<plist version=\"1.0\"><dict><key>Label</key><string>$label</string><key>ProgramArguments</key><array>"
     for x in "$@"; do echo "<string>$x</string>"; done
     echo "</array><key>EnvironmentVariables</key><dict><key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>"
-    echo "<key>WorkingDirectory</key><string>$DATA</string><key>RunAtLoad</key><true/>$more"
+    echo "<key>WorkingDirectory</key><string>$APP</string><key>RunAtLoad</key><true/>$more"
     echo "<key>StandardOutPath</key><string>$DATA/logs/$label.log</string><key>StandardErrorPath</key><string>$DATA/logs/$label.log</string></dict></plist>"
   } > "$f"
   plutil -lint -s "$f"
