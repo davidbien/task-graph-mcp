@@ -98,6 +98,25 @@ fn window(s: &Samples, now: i64) -> Option<Vec<f64>> {
         .then(|| s.iter().filter(|x| x.0 >= from).map(|x| x.1).collect())
 }
 
+/// How long a temperature stands for the stats after it which bring none.
+const TEMPERATURE_KEPT_MS: i64 = 150_000;
+
+/// `stats` with its temperature's time, `temp_at`; without a temperature, with the last one while that is fresh. On some
+/// machines only the `tg-cpus stats` the server asks for once a minute can read the sensors, not the seats' own runs.
+fn with_temperature(stats: &serde_json::Value, before: &str, now: i64) -> serde_json::Value {
+    let mut stats = stats.clone();
+    if stats["temp_c"].is_number() {
+        stats["temp_at"] = now.into();
+    } else if let Ok(b) = serde_json::from_str::<serde_json::Value>(before)
+        && b["temp_c"].is_number()
+        && (b["temp_at"].as_i64()).is_some_and(|at| now - at <= TEMPERATURE_KEPT_MS)
+    {
+        stats["temp_c"] = b["temp_c"].clone();
+        stats["temp_at"] = b["temp_at"].clone();
+    }
+    stats
+}
+
 fn with_sample(s: &Samples, now: i64, value: f64) -> Result<String> {
     let mut s: Samples = s
         .iter()
@@ -734,14 +753,15 @@ impl Database {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let machine = resolve_machine_in_tx(&tx, machine, "machine")?;
-            let recent: Option<String> = tx
+            let last: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT recent_cpu FROM machine_stats WHERE machine = ?1",
+                    "SELECT recent_cpu, stats FROM machine_stats WHERE machine = ?1",
                     params![machine],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let mut recent = recent.unwrap_or_else(|| "[]".into());
+            let (mut recent, before) = last.unwrap_or_else(|| ("[]".into(), "{}".into()));
+            let text = with_temperature(stats, &before, now).to_string();
             if let Some(p) = stats["cpu_percent"].as_f64() {
                 recent = with_sample(&serde_json::from_str(&recent).unwrap_or_default(), now, p)?;
             }
@@ -862,6 +882,18 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_temperature_stands_for_a_while() {
+        let json = |v: &serde_json::Value| (v["temp_c"].as_f64(), v["temp_at"].as_i64());
+        let hot = with_temperature(&serde_json::json!({ "temp_c": 71.3 }), "{}", 1000);
+        assert_eq!(json(&hot), (Some(71.3), Some(1000)));
+        let none = serde_json::json!({ "cpu_percent": 5.0 });
+        let next = with_temperature(&none, &hot.to_string(), 61_000);
+        assert_eq!(json(&next), (Some(71.3), Some(1000)));
+        let late = with_temperature(&none, &next.to_string(), 200_000);
+        assert_eq!(json(&late), (None, None));
     }
 
     #[test]

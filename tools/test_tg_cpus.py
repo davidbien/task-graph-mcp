@@ -172,6 +172,10 @@ class TgCpus(unittest.TestCase):
         self.assertEqual(t.thermal_zones(csv("3631.5", "60.0")), {"temp_c": 90.0, "heat_limit": 60})
         self.assertEqual(t.thermal_zones(csv("2900.0", "100.0")), {})      # no sensor: a fixed figure
         self.assertEqual(t.thermal_zones("Error: No valid counters.\n"), {})
+        self.assertEqual(t.sensor_heat('{"Core (Tctl/Tdie)":71.31,"CCD1 (Tdie)":69.5}\r\n'), {"temp_c": 71.3})   # the cabin PC
+        self.assertEqual(t.sensor_heat('{"Core Max":60.0,"Core #1 Distance to TjMax":40.0,"CPU Package":0.0}'), {"temp_c": 60.0})
+        self.assertEqual(t.sensor_heat("{}"), {})      # not elevated
+        self.assertEqual(t.sensor_heat("Add-Type : refused"), {})
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(d + "/hwmon3")
             for f, v in (("name", "coretemp"), ("temp1_input", "70000"), ("temp2_input", "73500")):

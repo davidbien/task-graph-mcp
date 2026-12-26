@@ -323,6 +323,41 @@ def thermal_zones(text):
     return dict(temp_c=max(temps), **({"heat_limit": round(min(limits))} if limits else {})) if temps else {}
 
 
+# Prints one JSON object, processor temperatures by sensor name. An elevated session only: others see no temperature.
+LHM_SCRIPT = r"""
+$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'
+Add-Type -Path '%s'
+$c = New-Object LibreHardwareMonitor.Hardware.Computer; $c.IsCpuEnabled = $true; $c.Open()
+$out = @{}
+foreach ($h in $c.Hardware) { $h.Update(); foreach ($s in $h.Sensors) {
+  if ("$($s.SensorType)" -eq 'Temperature' -and $s.Value -ne $null) { $out[$s.Name] = [double]$s.Value } } }
+$c.Close(); $out | ConvertTo-Json -Compress
+"""
+
+
+def sensor_heat(text):
+    """LHM_SCRIPT's answer -> { "temp_c" }: the hottest. A "Distance to TjMax" is no temperature, and 0 is no reading."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return {}
+    temps = [v for n, v in d.items() if "Distance" not in n and 5 < v < 150]
+    return {"temp_c": round(max(temps), 1)} if temps else {}
+
+
+def lhm_heat():
+    """Windows without a sensor of its own ( the cabin PC ): by LibreHardwareMonitor's library and the PawnIO driver, where
+    winget put them, or TG_LHM_DLL."""
+    found = [os.environ.get("TG_LHM_DLL") or ""] + glob.glob(os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages", "LibreHardwareMonitor.*", "LibreHardwareMonitorLib.dll"))
+    dll = next((f for f in found if f and os.path.isfile(f)), None)
+    if not dll:
+        return {}
+    import base64
+    script = base64.b64encode((LHM_SCRIPT % dll.replace("'", "''")).encode("utf-16-le")).decode()
+    return sensor_heat(output("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", script))
+
+
 def heat(hwmon="/sys/class/hwmon"):
     """The processor's temperature; a Mac tells it to root only."""
     if WINDOWS:
@@ -335,8 +370,8 @@ def heat(hwmon="/sys/class/hwmon"):
     return {"temp_c": round(max(temps), 1)} if temps else {}
 
 
-def machine_stats(since=None):
-    """What this machine can say of itself; what it cannot is left out."""
+def machine_stats(since=None, sensors=False):
+    """What this machine can say of itself; what it cannot is left out. `sensors`: ask LibreHardwareMonitor too ( a second )."""
     def disks():
         out = []
         for name, path in disk_paths():
@@ -356,14 +391,14 @@ def machine_stats(since=None):
         except Exception:   # never a reason to disturb the command
             pass
     try:
-        out.update(heat())
+        out.update(heat() or (lhm_heat() if sensors and WINDOWS else {}))
     except Exception:
         pass
     return out
 
 
-def send_stats(server, since=None):
-    server.call("/api/machines/stats", {"machine": machine_name(), "stats": machine_stats(since)})
+def send_stats(server, since=None, sensors=False):
+    server.call("/api/machines/stats", {"machine": machine_name(), "stats": machine_stats(since, sensors)})
 
 
 class Stats:
@@ -887,7 +922,7 @@ def show(_a):
 def stats(_a):
     server = Server.find()
     server.call("/api/cpus/layout", this_layout(machine_name()))
-    send_stats(server)
+    send_stats(server, sensors=True)
     print("sent the CPUs and stats of " + machine_name())
     return 0
 
