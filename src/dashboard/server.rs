@@ -2336,11 +2336,17 @@ pub fn quota_dir() -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
-/// `GET /api/quota/runs`: what each task took of its pool's week, newest first ( `db::task_runs` ).
+/// `GET /api/quota/runs`: what the premium models' readings took of their pool's week, newest first, and on average
+/// ( `db::task_runs` ).
 async fn api_quota_runs(State(state): State<DashboardServer>) -> axum::response::Response {
     use axum::response::IntoResponse;
     match state.db().task_runs(1000) {
-        Ok(runs) => axum::Json(serde_json::json!({ "runs": runs })).into_response(),
+        Ok(runs) => {
+            let stretches = crate::db::task_runs::stretches(&runs);
+            let averages = crate::db::task_runs::reading_averages(&stretches);
+            axum::Json(serde_json::json!({ "stretches": stretches, "averages": averages }))
+                .into_response()
+        }
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": e.to_string() })),

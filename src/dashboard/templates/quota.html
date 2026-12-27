@@ -121,14 +121,14 @@
         </div>
 
         <details class="card" id="runs" open>
-            <summary><h2>What a task takes</h2>
-                <div class="reason">Of its pool's week, and how long. Averages count only finished tasks whose seat was alone on its pool, on every machine. Codex and Claude report whole percents, so one task's figure may be a point off.</div></summary>
+            <summary><h2>What a reading takes</h2>
+                <div class="reason">Time, and percent of its pool's week ( Fable: of its own weekly limit ), for readings by Astra and Carbon at high, and Fable at high or extra high. Readings which overlap are measured together, from the first one's start to the last one's end, and the cost is shared out evenly. A stretch counts only if nothing else was active on the pool, on any machine.</div></summary>
             <div style="overflow-x:auto"><table>
-                <thead><tr><th>Kind</th><th>Model</th><th>Effort</th><th>Counted</th><th>Average time</th><th>Average of the week</th><th>Per hour</th></tr></thead>
+                <thead><tr><th>Model</th><th>Effort</th><th>Readings counted</th><th>Average time</th><th>Average cost</th><th>Readings in a week</th></tr></thead>
                 <tbody id="averages"></tbody></table></div>
-            <h3>Each task</h3>
+            <h3>Each stretch</h3>
             <div style="overflow-x:auto"><table>
-                <thead><tr><th>Task</th><th>Seat</th><th>Model</th><th>Began</th><th>Time</th><th>Left, before and after</th><th>Took</th><th>In the averages</th></tr></thead>
+                <thead><tr><th>Readings</th><th>Model</th><th>Began</th><th>Time</th><th>Left, before and after</th><th>Each took</th><th>Counted</th></tr></thead>
                 <tbody id="each"></tbody></table></div>
             <button id="more" hidden>Show all</button>
         </details>
@@ -347,37 +347,27 @@
         }
     }
 
-    // What each task took. A reading is known by its title.
+    // What a reading took: the server measures them in stretches ( db::task_runs ).
     let allRuns = false;
-    const isReading = r => /\b(read(ing|er)?|review(ed)?)\b/i.test(r.title);
     const spent = ms => { const m = Math.round(ms / 60000); return m < 60 ? m + " min" : `${Math.floor(m / 60)} h ${m % 60} min`; };
-    const row = (cells, n) => `<tr>${cells.map((c, i) => `<td${i >= n ? ' class="num"' : ""}>${c}</td>`).join("")}</tr>`;
+    const row = cells => `<tr>${cells.map(c => `<td>${c}</td>`).join("")}</tr>`;
     async function loadRuns() {
         const r = await fetch("/api/quota/runs");
         if (!r.ok) return;
-        const runs = (await r.json()).runs, by = new Map();
-        for (const x of runs) if (x.settled && !x.left_out) {
-            const k = [isReading(x) ? "Reading" : "Other work", x.model || "-", x.effort || "-"];
-            const g = by.get(k.join("|")) || { k, n: 0, ms: 0, pct: 0 };
-            g.n++; g.ms += x.ended_at - x.started_at; g.pct += x.begin_pct - x.end_pct;
-            by.set(k.join("|"), g);
-        }
-        document.getElementById("averages").innerHTML = [...by.values()]
-            .sort((a, b) => a.k[0] === b.k[0] ? a.k.join().localeCompare(b.k.join()) : a.k[0] === "Reading" ? -1 : 1)
-            .map(g => row([...g.k.map(esc), g.n, spent(g.ms / g.n), (g.pct / g.n).toFixed(1) + "%", g.ms ? (g.pct / (g.ms / 3600000)).toFixed(1) + "%" : "-"], 3)).join("")
-            || `<tr><td colspan="7" class="empty">None yet: no task has finished with its seat alone on its pool.</td></tr>`;
-        const shown = allRuns ? runs : runs.slice(0, 15);
-        document.getElementById("each").innerHTML = shown.map(x => {
-            const pct = x.begin_pct != null && x.end_pct != null;
-            const others = x.shared_with.length ? "shared with " + x.shared_with.join(", ") : "";
-            const why = !x.ended_at ? "running" + (others ? ", " + others : ", alone so far")
-                : !x.settled ? "waiting for the next reading" : !x.left_out ? "yes" : "no: " + (x.left_out === "shared" ? others : x.left_out);
-            return row([`<a href="/tasks/${encodeURIComponent(x.task_id)}" title="${esc(x.title)}">${esc(x.task_id)}</a>`, esc(x.worker_id),
-                esc([x.model, x.effort].filter(Boolean).join(" ") || "-"), esc(fmtTime(x.started_at / 1000)),
-                spent((x.ended_at || Date.now()) - x.started_at), pct ? `${+x.begin_pct.toFixed(2)}% to ${+x.end_pct.toFixed(2)}%` : "-",
-                pct && x.left_out !== "quota reset meanwhile" ? (x.begin_pct - x.end_pct).toFixed(1) + "%" : "-", esc(why)], 3);
-        }).join("") || `<tr><td colspan="8" class="empty">None yet.</td></tr>`;
-        document.getElementById("more").hidden = allRuns || runs.length <= 15;
+        const { stretches, averages } = await r.json();
+        document.getElementById("averages").innerHTML = averages.map(a => row([a.family, esc(a.effort), a.readings,
+            spent(a.time_ms), a.pct.toFixed(1) + "%", a.pct > 0 ? "about " + Math.round(100 / a.pct) : "-"])).join("")
+            || `<tr><td colspan="6" class="empty">None measured yet.</td></tr>`;
+        document.getElementById("each").innerHTML = (allRuns ? stretches : stretches.slice(0, 15)).map(s => {
+            const pct = s.begin_pct != null && s.end_pct != null, n = s.readings.length;
+            return row([s.readings.map(x => `<div><a href="/tasks/${encodeURIComponent(x.task_id)}" title="${esc(x.title)}">${esc(x.task_id)}</a> ${
+                    x.ended_at ? spent(x.ended_at - x.started_at) : "running"}</div>`).join(""),
+                esc([...new Set(s.readings.map(x => x.model))].join(", ")) + " " + esc(s.effort), esc(fmtTime(s.started_at / 1000)),
+                spent((s.ended_at || Date.now()) - s.started_at), pct ? `${+s.begin_pct.toFixed(2)}% to ${+s.end_pct.toFixed(2)}%` : "-",
+                pct && !s.left_out ? ((s.begin_pct - s.end_pct) / n).toFixed(1) + "%" : "-",
+                s.left_out ? "no: " + esc(s.left_out) : s.ended_at ? "yes" : "when it ends"]);
+        }).join("") || `<tr><td colspan="7" class="empty">None yet.</td></tr>`;
+        document.getElementById("more").hidden = allRuns || stretches.length <= 15;
     }
     document.getElementById("more").addEventListener("click", () => { allRuns = true; loadRuns(); });
     loadRuns();
