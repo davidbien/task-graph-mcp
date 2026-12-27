@@ -65,7 +65,8 @@
         .cpu.held { background: var(--series-1); }
         .cpu.shared { background: var(--success); }
         .cpu.e { border-radius: 50%; }
-        .hist { position: relative; margin: 0.5rem 0 2rem 2.6rem; height: 110px; }
+        /* A finger drawn along a graph reads it: no text selected, sideways moves are the graph's, up and down scrolls. */
+        .hist { position: relative; margin: 0.5rem 0 2rem 2.6rem; height: 110px; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: pan-y pinch-zoom; }
         .hist svg { width: 100%; height: 100%; display: block; overflow: visible; }
         .hist .y, .hist .x { position: absolute; font-size: 0.72rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
         .hist .y { right: 100%; padding-right: 0.4rem; transform: translateY(-50%); }
@@ -206,10 +207,11 @@ function historyHtml(m) {
 }
 
 const tip = document.getElementById("tip"), cross = document.getElementById("cross");
-document.getElementById("machines").addEventListener("pointermove", e => {
+const hideTip = () => { tip.style.display = cross.style.display = "none"; };
+function readHistory(e) {
   const box = e.target.closest(".hist");
   const points = box && hist && hist.machines[box.dataset.machine];
-  if (!points) { tip.style.display = cross.style.display = "none"; return; }
+  if (!points) { hideTip(); return; }
   const r = box.getBoundingClientRect();
   const t = hist.from + (e.clientX - r.left) / r.width * (hist.now - hist.from);
   const p = points.reduce((a, b) => Math.abs(b[0] + hist.step / 2 - t) < Math.abs(a[0] + hist.step / 2 - t) ? b : a);
@@ -219,9 +221,13 @@ document.getElementById("machines").addEventListener("pointermove", e => {
   tip.style.display = cross.style.display = "block";
   Object.assign(cross.style, { left: `${px}px`, top: `${r.top}px`, height: `${r.height}px` });
   Object.assign(tip.style, { left: `${Math.max(4, px + 12 + tip.offsetWidth > document.documentElement.clientWidth ? px - 12 - tip.offsetWidth : px + 12)}px`, top: `${r.top}px` });
-});
-for (const ev of ["pointerleave", "pointercancel"]) document.getElementById("machines").addEventListener(ev, () => { tip.style.display = cross.style.display = "none"; });
-addEventListener("scroll", () => { tip.style.display = cross.style.display = "none"; }, { passive: true });
+}
+document.addEventListener("pointerdown", readHistory);
+document.getElementById("machines").addEventListener("pointermove", readHistory);
+document.getElementById("machines").addEventListener("pointercancel", hideTip);
+// A lifted finger leaves the reading up, until the next touch elsewhere.
+document.getElementById("machines").addEventListener("pointerleave", e => { if (e.pointerType !== "touch") hideTip(); });
+addEventListener("scroll", hideTip, { passive: true });
 
 const hours = document.getElementById("hours");
 hours.value = "24";

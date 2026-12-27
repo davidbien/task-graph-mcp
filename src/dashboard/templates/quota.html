@@ -55,7 +55,8 @@
         .state.bad { color: var(--accent); }
         .window { margin-top: 0.75rem; }
         .window h3 { font-size: 0.9rem; color: var(--text-secondary); font-weight: 500; margin-bottom: 0.25rem; }
-        .chart { position: relative; }
+        /* A finger drawn along a graph reads it: no text selected, sideways moves are the graph's, up and down scrolls. */
+        .chart { position: relative; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: pan-y pinch-zoom; }
         .chart .label { font-size: 0.75rem; color: var(--text-secondary); margin: 0.4rem 0 0.1rem; }
         svg { display: block; width: 100%; height: auto; }
         svg text { fill: var(--text-secondary); font-size: 11px; font-family: inherit; }
@@ -204,6 +205,10 @@
         return down ? Math.max(0, -up / down * 3600) : null;
     }
 
+    document.addEventListener("pointerdown", ev => {
+        for (const c of document.querySelectorAll(".chart")) if (!c.contains(ev.target)) c.hide?.();
+    });
+
     const W = 900, H = 150, M = { l: 44, r: 12, t: 8, b: 22 };
 
     function chart(segs, x0, x1, yMax, yFmt, tipFmt) {
@@ -236,7 +241,7 @@
         const pts = segs.flat();
         const s = el.querySelector("svg"), tip = el.querySelector(".tip");
         const xh = s.querySelector(".xh"), dot = s.querySelector(".dot");
-        s.querySelector(".hit").addEventListener("mousemove", ev => {
+        const read = ev => {
             if (!pts.length) return;
             const r = s.getBoundingClientRect();
             const t = x0 + ((ev.clientX - r.left) / r.width * W - M.l) / pw * (x1 - x0);
@@ -250,10 +255,16 @@
             const left = px / W * r.width;
             tip.style.left = Math.min(left + 10, r.width - tip.offsetWidth - 4) + "px";
             tip.style.top = Math.max(0, py / H * r.height - 34) + "px";
-        });
-        s.querySelector(".hit").addEventListener("mouseleave", () => {
+        };
+        el.hide = () => {
             xh.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.style.display = "none";
-        });
+        };
+        const hit = s.querySelector(".hit");
+        hit.addEventListener("pointerdown", read);
+        hit.addEventListener("pointermove", read);
+        hit.addEventListener("pointercancel", el.hide);   // the finger scrolls the page
+        // A lifted finger leaves the reading up, until the next touch elsewhere.
+        hit.addEventListener("pointerleave", ev => { if (ev.pointerType !== "touch") el.hide(); });
         return el;
     }
 
