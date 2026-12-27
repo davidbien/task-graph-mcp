@@ -446,6 +446,8 @@ def burn_rate(r, history, now, policy):
 
 def hm(seconds):
     m = int(max(0, seconds) // 60)
+    if m >= 24 * 60:
+        return "%dd %dh" % (m // 1440, m // 60 % 24)
     return "%dh%02d" % (m // 60, m % 60) if m >= 60 else "%d min" % m
 
 

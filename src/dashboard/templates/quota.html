@@ -67,8 +67,8 @@
         }
         td.rate { white-space: nowrap; }
         td.rate small { display: block; color: var(--text-secondary); }
-        td.rate .short { color: var(--accent); }
-        td.rate .lasts { color: var(--success); }
+        td.rate small.short { color: var(--accent); }
+        td.rate small.lasts { color: var(--success); }
         .empty { color: var(--text-secondary); font-size: 0.875rem; padding: 0.5rem 0; }
         details.card > summary { list-style: none; cursor: pointer; user-select: none; }
         details.card > summary::-webkit-details-marker { display: none; }
@@ -123,7 +123,7 @@
                 <thead><tr><th>Pool</th><th>Window</th><th>Left</th><th>Burn, last 30 min</th><th>Last 1 h</th><th>Last 3 h</th><th>Resets</th><th>State</th></tr></thead>
                 <tbody id="summary"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
             </table></div>
-            <div class="reason" style="margin:0.6rem 0 0">Under each rate: how long the pool lasts at that rate, and by how much that is before ( - ) or after ( + ) its reset. The same numbers as on the phone monitor.</div>
+            <div class="reason" style="margin:0.6rem 0 0">Under each rate: when the pool would be empty at that rate, how long that is from now, and how long before or after its reset. The same numbers as on the phone monitor.</div>
         </div>
 
         <details class="card" id="runs" open>
@@ -167,14 +167,21 @@
     const stateIcon = s => s === "OK" ? "●" : (stateClass(s) === "warn" ? "▲" : "■");
 
     // One of the poller's burn rates ( `rates`, for 30, 60 and 180 minutes ), as the phone monitor shows it.
-    const span = s => `${Math.floor(Math.abs(s) / 3600)}h${String(Math.floor(Math.abs(s) / 60) % 60).padStart(2, "0")}`;
+    const many = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+    function span(s) {   // "6 days, 5 hours"; under a day "5 hours, 12 min"
+        const min = Math.floor(Math.abs(s) / 60), h = Math.floor(min / 60), d = Math.floor(h / 24);
+        const parts = d ? [many(d, "day"), h % 24 ? many(h % 24, "hour") : ""] : [h ? many(h, "hour") : "", min % 60 || !h ? `${min % 60} min` : ""];
+        return parts.filter(Boolean).join(", ");
+    }
     function rateCell(ws, minutes) {
         const e = (ws.rates || []).find(r => r.minutes === minutes);
         if (!e || e.rate_pct_per_hour == null) return `<td class="num rate">-<small>too few readings</small></td>`;
         if (!e.empty_in_s) return `<td class="num rate">0 %/h</td>`;
         const after = e.after_reset_s;
-        return `<td class="num rate">${e.rate_pct_per_hour.toFixed(1)} %/h<small>empty in ${span(e.empty_in_s)}${after == null ? ""
-            : ` ( <span class="${after < 0 ? "short" : "lasts"}">${after < 0 ? "-" : "+"}${span(after)}</span> )`}</small></td>`;
+        // When it empties is after_reset_s from the reset ( the poller's own sum ), else from now.
+        const at = after == null || !ws.resets_at ? Date.now() / 1000 + e.empty_in_s : ws.resets_at + after;
+        return `<td class="num rate">${e.rate_pct_per_hour.toFixed(1)} %/h<small>empty ${esc(fmtTime(at))}</small><small>in ${span(e.empty_in_s)}</small>${after == null ? ""
+            : `<small class="${after < 0 ? "short" : "lasts"}">${span(after)} ${after < 0 ? "before" : "after"} reset</small>`}</td>`;
     }
 
     // The least-squares slope of readings, as a burn rate in %/h: the poller's method ( slope_over ).
