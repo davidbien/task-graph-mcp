@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod dashboard;
 pub mod db;
+pub mod deaf;
 pub mod error;
 pub mod export;
 pub mod format;

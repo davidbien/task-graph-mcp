@@ -148,3 +148,20 @@ fn sync_with_only_the_end_changed_wakes_no_one() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].until.as_deref(), Some("2027-01-02T08:44:06Z"));
 }
+
+#[test]
+fn only_coordinators_are_watched_for_silence() {
+    let db = task_graph_mcp::db::Database::open_in_memory().unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO workers ( id, tags, registered_at, last_heartbeat ) VALUES
+             ( 'orc-a', '[\"coordinator\"]', 1, 7 ), ( 'opus1-a', '[\"worker\"]', 1, 8 ), ( 'opus2-a', NULL, 1, 9 );",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.coordinator_heartbeats().unwrap(),
+        [("orc-a".to_string(), 7)]
+    );
+}

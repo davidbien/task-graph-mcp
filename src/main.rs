@@ -1741,6 +1741,60 @@ fn spawn_task_run_watch(server: &TaskGraphServer) {
     });
 }
 
+/// Once a minute: tell the supervisor's phone of a coordinator whose wait has stopped ( `deaf` ).
+fn spawn_deaf_watch(server: &TaskGraphServer) {
+    use task_graph_mcp::{deaf, remote_links as rl};
+    let Some(url) = rl::ntfy_url() else {
+        return;
+    };
+    let server = server.clone();
+    tokio::spawn(async move {
+        let watch = Arc::new(std::sync::Mutex::new(deaf::DeafWatch::default()));
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = server.shutdown_token.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let (watch, url) = (Arc::clone(&watch), url.clone());
+            let done = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let seats = db.coordinator_heartbeats()?;
+                let last = task_graph_mcp::dashboard::quota_dir().join("last.json");
+                let last = std::fs::read_to_string(last).unwrap_or_default();
+                let mut active = std::collections::HashMap::new();
+                for s in task_graph_mcp::db::task_runs::seen_sessions(
+                    &serde_json::from_str(&last).unwrap_or_default(),
+                ) {
+                    let at = active.entry(s.name).or_insert(s.last_at);
+                    *at = s.last_at.max(*at);
+                }
+                let now = task_graph_mcp::db::now_ms();
+                let told = match watch.lock() {
+                    Ok(mut w) => w.check(&seats, &active, now),
+                    Err(_) => return Ok(()),
+                };
+                if told.is_empty() {
+                    return Ok(());
+                }
+                let links = rl::phone_links(&db);
+                for (seat, heard) in told {
+                    let link = links.get(&seat).map(|l| l.as_str());
+                    let (title, body) = deaf::notice(&seat, heard, now, link.is_some());
+                    let sent = rl::send_ntfy(&url, &title, &body, link);
+                    warn!("{} ( phone told: {} )", title, sent);
+                }
+                Ok(())
+            })
+            .await;
+            if let Ok(Err(e)) = done {
+                warn!("Deaf coordinators: {:#}", e);
+            }
+        }
+    });
+}
+
 /// Ask the machines of TG_STATS_COMMANDS for their stats once a minute, until the server shuts down.
 fn spawn_stats_watch(server: &TaskGraphServer) {
     let raw = std::env::var("TG_STATS_COMMANDS").unwrap_or_default();
@@ -2704,6 +2758,7 @@ async fn run_http_server(
     spawn_question_watch(server.clone());
     spawn_stats_watch(&server);
     spawn_task_run_watch(&server);
+    spawn_deaf_watch(&server);
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;

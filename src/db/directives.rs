@@ -72,6 +72,22 @@ pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool
     .unwrap_or(false)
 }
 
+impl Database {
+    /// The connected coordinators, each with its last heartbeat.
+    pub fn coordinator_heartbeats(&self) -> Result<Vec<(String, i64)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT id, last_heartbeat FROM workers ORDER BY id")?;
+            let all = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
+            Ok(all
+                .into_iter()
+                .filter(|(id, _)| seat_is_coordinator(conn, id))
+                .collect())
+        })
+    }
+}
+
 /// Whether a seat may receive directive `d`: a coordinator seat only, whoever set it. A worker has no quota
 /// vocabulary ( David, 2026-12-19 ): its coordinator hears the wind-down or stand-down and decides, seat by seat -
 /// a hand-off request, or a notice in its own words.
