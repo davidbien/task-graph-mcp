@@ -31,6 +31,7 @@ pub mod search;
 pub mod self_handoffs;
 pub mod state_transitions;
 pub mod stats;
+pub mod task_runs;
 pub mod tasks;
 pub mod template;
 pub mod worktrees;

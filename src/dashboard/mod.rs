@@ -8,5 +8,6 @@ mod server;
 pub mod templates;
 
 pub use server::{
-    DashboardHandle, DashboardServer, DashboardStatus, start_server, start_server_with_retry,
+    DashboardHandle, DashboardServer, DashboardStatus, quota_dir, start_server,
+    start_server_with_retry,
 };

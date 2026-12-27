@@ -1709,6 +1709,38 @@ async fn api_set_machine_stats(
     .await
 }
 
+/// Once a minute: who works on what, and what the finished tasks took of their pools ( `db::task_runs` ).
+fn spawn_task_run_watch(server: &TaskGraphServer) {
+    let server = server.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = server.shutdown_token.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let done = tokio::task::spawn_blocking(move || {
+                let dir = task_graph_mcp::dashboard::quota_dir();
+                let Ok(last) = std::fs::read_to_string(dir.join("last.json")) else {
+                    return Ok(()); // no quota poller here
+                };
+                let sessions = task_graph_mcp::db::task_runs::seen_sessions(
+                    &serde_json::from_str(&last).unwrap_or_default(),
+                );
+                let history =
+                    || std::fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
+                db.note_task_runs(&sessions, history, task_graph_mcp::db::now_ms())
+            })
+            .await;
+            if let Ok(Err(e)) = done {
+                warn!("Task runs: {:#}", e);
+            }
+        }
+    });
+}
+
 /// Ask the machines of TG_STATS_COMMANDS for their stats once a minute, until the server shuts down.
 fn spawn_stats_watch(server: &TaskGraphServer) {
     let raw = std::env::var("TG_STATS_COMMANDS").unwrap_or_default();
@@ -2671,6 +2703,7 @@ async fn run_http_server(
     }
     spawn_question_watch(server.clone());
     spawn_stats_watch(&server);
+    spawn_task_run_watch(&server);
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;

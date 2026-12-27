@@ -2329,11 +2329,24 @@ async fn quota_page() -> Html<String> {
 }
 
 /// The quota poller's state directory: `TASK_GRAPH_QUOTA_DIR`, else `~/.local/share/quota-poller`.
-fn quota_dir() -> std::path::PathBuf {
+pub fn quota_dir() -> std::path::PathBuf {
     std::env::var_os("TASK_GRAPH_QUOTA_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share/quota-poller")))
         .unwrap_or_default()
+}
+
+/// `GET /api/quota/runs`: what each task took of its pool's week, newest first ( `db::task_runs` ).
+async fn api_quota_runs(State(state): State<DashboardServer>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match state.db().task_runs(1000) {
+        Ok(runs) => axum::Json(serde_json::json!({ "runs": runs })).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Settings page - when each pool's seats wind down and stand down, and whether its credits may be used ( the quota
@@ -3468,6 +3481,7 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/metrics", get(metrics_page))
         .route("/quota", get(quota_page))
         .route("/api/quota/series", get(api_quota_series))
+        .route("/api/quota/runs", get(api_quota_runs))
         .route("/settings", get(settings_page))
         .route("/api/settings", get(api_settings).post(api_settings_save))
         .route("/graph", get(graph_page))

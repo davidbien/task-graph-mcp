@@ -117,6 +117,19 @@
             </table>
         </div>
 
+        <details class="card" id="runs" open>
+            <summary><h2>What a task takes</h2>
+                <div class="reason">Of its pool's week, and how long. Averages count only finished tasks whose seat was alone on its pool, on every machine. Codex and Claude report whole percents, so one task's figure may be a point off.</div></summary>
+            <div style="overflow-x:auto"><table>
+                <thead><tr><th>Kind</th><th>Model</th><th>Effort</th><th>Counted</th><th>Average time</th><th>Average of the week</th><th>Per hour</th></tr></thead>
+                <tbody id="averages"></tbody></table></div>
+            <h3>Each task</h3>
+            <div style="overflow-x:auto"><table>
+                <thead><tr><th>Task</th><th>Seat</th><th>Model</th><th>Began</th><th>Time</th><th>Left, before and after</th><th>Took</th><th>In the averages</th></tr></thead>
+                <tbody id="each"></tbody></table></div>
+            <button id="more" hidden>Show all</button>
+        </details>
+
         <div id="pools"></div>
     </main>
 
@@ -248,7 +261,7 @@
     const folded = () => { try { return JSON.parse(localStorage.getItem("quota.folded") || "[]"); } catch { return []; } };
     function remember() {
         localStorage.setItem("quota.folded", JSON.stringify(
-            [...document.querySelectorAll("details.card")].filter(d => !d.open).map(d => d.dataset.pool)));
+            [...document.querySelectorAll("#pools details.card")].filter(d => !d.open).map(d => d.dataset.pool)));
     }
 
     function render(data) {
@@ -330,6 +343,42 @@
             document.getElementById("summary").innerHTML = `<tr><td colspan="7" class="empty">Could not load: ${esc(e)}</td></tr>`;
         }
     }
+
+    // What each task took. A reading is known by its title.
+    let allRuns = false;
+    const isReading = r => /\bread(ing|er)?\b/i.test(r.title);
+    const spent = ms => { const m = Math.round(ms / 60000); return m < 60 ? m + " min" : `${Math.floor(m / 60)} h ${m % 60} min`; };
+    const row = (cells, n) => `<tr>${cells.map((c, i) => `<td${i >= n ? ' class="num"' : ""}>${c}</td>`).join("")}</tr>`;
+    async function loadRuns() {
+        const r = await fetch("/api/quota/runs");
+        if (!r.ok) return;
+        const runs = (await r.json()).runs, by = new Map();
+        for (const x of runs) if (x.settled && !x.left_out) {
+            const k = [isReading(x) ? "Reading" : "Other work", x.model || "-", x.effort || "-"];
+            const g = by.get(k.join("|")) || { k, n: 0, ms: 0, pct: 0 };
+            g.n++; g.ms += x.ended_at - x.started_at; g.pct += x.begin_pct - x.end_pct;
+            by.set(k.join("|"), g);
+        }
+        document.getElementById("averages").innerHTML = [...by.values()]
+            .sort((a, b) => a.k[0] === b.k[0] ? a.k.join().localeCompare(b.k.join()) : a.k[0] === "Reading" ? -1 : 1)
+            .map(g => row([...g.k.map(esc), g.n, spent(g.ms / g.n), (g.pct / g.n).toFixed(1) + "%", g.ms ? (g.pct / (g.ms / 3600000)).toFixed(1) + "%" : "-"], 3)).join("")
+            || `<tr><td colspan="7" class="empty">None yet: no task has finished with its seat alone on its pool.</td></tr>`;
+        const shown = allRuns ? runs : runs.slice(0, 15);
+        document.getElementById("each").innerHTML = shown.map(x => {
+            const pct = x.begin_pct != null && x.end_pct != null;
+            const others = x.shared_with.length ? "shared with " + x.shared_with.join(", ") : "";
+            const why = !x.ended_at ? "running" + (others ? ", " + others : ", alone so far")
+                : !x.settled ? "waiting for the next reading" : !x.left_out ? "yes" : "no: " + (x.left_out === "shared" ? others : x.left_out);
+            return row([`<a href="/tasks/${encodeURIComponent(x.task_id)}" title="${esc(x.title)}">${esc(x.task_id)}</a>`, esc(x.worker_id),
+                esc([x.model, x.effort].filter(Boolean).join(" ") || "-"), esc(fmtTime(x.started_at / 1000)),
+                spent((x.ended_at || Date.now()) - x.started_at), pct ? `${+x.begin_pct.toFixed(2)}% to ${+x.end_pct.toFixed(2)}%` : "-",
+                pct && x.left_out !== "quota reset meanwhile" ? (x.begin_pct - x.end_pct).toFixed(1) + "%" : "-", esc(why)], 3);
+        }).join("") || `<tr><td colspan="8" class="empty">None yet.</td></tr>`;
+        document.getElementById("more").hidden = allRuns || runs.length <= 15;
+    }
+    document.getElementById("more").addEventListener("click", () => { allRuns = true; loadRuns(); });
+    loadRuns();
+    setInterval(() => loadRuns().catch(() => {}), 60000);
 
     document.getElementById("filters").addEventListener("click", ev => {
         const b = ev.target.closest("button");
