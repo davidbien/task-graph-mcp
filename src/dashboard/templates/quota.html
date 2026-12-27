@@ -128,7 +128,7 @@
 
         <details class="card" id="runs" open>
             <summary><h2>What a reading takes</h2>
-                <div class="reason">Time, and percent of its pool's week ( Fable: of its own weekly limit ), for readings by Astra and Carbon at high, and Fable at high or extra high. Readings which overlap are measured together, from the first one's start to the last one's end, and the cost is shared out evenly. A stretch counts only if nothing else was active on the pool, on any machine.</div></summary>
+                <div class="reason">Time, and percent of its pool's week ( Fable: of its own weekly limit ), for readings by Astra and Carbon at high, and Fable at high or extra high. Readings which overlap are measured together, from the first one's start to the last one's end, and the cost is shared out evenly. The same model's other work meanwhile, and a reading not finished, take their part by their time. A stretch does not count if another model, or a seat with no task, was active on the pool, on any machine.</div></summary>
             <div style="overflow-x:auto"><table>
                 <thead><tr><th>Model</th><th>Effort</th><th>Readings counted</th><th>Average time</th><th>Average cost</th><th>Readings in a week</th></tr></thead>
                 <tbody id="averages"></tbody></table></div>
@@ -406,8 +406,9 @@
                     x.ended_at ? spent(x.ended_at - x.started_at) : "running"}</div>`).join(""),
                 esc([...new Set(s.readings.map(x => x.model))].join(", ")) + " " + esc(s.effort), esc(fmtTime(s.started_at / 1000)),
                 spent((s.ended_at || Date.now()) - s.started_at), pct ? `${+s.begin_pct.toFixed(2)}% to ${+s.end_pct.toFixed(2)}%` : "-",
-                pct && !s.left_out ? ((s.begin_pct - s.end_pct) / n).toFixed(1) + "%" : "-",
-                s.left_out ? "no: " + esc(s.left_out) : s.ended_at ? "yes" : "when it ends"]);
+                s.each_pct != null ? (s.shared_by_time.length ? "about " : "") + s.each_pct.toFixed(1) + "%" : "-",
+                s.left_out ? "no: " + esc(s.left_out) : !s.ended_at ? "when it ends"
+                    : (s.counted < n ? `${s.counted} of ${n}` : "yes") + (s.shared_by_time.length ? `<div class="reason">The part of ${esc(s.shared_by_time.join(", "))} taken off, by its time</div>` : "")]);
         }).join("") || `<tr><td colspan="7" class="empty">None yet.</td></tr>`;
         document.getElementById("more").hidden = allRuns || stretches.length <= 15;
     }

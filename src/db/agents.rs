@@ -615,6 +615,27 @@ impl Database {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
 
+            let held: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, status FROM tasks WHERE worker_id = ?1 AND deleted_at IS NULL",
+                )?;
+                stmt.query_map(params![worker_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (task_id, prev_status) in &held {
+                if prev_status != final_status {
+                    record_release(
+                        &tx,
+                        task_id,
+                        prev_status,
+                        worker_id,
+                        final_status,
+                        "disconnect",
+                        now,
+                    )?;
+                }
+            }
+
             // Release active (non-deleted) task claims, setting them to final_status
             let tasks_released = tx.execute(
                 "UPDATE tasks SET worker_id = NULL, claimed_at = NULL, status = ?2, updated_at = ?3
@@ -1139,35 +1160,7 @@ impl Database {
                 }
 
                 for (task_id, prev_status) in &active_tasks {
-                    let open_transition: Option<(i64, i64)> = tx
-                        .query_row(
-                            "SELECT id, timestamp FROM task_sequence
-                             WHERE task_id = ?1 AND end_timestamp IS NULL AND status IS NOT NULL
-                             ORDER BY id DESC LIMIT 1",
-                            params![task_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .ok();
-
-                    if let Some((open_id, start_ts)) = open_transition {
-                        tx.execute(
-                            "UPDATE task_sequence SET end_timestamp = ?1 WHERE id = ?2",
-                            params![now, open_id],
-                        )?;
-                        if prev_status == "working" {
-                            let elapsed = (now - start_ts).max(0);
-                            tx.execute(
-                                "UPDATE tasks SET time_actual_ms = COALESCE(time_actual_ms, 0) + ?1 WHERE id = ?2",
-                                params![elapsed, task_id],
-                            )?;
-                        }
-                    }
-
-                    tx.execute(
-                        "INSERT INTO task_sequence (task_id, worker_id, status, reason, timestamp)
-                         VALUES (?1, ?2, ?3, 'stale_release', ?4)",
-                        params![task_id, &wid, final_status, now],
-                    )?;
+                    record_release(&tx, task_id, prev_status, &wid, final_status, "stale_release", now)?;
                 }
 
                 let tasks_released = tx.execute(
@@ -1342,6 +1335,45 @@ pub(crate) fn get_claim_count_internal(
     let param_refs: Vec<&dyn rusqlite::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
     let count: i32 = stmt.query_row(param_refs.as_slice(), |row| row.get(0))?;
     Ok(count)
+}
+
+/// A seat goes and its task with it to `final_status`: end the task's open state, count its time, record the new one.
+fn record_release(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    prev_status: &str,
+    worker_id: &str,
+    final_status: &str,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
+    let open: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, timestamp FROM task_sequence
+             WHERE task_id = ?1 AND end_timestamp IS NULL AND status IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, start)) = open {
+        conn.execute(
+            "UPDATE task_sequence SET end_timestamp = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        if prev_status == "working" {
+            conn.execute(
+                "UPDATE tasks SET time_actual_ms = COALESCE(time_actual_ms, 0) + ?1 WHERE id = ?2",
+                params![(now - start).max(0), task_id],
+            )?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO task_sequence (task_id, worker_id, status, reason, timestamp)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![task_id, worker_id, final_status, reason, now],
+    )?;
+    Ok(())
 }
 
 /// Profile columns read alongside a worker row (pool, model, effort, worktree, lease role).

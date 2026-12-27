@@ -130,6 +130,12 @@ pub struct Stretch {
     pub end_pct: Option<f64>,
     /// Why it is in no average; None: it is, once it has ended.
     pub left_out: Option<String>,
+    /// How many of `readings` count: not one which was not finished, or was worked on before.
+    pub counted: usize,
+    /// What each of those took, percent of the pool's week.
+    pub each_pct: Option<f64>,
+    /// The same model's other work meanwhile, whose part was taken off by its time: `each_pct` is an estimate.
+    pub shared_by_time: Vec<String>,
 }
 
 /// What a reading takes on average.
@@ -151,13 +157,21 @@ fn family(r: &TaskRun) -> Option<(&'static str, &str)> {
     if !words.any(|w| matches!(w, "read" | "reading" | "reader" | "review" | "reviewed")) {
         return None;
     }
-    let (model, effort) = (r.model.as_deref()?, r.effort.as_deref()?);
-    match effort {
-        "high" if model.contains("astra") => Some(("Astra", effort)),
-        "high" if model.contains("carbon") => Some(("Carbon", effort)),
-        "high" | "xhigh" if model.contains("fable") => Some(("Fable", effort)),
+    match (model_family(r)?, r.effort.as_deref()?) {
+        (f, e @ "high") | (f @ "Fable", e @ "xhigh") => Some((f, e)),
         _ => None,
     }
+}
+
+fn model_family(r: &TaskRun) -> Option<&'static str> {
+    let model = r.model.as_deref()?;
+    [("astra", "Astra"), ("carbon", "Carbon"), ("fable", "Fable")]
+        .into_iter()
+        .find_map(|(m, f)| model.contains(m).then_some(f))
+}
+
+fn counts(r: &TaskRun) -> bool {
+    !matches!(r.left_out.as_deref(), Some(NOT_FINISHED | WORKED_BEFORE))
 }
 
 /// The readings among `runs`, in stretches, newest first.
@@ -170,11 +184,11 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
         }
     }
     let mut out = Vec::new();
-    for ((family, effort), mut runs) in of {
-        runs.sort_by_key(|r| r.started_at);
+    for ((family, effort), mut readings) in of {
+        readings.sort_by_key(|r| r.started_at);
         let mut groups: Vec<Vec<TaskRun>> = Vec::new();
         let mut until = i64::MIN;
-        for r in runs {
+        for r in readings {
             if groups.is_empty() || r.started_at > until {
                 groups.push(Vec::new());
                 until = i64::MIN;
@@ -187,28 +201,51 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
         out.extend(
             groups
                 .into_iter()
-                .map(|g| stretch(family, effort.clone(), g)),
+                .map(|g| stretch(family, effort.clone(), g, runs)),
         );
     }
     out.sort_by_key(|s| -s.started_at);
     out
 }
 
-fn stretch(family: &'static str, effort: String, readings: Vec<TaskRun>) -> Stretch {
+fn stretch(
+    family: &'static str,
+    effort: String,
+    readings: Vec<TaskRun>,
+    all: &[TaskRun],
+) -> Stretch {
     let done = readings.iter().all(|r| r.settled);
     let last = readings.iter().max_by_key(|r| r.ended_at);
+    let start = readings[0].started_at;
+    let end = last.and_then(|r| r.ended_at).filter(|_| done);
     let (begin_pct, end_pct) = (readings[0].begin_pct, last.and_then(|r| r.end_pct));
-    let seats: BTreeSet<&str> = readings.iter().map(|r| r.worker_id.as_str()).collect();
+    // How long a run was at work within the stretch.
+    let within = |r: &TaskRun| {
+        let to = end.unwrap_or(i64::MAX);
+        (r.ended_at.unwrap_or(to).min(to) - r.started_at.max(start)).max(0)
+    };
+    // The same model's other tasks: at much the same rate, so their part goes by their time. Another model's does not.
+    let beside: Vec<&TaskRun> = (all.iter())
+        .filter(|r| model_family(r) == Some(family) && r.pool == readings[0].pool && within(r) > 0)
+        .filter(|r| {
+            !readings
+                .iter()
+                .any(|x| x.task_id == r.task_id && x.started_at == r.started_at)
+        })
+        .collect();
+    let timed: BTreeSet<&str> = (readings.iter().chain(beside.iter().copied()))
+        .map(|r| r.worker_id.as_str())
+        .collect();
+    // A name with a space is an Antigravity session not yet given its seat's name.
     let others: BTreeSet<&str> = (readings.iter().flat_map(|r| &r.shared_with))
         .map(String::as_str)
-        .filter(|s| !seats.contains(s))
+        .filter(|s| !timed.contains(s) && !s.contains(' '))
         .collect();
-    let spoilt = (readings.iter()).find_map(|r| {
-        Some((r, r.left_out.as_deref()?))
-            .filter(|x| [NOT_FINISHED, WORKED_BEFORE, REFILLED].contains(&x.1))
-    });
-    let left_out = if let Some((r, why)) = spoilt {
-        Some(format!("{}: {why}", r.task_id))
+    let counted = readings.iter().filter(|r| counts(r)).count();
+    let left_out = if (readings.iter()).any(|r| r.left_out.as_deref() == Some(REFILLED)) {
+        Some(REFILLED.to_string())
+    } else if counted == 0 {
+        readings[0].left_out.clone()
     } else if !others.is_empty() {
         let names: Vec<&str> = others.into_iter().collect();
         Some(format!("others on the pool: {}", names.join(", ")))
@@ -217,14 +254,32 @@ fn stretch(family: &'static str, effort: String, readings: Vec<TaskRun>) -> Stre
     } else {
         None
     };
+    let each_pct = match (end, &left_out, begin_pct, end_pct) {
+        (Some(_), None, Some(a), Some(b)) => {
+            let ours: i64 = readings.iter().filter(|r| counts(r)).map(within).sum();
+            let whole = readings.iter().map(within).sum::<i64>()
+                + beside.iter().map(|r| within(r)).sum::<i64>();
+            (whole > 0).then(|| (a - b) * ours as f64 / whole as f64 / counted as f64)
+        }
+        _ => None,
+    };
+    let mut shared_by_time: BTreeSet<&str> = beside.iter().map(|r| r.task_id.as_str()).collect();
+    shared_by_time.extend(
+        (readings.iter())
+            .filter(|r| !counts(r))
+            .map(|r| r.task_id.as_str()),
+    );
     Stretch {
         family,
         effort,
-        started_at: readings[0].started_at,
-        ended_at: last.and_then(|r| r.ended_at).filter(|_| done),
+        started_at: start,
+        ended_at: end,
         begin_pct,
         end_pct: end_pct.filter(|_| done),
         left_out,
+        counted,
+        each_pct,
+        shared_by_time: shared_by_time.into_iter().map(String::from).collect(),
         readings,
     }
 }
@@ -234,16 +289,16 @@ pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
     let mut sums: std::collections::BTreeMap<(&'static str, &str), (usize, i64, f64)> =
         Default::default();
     for s in stretches {
-        let (Some(_), None, Some(a), Some(b)) = (s.ended_at, &s.left_out, s.begin_pct, s.end_pct)
-        else {
+        let Some(each) = s.each_pct else {
             continue;
         };
         let sum = sums.entry((s.family, &s.effort)).or_default();
-        sum.0 += s.readings.len();
+        sum.0 += s.counted;
         sum.1 += (s.readings.iter())
+            .filter(|r| counts(r))
             .filter_map(|r| Some(r.ended_at? - r.started_at))
             .sum::<i64>();
-        sum.2 += a - b;
+        sum.2 += each * s.counted as f64;
     }
     (sums.into_iter())
         .map(|((family, effort), (n, ms, pct))| ReadingAverage {
@@ -279,9 +334,14 @@ impl Database {
                 [],
             )?;
             tx.execute(
-                "UPDATE task_runs SET ended_at = (SELECT end_timestamp FROM task_sequence s WHERE s.id = task_runs.id)
+                // A task may leave `working` with its row left open ( seats which signed off, until 2026-12-27 ), or be
+                // deleted, rows and all.
+                "UPDATE task_runs SET ended_at = CASE
+                     WHEN NOT EXISTS (SELECT 1 FROM task_sequence s WHERE s.id = task_runs.id) THEN ?1
+                     ELSE (SELECT COALESCE(s.end_timestamp, CASE WHEN t.status != 'working' THEN t.updated_at END)
+                           FROM task_sequence s JOIN tasks t ON t.id = s.task_id WHERE s.id = task_runs.id) END
                  WHERE ended_at IS NULL",
-                [],
+                params![now],
             )?;
             type Open = (i64, String, String, Option<String>, i64, Option<i64>, String);
             let open: Vec<Open> = {
@@ -319,8 +379,8 @@ impl Database {
                 }
                 let next: Option<String> = tx
                     .query_row(
-                        "SELECT status FROM task_sequence WHERE task_id = ?1 AND id > ?2 AND status IS NOT NULL
-                         ORDER BY id LIMIT 1",
+                        "SELECT COALESCE((SELECT status FROM task_sequence WHERE task_id = ?1 AND id > ?2
+                             AND status IS NOT NULL ORDER BY id LIMIT 1), status) FROM tasks WHERE id = ?1",
                         params![task, id],
                         |r| r.get(0),
                     )
@@ -395,6 +455,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::now_ms;
 
     const M: i64 = 60_000;
     const T0: i64 = 1_798_000_000_000;
@@ -533,6 +594,49 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_whose_seat_signs_off_has_ended() {
+        let points = [(T0 - M, 50.0), (now_ms() + M, 45.0)];
+        for row_left_open in [false, true] {
+            let db = setup();
+            step(&db, 1, "A", "astra1-x", "working", T0);
+            db.note_task_runs(&[], String::new, T0 + M).unwrap();
+            db.with_conn(|c| {
+                Ok(c.execute("UPDATE tasks SET worker_id = 'astra1-x' WHERE id = 'A'", [])?)
+            })
+            .unwrap();
+            db.unregister_worker("astra1-x", "completed").unwrap();
+            if row_left_open {
+                db.with_conn(|c| {
+                    c.execute("DELETE FROM task_sequence WHERE id > 1", [])?;
+                    Ok(c.execute("UPDATE task_sequence SET end_timestamp = NULL", [])?)
+                })
+                .unwrap();
+            }
+            db.note_task_runs(&[], || history(&points), now_ms() + 2 * M)
+                .unwrap();
+            let r = &db.task_runs(9).unwrap()[0];
+            assert!(r.settled && r.ended_at.is_some(), "{r:?}");
+            assert_eq!((r.end_pct, r.left_out.as_deref()), (Some(45.0), None));
+        }
+        // A deleted task's run ends too.
+        let db = setup();
+        step(&db, 1, "A", "astra1-x", "working", T0);
+        db.note_task_runs(&[], String::new, T0 + M).unwrap();
+        db.with_conn(|c| {
+            c.execute("DELETE FROM task_sequence", [])?;
+            Ok(c.execute("DELETE FROM tasks WHERE id = 'A'", [])?)
+        })
+        .unwrap();
+        db.note_task_runs(&[], String::new, T0 + 60 * M).unwrap();
+        db.note_task_runs(&[], String::new, T0 + 120 * M).unwrap();
+        let r = &db.task_runs(9).unwrap()[0];
+        assert_eq!(
+            (r.settled, r.left_out.as_deref()),
+            (true, Some(NOT_FINISHED))
+        );
+    }
+
+    #[test]
     fn readings_side_by_side_are_measured_together() {
         let run = |task: &str,
                    seat: &str,
@@ -585,7 +689,7 @@ mod tests {
         let s = stretches(&runs);
         assert_eq!((s.len(), s[0].readings.len(), s[0].ended_at), (1, 4, None));
         assert!(reading_averages(&s).is_empty());
-        // Another model on the pool, or one not finished, spoils its stretch and no other.
+        // Another model on the pool spoils its stretch and no other.
         runs[1] = run(
             "B",
             "b",
@@ -597,11 +701,22 @@ mod tests {
         let s = stretches(&runs);
         assert_eq!(s[1].left_out.as_deref(), Some("others on the pool: sol1"));
         assert_eq!(reading_averages(&s), astra(1, 30, 4.0));
+        // One not finished, and the same model's other work, take their part by their time: 100 minutes in all.
+        runs[1].shared_with = vec!["a".into(), "e".into(), "Read CLAUDE.md first".into()];
         runs[1].left_out = Some(NOT_FINISHED.into());
-        assert_eq!(
-            stretches(&runs)[1].left_out.as_deref(),
-            Some("B: not finished")
-        );
+        let mut other = run("E", "e", "gpt-6.3-astra", (30, 60), (90.0, 83.0), &["b"]);
+        other.title = "A paper attacked".into();
+        other.effort = Some("medium".into());
+        runs.push(other);
+        let s = stretches(&runs);
+        assert_eq!((s[1].left_out.as_deref(), s[1].counted), (None, 2));
+        assert_eq!(s[1].shared_by_time, ["B", "E"]);
+        assert!((s[1].each_pct.unwrap() - 12.0 * 40.0 / 100.0 / 2.0).abs() < 1e-9);
+        assert_eq!(reading_averages(&s)[0].readings, 3);
+        runs.pop();
+        // A quota reset within it leaves nothing to measure.
+        runs[1].left_out = Some(REFILLED.into());
+        assert_eq!(stretches(&runs)[1].left_out.as_deref(), Some(REFILLED));
         // Readings by the premium models at their levels, and nothing else.
         runs[0].title = "Build it, already".into();
         runs[1].effort = Some("xhigh".into());
