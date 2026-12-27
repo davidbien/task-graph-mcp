@@ -349,7 +349,7 @@
 
     // What each task took. A reading is known by its title.
     let allRuns = false;
-    const isReading = r => /\bread(ing|er)?\b/i.test(r.title);
+    const isReading = r => /\b(read(ing|er)?|review(ed)?)\b/i.test(r.title);
     const spent = ms => { const m = Math.round(ms / 60000); return m < 60 ? m + " min" : `${Math.floor(m / 60)} h ${m % 60} min`; };
     const row = (cells, n) => `<tr>${cells.map((c, i) => `<td${i >= n ? ' class="num"' : ""}>${c}</td>`).join("")}</tr>`;
     async function loadRuns() {
