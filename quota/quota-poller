@@ -688,7 +688,7 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
         rep = vias.get(m["name"]) or {}
         if not rep.get("reachable") or rep.get("os") not in ("Linux", "Darwin"):
             continue
-        payload = qc.task_graph_profiles(sessions, m["name"])
+        payload = qc.task_graph_profiles(sessions)
         payload["context_warn_pct"] = int(cfg.get("context_warn_pct", 80))
         if directives is not None:
             payload["directives"] = qc.task_graph_directives(directives)

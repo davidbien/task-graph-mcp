@@ -1092,17 +1092,15 @@ def task_graph_directives(directives):
     return [{k: d[k] for k in keep if d.get(k) is not None} for d in directives or []]
 
 
-def task_graph_profiles(sessions, machine):
-    """The profiles payload for one machine's server: its own sessions' name, model and effort, and every machine's
-    sessions' context ( seats of other machines work with this server too ). A session without a name is left out; a
-    name seen on two machines sends its newest context."""
+def task_graph_profiles(sessions):
+    """The profiles payload for a server: each session's name, model, effort and context, whatever machine it is on
+    ( every machine's seats work with the one server; a level changed on the Mac never reached it, 2026-12-27 ). A
+    session without a name is left out; of a name seen on two machines the newest counts."""
     out = {}
     for s in sorted(sessions or [], key=lambda s: s.get("last_s") or 0):
         if not s.get("name"):
             continue
-        p = {}
-        if s.get("machine") == machine:
-            p.update(model=s.get("model"), effort=s.get("effort"))
+        p = {k: s[k] for k in ("model", "effort") if s.get(k)}
         if s.get("context") is not None and s.get("context_limit"):
             p.update(context_used=s["context"], context_limit=s["context_limit"],
                      context_at=(s.get("last_s") or 0) * 1000)

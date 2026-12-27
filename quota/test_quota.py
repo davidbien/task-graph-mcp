@@ -570,14 +570,15 @@ class TaskGraphSync(unittest.TestCase):
         ss = [{"machine": "server1", "name": "a", "model": "m", "effort": "low", "context": 5, "context_limit": 10, "last_s": 2},
               {"machine": "other", "name": "b", "model": "m", "effort": "low", "context": 7, "context_limit": 10, "last_s": 3},
               {"machine": "other", "name": "a", "model": "x", "context": 1, "context_limit": 10, "last_s": 1}]
-        got = {p["name"]: p for p in qc.task_graph_profiles(ss, "server1")["profiles"]}
+        got = {p["name"]: p for p in qc.task_graph_profiles(ss)["profiles"]}
         self.assertEqual(got["a"], {"name": "a", "model": "m", "effort": "low", "context_used": 5, "context_limit": 10,
                                     "context_at": 2000}, "the newest of two")
-        self.assertEqual(got["b"], {"name": "b", "context_used": 7, "context_limit": 10, "context_at": 3000})
+        self.assertEqual(got["b"], {"name": "b", "model": "m", "effort": "low", "context_used": 7, "context_limit": 10, "context_at": 3000})
 
-    def test_profiles_of_one_machine_with_a_name(self):
-        self.assertEqual(qc.task_graph_profiles(self.SESSIONS, "server1"),
-                         {"profiles": [{"name": "gem1-proj", "model": "gemini-4-neon", "effort": "medium"}]})
+    def test_profiles_of_every_machine_with_a_name(self):
+        self.assertEqual(qc.task_graph_profiles(self.SESSIONS), {"profiles": [
+            {"name": "gem1-proj", "model": "gemini-4-neon", "effort": "medium"},
+            {"name": "worker2-proj", "model": "claude-opus-5-5", "effort": "high"}]})
 
     def test_sync_only_task_graph_machines_over_their_probe_address(self):
         calls = []
