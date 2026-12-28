@@ -73,6 +73,23 @@ pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool
 }
 
 impl Database {
+    /// Each connected worker seat with a task it works on, one line a seat.
+    pub fn seats_at_work(&self) -> Result<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT w.id, MIN(t.id) FROM workers w JOIN tasks t ON t.worker_id = w.id
+                 WHERE t.status = 'working' AND t.deleted_at IS NULL GROUP BY w.id ORDER BY w.id",
+            )?;
+            let all = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            Ok(all
+                .into_iter()
+                .filter(|(id, _)| !seat_is_coordinator(conn, id))
+                .collect())
+        })
+    }
+
     /// The connected coordinators, each with its last heartbeat.
     pub fn coordinator_heartbeats(&self) -> Result<Vec<(String, i64)>> {
         self.with_conn(|conn| {

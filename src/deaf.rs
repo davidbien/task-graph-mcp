@@ -55,6 +55,46 @@ impl DeafWatch {
     }
 }
 
+/// How long a seat that holds a task may do nothing at all before its coordinator is told.
+pub const IDLE_AFTER_MS: i64 = 15 * 60_000;
+
+/// Seats that hold a task and have stopped: their wait still beats, so nothing else tells. On 2026-12-28 six had
+/// finished and lost the server's tools, and stood 40 minutes at the prompt unheard.
+#[derive(Debug, Default)]
+pub struct IdleWatch {
+    /// The last work a seat was told of.
+    told: HashMap<String, i64>,
+}
+
+impl IdleWatch {
+    /// `holding`: each seat and the task it works on. `active`: when each session was last seen at work, read at
+    /// `read_at`. The seats to tell of now, each once until it has worked again: ( seat, task, last at work ).
+    pub fn check(
+        &mut self,
+        holding: &[(String, String)],
+        active: &HashMap<String, i64>,
+        read_at: i64,
+        now: i64,
+    ) -> Vec<(String, String, i64)> {
+        if now - read_at > DEAF_AFTER_MS {
+            return Vec::new(); // the poller has stopped: its times say nothing
+        }
+        self.told
+            .retain(|s, _| holding.iter().any(|(seat, _)| seat == s));
+        let mut out = Vec::new();
+        for (seat, task) in holding {
+            let Some(at) = active.get(seat).copied() else {
+                continue;
+            };
+            if read_at - at >= IDLE_AFTER_MS && self.told.get(seat) != Some(&at) {
+                self.told.insert(seat.clone(), at);
+                out.push((seat.clone(), task.clone(), at));
+            }
+        }
+        out
+    }
+}
+
 /// The phone's title and text.
 pub fn notice(seat: &str, heard: i64, now: i64, linked: bool) -> (String, String) {
     let min = (now - heard) / 60_000;
@@ -77,6 +117,42 @@ mod tests {
     use super::*;
     const M: i64 = 60_000;
     const T: i64 = 1_798_000_000_000;
+
+    #[test]
+    fn a_seat_that_stopped_with_its_task_is_told_of_once() {
+        let mut w = IdleWatch::default();
+        let holding = [
+            ("w1".to_string(), "A".to_string()),
+            ("w2".to_string(), "B".to_string()),
+            ("unseen".to_string(), "C".to_string()),
+        ];
+        let mut active = HashMap::from([("w1".to_string(), T), ("w2".to_string(), T + 10 * M)]);
+        assert!(
+            w.check(&holding, &active, T + 14 * M, T + 14 * M)
+                .is_empty()
+        );
+        let told = vec![("w1".to_string(), "A".to_string(), T)];
+        assert_eq!(w.check(&holding, &active, T + 15 * M, T + 16 * M), told);
+        assert!(
+            w.check(&holding, &active, T + 17 * M, T + 17 * M)
+                .is_empty()
+        );
+        // The poller's word is old: nothing is known.
+        assert!(
+            w.check(&holding, &active, T + 17 * M, T + 40 * M)
+                .is_empty()
+        );
+        // At work again, then stopped again.
+        active.insert("w1".into(), T + 20 * M);
+        active.insert("w2".into(), T + 40 * M);
+        assert!(
+            w.check(&holding, &active, T + 34 * M, T + 34 * M)
+                .is_empty()
+        );
+        assert_eq!(w.check(&holding, &active, T + 35 * M, T + 35 * M).len(), 1);
+        // No task, no word.
+        assert!(w.check(&[], &active, T + 60 * M, T + 60 * M).is_empty());
+    }
 
     fn run(w: &mut DeafWatch, beat: i64, active: Option<i64>, now: i64) -> usize {
         let active = active.map(|a| ("orc".to_string(), T + a * M));

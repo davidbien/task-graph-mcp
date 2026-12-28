@@ -1748,6 +1748,57 @@ fn spawn_task_run_watch(server: &TaskGraphServer) {
     });
 }
 
+/// Once a minute: tell a coordinator of its seat that holds a task and has stopped ( `deaf::IdleWatch` ).
+fn spawn_idle_watch(server: &TaskGraphServer) {
+    use task_graph_mcp::{deaf, remote_links::seat_project};
+    let server = server.clone();
+    tokio::spawn(async move {
+        let watch = Arc::new(std::sync::Mutex::new(deaf::IdleWatch::default()));
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = server.shutdown_token.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let watch = Arc::clone(&watch);
+            let done = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let last = task_graph_mcp::dashboard::quota_dir().join("last.json");
+                let Ok(last) = std::fs::read_to_string(last) else {
+                    return Ok(()); // no quota poller here
+                };
+                let last: serde_json::Value = serde_json::from_str(&last).unwrap_or_default();
+                let read_at = last["updated_at_s"].as_i64().unwrap_or(0) * 1000;
+                let mut active = std::collections::HashMap::new();
+                for s in task_graph_mcp::db::task_runs::seen_sessions(&last) {
+                    let at = active.entry(s.name).or_insert(s.last_at);
+                    *at = s.last_at.max(*at);
+                }
+                let now = task_graph_mcp::db::now_ms();
+                let told = match watch.lock() {
+                    Ok(mut w) => w.check(&db.seats_at_work()?, &active, read_at, now),
+                    Err(_) => return Ok(()),
+                };
+                for (seat, task, at) in told {
+                    let text = format!(
+                        "{seat} holds {task} and has done nothing for {} minutes. If it is not waiting for a long run, look at \
+                         its window: it may have finished and be unable to report. Tools gone: type /mcp reconnect task-graph there.",
+                        (now - at) / 60_000
+                    );
+                    let to = format!("coordinators:{}", seat_project(&seat));
+                    db.post_notice(&[to], &[], "idle-watch", &text)?;
+                }
+                Ok(())
+            })
+            .await;
+            if let Ok(Err(e)) = done {
+                warn!("Idle seats: {:#}", e);
+            }
+        }
+    });
+}
+
 /// Once a minute: tell the supervisor's phone of a coordinator whose wait has stopped ( `deaf` ).
 fn spawn_deaf_watch(server: &TaskGraphServer) {
     use task_graph_mcp::{deaf, remote_links as rl};
@@ -2766,6 +2817,7 @@ async fn run_http_server(
     spawn_stats_watch(&server);
     spawn_task_run_watch(&server);
     spawn_deaf_watch(&server);
+    spawn_idle_watch(&server);
     let app = build_http_router(server, http_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
