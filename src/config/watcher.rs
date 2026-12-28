@@ -8,9 +8,10 @@
 //! Uses debouncing to coalesce rapid file changes.
 
 use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -154,6 +155,9 @@ pub fn start_config_watcher(
     // Create the debounced watcher
     let mut debouncer = new_debouncer(config.debounce_duration, notify_tx)?;
 
+    // Taken before the watches are set, so that no change falls between the two
+    let seen = Seen::new(&paths);
+
     // Set up watches for each configured path
     let watcher = debouncer.watcher();
 
@@ -222,7 +226,7 @@ pub fn start_config_watcher(
         let _debouncer = debouncer;
 
         // Process events from the notify channel
-        process_notify_events(notify_rx, event_tx, &paths);
+        process_notify_events(notify_rx, event_tx, &paths, seen);
     });
 
     Ok(ConfigWatcherHandle {
@@ -231,15 +235,62 @@ pub fn start_config_watcher(
     })
 }
 
+/// What each watched path was when last looked at. The debouncer reports a file that was only opened just as one that
+/// was written, so without this every reload, which reads the files, called for the next one, without end
+/// ( VENGEANCE, 2026-12-27: 12 GB of system log in a week ).
+struct Seen(HashMap<PathBuf, Option<(SystemTime, u64)>>);
+
+impl Seen {
+    fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    /// Everything in the watched directories as it stands now.
+    fn new(paths: &WatchPaths) -> Self {
+        let mut seen = Seen(HashMap::new());
+        for dir in [&paths.config_dir, &paths.install_dir, &paths.user_dir]
+            .into_iter()
+            .flatten()
+        {
+            seen.add(dir, false);
+        }
+        if let Some(ref dir) = paths.skills_dir {
+            seen.add(dir, true);
+        }
+        seen
+    }
+
+    fn add(&mut self, dir: &Path, recursive: bool) {
+        self.0.insert(dir.to_path_buf(), Self::stamp(dir));
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                self.add(&path, true);
+            } else {
+                self.0.insert(path.clone(), Self::stamp(&path));
+            }
+        }
+    }
+
+    /// Whether the path was written, made or removed since it was last looked at.
+    fn changed(&mut self, path: &Path) -> bool {
+        let now = Self::stamp(path);
+        self.0.insert(path.to_path_buf(), now).unwrap_or(None) != now
+    }
+}
+
 /// Process events from the notify debouncer and convert to ConfigChangeEvents.
 fn process_notify_events(
     rx: mpsc::Receiver<Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>>,
     tx: watch::Sender<Option<ConfigChangeEvent>>,
     paths: &WatchPaths,
+    mut seen: Seen,
 ) {
     loop {
         match rx.recv() {
-            Ok(Ok(events)) => {
+            Ok(Ok(mut events)) => {
+                events.retain(|e| seen.changed(&e.path));
                 let change_events = classify_events(events, paths);
                 for event in change_events {
                     debug!("Config change detected: {:?}", event);
@@ -358,6 +409,36 @@ fn classify_path(path: &Path, paths: &WatchPaths) -> Option<ConfigChangeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_a_file_is_no_change_and_writing_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, "a: 1").unwrap();
+        let paths = WatchPaths {
+            config_dir: Some(dir.path().to_path_buf()),
+            install_dir: None,
+            user_dir: None,
+            skills_dir: None,
+        };
+        let config = WatcherConfig {
+            debounce_duration: Duration::from_millis(50),
+            ..WatcherConfig::default()
+        };
+        let mut handle = start_config_watcher(paths, config).unwrap();
+        for _ in 0..5 {
+            std::fs::read_to_string(&file).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!handle.has_pending_change(), "a read counted as a change");
+
+        std::fs::write(&file, "a: 22").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(10), handle.wait_for_change()).await;
+        assert!(matches!(event, Ok(Some(ConfigChangeEvent::ConfigYaml(_)))));
+        // The watcher's thread looks for its receiver only at an event: one more lets it end
+        drop(handle);
+        std::fs::write(&file, "a: 333").unwrap();
+    }
 
     #[test]
     fn test_classify_config_yaml() {
