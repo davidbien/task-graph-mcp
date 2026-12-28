@@ -31,7 +31,7 @@ pub fn reading_costs(db: &Database, args: Value) -> Result<Value> {
     let mut out = json!({
         "one_more_reading": plans(&reading_averages(&stretches(&runs)), &last, now),
         "quota_read_minutes_ago": last["updated_at_s"].as_i64().map(|t| (now / 1000 - t) / 60),
-        "note": "Estimates, in percent of the service's week; below 0: over it by so much. What you have dealt but has not begun is not counted.",
+        "note": "Estimates, in percent of the service's week; below 0: over it by so much. What you have dealt but has not begun is not counted. A model, effort and kind with no row has not been measured yet: another effort's row does not stand for it ( a whole Fable reading took 129 minutes at xhigh, 41 at high ).",
     });
     let limit = get_i64(&args, "limit").unwrap_or(0).clamp(0, 1000) as usize;
     let find = get_string(&args, "find").map(|f| f.to_lowercase());
