@@ -287,8 +287,10 @@ fn process_notify_events(
     paths: &WatchPaths,
     mut seen: Seen,
 ) {
-    loop {
-        match rx.recv() {
+    // The server's end waits for this thread: it looks now and then whether anyone still listens.
+    while !tx.is_closed() {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Ok(mut events)) => {
                 events.retain(|e| seen.changed(&e.path));
                 let change_events = classify_events(events, paths);
@@ -305,7 +307,7 @@ fn process_notify_events(
                 error!("File watcher error: {}", e);
                 let _ = tx.send(Some(ConfigChangeEvent::Error(e.to_string())));
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Channel closed, exit
                 info!("Config watcher channel closed, stopping");
                 return;
@@ -435,9 +437,7 @@ mod tests {
         std::fs::write(&file, "a: 22").unwrap();
         let event = tokio::time::timeout(Duration::from_secs(10), handle.wait_for_change()).await;
         assert!(matches!(event, Ok(Some(ConfigChangeEvent::ConfigYaml(_)))));
-        // The watcher's thread looks for its receiver only at an event: one more lets it end
-        drop(handle);
-        std::fs::write(&file, "a: 333").unwrap();
+        // With nobody listening the thread ends by itself; else this test's runtime would wait for it for ever.
     }
 
     #[test]
