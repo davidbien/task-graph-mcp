@@ -342,6 +342,9 @@ class Sessions(unittest.TestCase):
             self.assertEqual({s["name"]: s["context"] for s in qc.parse_sessions(out, "m")},
                              {name: want for name, (_, want) in cases.items()})
 
+    def test_the_reader_fits_a_windows_command_line(self):
+        self.assertLess(len(qc.sessions_reader_command(30, "python")), 8000)  # cmd takes 8,191 characters
+
     def test_the_reader_tells_what_each_session_spent(self):
         at = int(time.time()) // 300 * 300 - 600
         def reply(mid, t, out, model="claude-opus-5-6", **usage):

@@ -21,6 +21,8 @@ ExecStart=/opt/task-graph-mcp/target/release/task-graph-mcp \
   --log-dir %h/.local/share/task-graph-mcp/logs
 Restart=on-failure
 RestartSec=3
+# A client gives the server up after about a minute and a half ( 2026-12-28 ): never hang that long.
+TimeoutStopSec=8
 
 [Install]
 WantedBy=default.target

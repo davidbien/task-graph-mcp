@@ -174,8 +174,14 @@ def probe_target(cfg, target, full=True):
         rc, out = run(base + [ps_command(windows_probe(cfg, full, sessions=False))], timeout)
         # The reader goes in a call of its own, straight to cmd: inside the probe, encoded twice, it passes cmd's
         #  8,191 characters. python, else the py launcher.
-        rd = qc.sessions_reader_command(sessions_minutes(cfg), "python")
-        _, sout = run(base + ["%s || %s" % (rd, qc.sessions_reader_command(sessions_minutes(cfg), "py"))], timeout)
+        # One call for each: both in one line passed cmd's limit ( 2026-12-28: the PC's seats were gone from the list ).
+        for python in ("python", "py"):
+            rc2, sout = run(base + [qc.sessions_reader_command(sessions_minutes(cfg), python)], timeout)
+            if rc2 == 0:
+                break
+        else:
+            log("%s: no sessions read: %s" % (target, sout.strip()[-200:]))
+            sout = ""
         out = out.replace("@@end", "@@sessions\n%s\n@@end" % sout.strip(), 1) if "@@end" in out else out
     if rc is None and "@@os" not in out:
         return {"reachable": False, "error": "probe timed out", "seconds": round(time.time() - t0, 1), "target": target}
