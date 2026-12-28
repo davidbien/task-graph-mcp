@@ -57,6 +57,8 @@ pub struct TaskRun {
     /// Fable's own weekly limit. None: not a Claude task, or not known.
     pub mtok: Option<f64>,
     pub week_pct: Option<f64>,
+    /// Never shown: a cost is always the share of Claude's week ( David, 2026-12-28 ).
+    #[serde(skip)]
     pub fable_pct: Option<f64>,
     /// What its coordinator tagged it: `whole` ( `reading:whole` ) or `part` ( `reading:part` ).
     pub reading: Option<String>,
@@ -237,9 +239,11 @@ pub struct Stretch {
     pub each_pct: Option<f64>,
     /// The same model's other work meanwhile, whose part was taken off by its time: `each_pct` is an estimate.
     pub shared_by_time: Vec<String>,
-    /// Fable: each reading by its own tokens, alone in its stretch; `week_pct` is what it took of all Claude's week.
+    /// Fable: each reading by its own tokens, alone in its stretch.
     pub by_tokens: bool,
-    pub week_pct: Option<f64>,
+    /// What it took of Fable's own weekly limit.
+    #[serde(skip)]
+    pub own_pct: Option<f64>,
 }
 
 /// What a reading takes on average.
@@ -251,13 +255,13 @@ pub struct ReadingAverage {
     pub kind: &'static str,
     pub readings: usize,
     pub time_ms: i64,
-    /// Percent of the pool's week; Fable: of its own weekly limit.
+    /// Percent of the pool's week; Fable: of all Claude's.
     pub pct: f64,
-    /// Fable: percent of all Claude's week.
-    pub week_pct: Option<f64>,
     /// What the dearest of them took.
     pub highest_pct: f64,
-    pub highest_week_pct: Option<f64>,
+    /// Fable: the dearest's percent of Fable's own weekly limit.
+    #[serde(skip)]
+    pub highest_own_pct: Option<f64>,
 }
 
 /// The model family, effort and kind a reading is measured under; None: no reading, or not by a premium model at its
@@ -310,7 +314,7 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
         let mut groups: Vec<Vec<TaskRun>> = Vec::new();
         let mut until = i64::MIN;
         for r in readings {
-            if let Some(pct) = r.fable_pct.filter(|_| family == "Fable") {
+            if let Some(pct) = r.week_pct.filter(|_| family == "Fable") {
                 out.push(by_tokens(family, &effort, kind, r, pct));
                 continue;
             }
@@ -347,14 +351,15 @@ fn by_tokens(
         kind,
         started_at: r.started_at,
         ended_at: r.ended_at,
-        begin_pct: r.begin_pct,
-        end_pct: r.end_pct,
+        // What the poller read is of Fable's own limit.
+        begin_pct: None,
+        end_pct: None,
         left_out: r.left_out.clone().filter(|_| !counted),
         counted: usize::from(counted),
         each_pct: Some(pct),
         shared_by_time: Vec::new(),
         by_tokens: true,
-        week_pct: r.week_pct,
+        own_pct: r.fable_pct,
         readings: vec![r.clone()],
     }
 }
@@ -398,6 +403,8 @@ fn stretch(
         Some(REFILLED.to_string())
     } else if counted == 0 {
         readings[0].left_out.clone()
+    } else if done && family == "Fable" {
+        Some("its tokens are not known".into())
     } else if !others.is_empty() {
         let names: Vec<&str> = others.into_iter().collect();
         Some(format!("others on the pool: {}", names.join(", ")))
@@ -434,7 +441,7 @@ fn stretch(
         each_pct,
         shared_by_time: shared_by_time.into_iter().map(String::from).collect(),
         by_tokens: false,
-        week_pct: None,
+        own_pct: None,
         readings,
     }
 }
@@ -459,7 +466,6 @@ pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
                 .filter(|r| counts(r))
                 .filter_map(|r| Some(r.ended_at? - r.started_at))
                 .sum();
-            let weeks: Vec<f64> = list.iter().filter_map(|(s, _)| s.week_pct).collect();
             ReadingAverage {
                 family,
                 effort: effort.into(),
@@ -470,35 +476,15 @@ pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
                     .map(|(s, p)| p * s.counted as f64)
                     .sum::<f64>()
                     / n as f64,
-                week_pct: (!weeks.is_empty())
-                    .then(|| weeks.iter().sum::<f64>() / weeks.len() as f64),
                 highest_pct: list.iter().map(|l| l.1).fold(0.0, f64::max),
-                highest_week_pct: weeks.iter().copied().reduce(f64::max),
+                highest_own_pct: list.iter().filter_map(|l| l.0.own_pct).reduce(f64::max),
             }
         })
         .collect()
 }
 
-/// One weekly limit and what one more reading would leave of it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LimitLeft {
-    pub limit: &'static str,
-    pub left_pct: f64,
-    /// Hours until it is full again. None: it is not being used, or not known.
-    pub resets_in_h: Option<f64>,
-    pub usual_pct: f64,
-    pub highest_pct: f64,
-    /// What all that runs now would take of it in the time of the reading, at the rate of the last half hour or longer.
-    pub others_meanwhile_pct: f64,
-    /// Left when the reading ends, if it takes the usual, and if it takes as much as the dearest did. Below 0: it does
-    /// not fit.
-    pub left_after_usual_pct: f64,
-    pub left_after_highest_pct: f64,
-    /// The limit is full again before the reading would end.
-    pub resets_before_it_ends: bool,
-}
-
-/// Whether one more reading of this kind fits in what is left.
+/// What one more reading of this kind would leave of its pool's week. Percent of that week throughout; below 0: so far
+/// over it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Plan {
     pub model: &'static str,
@@ -507,66 +493,81 @@ pub struct Plan {
     /// How many readings the numbers rest on.
     pub from_readings: usize,
     pub usual_minutes: i64,
-    pub limits: Vec<LimitLeft>,
-    /// The usual one, and the dearest, leaves something of every limit.
-    pub fits_usual: bool,
-    pub fits_highest: bool,
+    pub week: &'static str,
+    pub left_pct: f64,
+    /// Hours until it is full again. None: it is not being used, or not known.
+    pub resets_in_h: Option<f64>,
+    pub usual_pct: f64,
+    pub highest_pct: f64,
+    /// The reset comes before the reading would end: what is left counts only its part until then.
+    pub resets_before_it_ends: bool,
+    /// What all that runs now takes until the reading ends, or the reset if that is sooner, at its present rate.
+    pub others_meanwhile_pct: f64,
+    /// Left then, if it takes the usual, and if it takes as much as the dearest did.
+    pub left_after_usual_pct: f64,
+    pub left_after_highest_pct: f64,
+    /// Left at the reset, if besides all that runs now goes on until then.
+    pub left_at_reset_usual_pct: Option<f64>,
+    pub left_at_reset_highest_pct: Option<f64>,
     /// How many of the usual one after the other, all else going on as it does.
     pub how_many_usual: i64,
+    /// Only where Fable's own limit would run out, and Claude's week would not: what would be left of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fable_limit_runs_out_first: Option<f64>,
 }
 
-/// What each kind of reading would leave of its limits, from the averages and the poller's last.json.
+/// What each kind of reading would leave, from the averages and the poller's last.json.
 pub fn plans(averages: &[ReadingAverage], last: &serde_json::Value, now: i64) -> Vec<Plan> {
     let round = |v: f64| (v * 10.0).round() / 10.0;
+    // ( left, hours to the reset, percent an hour now )
+    let read = |pool: &str, window: &str| {
+        let w = &last["pools"][pool][window];
+        let resets = (w["resets_at"].as_f64())
+            .map(|t| (t - now as f64 / 1000.0) / 3600.0)
+            .filter(|h| *h > 0.0);
+        let rate = w["rate_pct_per_hour"].as_f64().unwrap_or(0.0).max(0.0);
+        Some((w["remaining_pct"].as_f64()?, resets, rate))
+    };
     let plan = |a: &ReadingAverage| {
-        let own = (a.pct, a.highest_pct);
-        let of: Vec<(&'static str, &str, &str, (f64, f64))> = match a.family {
-            "Astra" => vec![("Codex week", "codex", "weekly", own)],
-            "Carbon" => vec![("Gemini week", "antigravity_gemini", "weekly", own)],
-            _ => {
-                let mut v = vec![("Fable's own week", "claude", "weekly_fable", own)];
-                if let (Some(w), Some(h)) = (a.week_pct, a.highest_week_pct) {
-                    v.push(("Claude week, all models", "claude", "weekly", (w, h)));
-                }
-                v
-            }
+        let (week, pool) = match a.family {
+            "Astra" => ("Codex", "codex"),
+            "Carbon" => ("Gemini", "antigravity_gemini"),
+            _ => ("Claude", "claude"),
         };
+        let (left, resets_in_h, rate) = read(pool, "weekly")?;
         let hours = a.time_ms as f64 / 3_600_000.0;
-        let mut how_many = i64::MAX;
-        let mut limits = Vec::new();
-        for (limit, pool, window, (usual, highest)) in of {
-            let w = &last["pools"][pool][window];
-            let left = w["remaining_pct"].as_f64()?;
-            let resets_in_h = w["resets_at"]
-                .as_f64()
-                .map(|t| (t - now as f64 / 1000.0) / 3600.0)
-                .filter(|h| *h > 0.0);
-            let others = w["rate_pct_per_hour"].as_f64().unwrap_or(0.0).max(0.0) * hours;
-            if usual + others > 0.0 {
-                how_many = how_many.min((left / (usual + others)).floor() as i64);
-            }
-            limits.push(LimitLeft {
-                limit,
-                left_pct: round(left),
-                resets_in_h: resets_in_h.map(round),
-                usual_pct: round(usual),
-                highest_pct: round(highest),
-                others_meanwhile_pct: round(others),
-                left_after_usual_pct: round(left - usual - others),
-                left_after_highest_pct: round(left - highest - others),
-                resets_before_it_ends: resets_in_h.is_some_and(|h| h < hours),
-            });
-        }
+        let until = resets_in_h.map_or(hours, |h| h.min(hours));
+        // Its part before the reset.
+        let part = if hours > 0.0 { until / hours } else { 1.0 };
+        let after = |pct: f64| left - pct * part - rate * until;
+        let at_reset = |pct: f64| resets_in_h.map(|h| round(left - pct * part - rate * h));
+        let each = a.pct + rate * hours;
+        let own = (a.highest_own_pct.zip(read("claude", "weekly_fable")))
+            .map(|(pct, (left, _, rate))| left - pct * part - rate * until)
+            .filter(|own| *own < 0.0 && after(a.highest_pct) >= 0.0);
         Some(Plan {
             model: a.family,
             effort: a.effort.clone(),
             kind: a.kind,
             from_readings: a.readings,
             usual_minutes: a.time_ms / 60_000,
-            fits_usual: limits.iter().all(|l| l.left_after_usual_pct > 0.0),
-            fits_highest: limits.iter().all(|l| l.left_after_highest_pct > 0.0),
-            how_many_usual: if how_many == i64::MAX { 0 } else { how_many },
-            limits,
+            week,
+            left_pct: round(left),
+            resets_in_h: resets_in_h.map(round),
+            usual_pct: round(a.pct),
+            highest_pct: round(a.highest_pct),
+            resets_before_it_ends: until < hours,
+            others_meanwhile_pct: round(rate * until),
+            left_after_usual_pct: round(after(a.pct)),
+            left_after_highest_pct: round(after(a.highest_pct)),
+            left_at_reset_usual_pct: at_reset(a.pct),
+            left_at_reset_highest_pct: at_reset(a.highest_pct),
+            how_many_usual: if each > 0.0 {
+                (left / each).floor() as i64
+            } else {
+                0
+            },
+            fable_limit_runs_out_first: own.map(round),
         })
     };
     averages.iter().filter_map(plan).collect()
@@ -1027,9 +1028,8 @@ mod tests {
                 readings,
                 time_ms: time * M,
                 pct,
-                week_pct: None,
                 highest_pct: 4.0,
-                highest_week_pct: None,
+                highest_own_pct: None,
             }]
         };
         assert_eq!(reading_averages(&s), astra(4, 25, 4.0));
@@ -1184,8 +1184,8 @@ mod tests {
         assert!(s[0].by_tokens && s[0].left_out.is_none(), "{s:?}");
         let a = &reading_averages(&s)[0];
         assert_eq!(
-            (a.readings, Some(a.pct), a.week_pct),
-            (1, r.fable_pct, r.week_pct)
+            (a.readings, Some(a.pct), a.highest_own_pct),
+            (1, r.week_pct, r.fable_pct)
         );
         // Not finished: it is shown, and in no average.
         let mut cut = r;
@@ -1223,56 +1223,58 @@ mod tests {
 
     #[test]
     fn a_coordinator_sees_whether_one_more_reading_fits() {
-        let average = |family, pct, highest_pct, week_pct| ReadingAverage {
+        let average = |family, pct, highest_pct, highest_own_pct| ReadingAverage {
             family,
             effort: "xhigh".into(),
             kind: "whole",
             readings: 4,
             time_ms: 120 * M,
             pct,
-            week_pct,
             highest_pct,
-            highest_week_pct: week_pct.map(|w: f64| w * 1.5),
+            highest_own_pct,
         };
-        let last = serde_json::json!({"pools": {
-            "claude": {"weekly": {"remaining_pct": 7.0, "resets_at": T0 / 1000 + 3600, "rate_pct_per_hour": 2.0},
-                       "weekly_fable": {"remaining_pct": 43.0, "resets_at": T0 / 1000 + 36000}},
-            "codex": {"weekly": {"remaining_pct": 100.0, "resets_at": null, "rate_pct_per_hour": null}}}});
-        let p = plans(
-            &[
-                average("Astra", 6.0, 11.0, None),
-                average("Carbon", 3.0, 4.0, None),
-                average("Fable", 4.0, 5.0, Some(2.0)),
-            ],
-            &last,
-            T0,
-        );
+        let fable = [average("Fable", 2.0, 3.0, Some(6.0))];
+        let last = |resets_in_h: i64, own: f64| {
+            serde_json::json!({"pools": {
+                "claude": {"weekly": {"remaining_pct": 8.0, "resets_at": T0 / 1000 + resets_in_h * 3600, "rate_pct_per_hour": 2.0},
+                           "weekly_fable": {"remaining_pct": own, "resets_at": T0 / 1000 + resets_in_h * 3600}},
+                "codex": {"weekly": {"remaining_pct": 100.0, "resets_at": null, "rate_pct_per_hour": null}}}})
+        };
+        let two = [
+            average("Astra", 6.0, 11.0, None),
+            average("Carbon", 3.0, 4.0, None),
+        ];
+        let p = plans(&two, &last(5, 43.0), T0);
         // Nothing is said of a pool the poller does not know.
+        assert_eq!((p.len(), p[0].model, p[0].how_many_usual), (1, "Astra", 16));
         assert_eq!(
-            p.iter().map(|p| p.model).collect::<Vec<_>>(),
-            ["Astra", "Fable"]
+            (p[0].resets_in_h, p[0].left_at_reset_usual_pct),
+            (None, None)
         );
-        assert_eq!((p[0].how_many_usual, p[0].fits_highest), (16, true));
-        assert_eq!(p[0].limits[0].resets_in_h, None);
-        // Of all Claude's week 7 is left: the reading takes 2, or 3, and the others 4 in its two hours.
-        let (own, week) = (&p[1].limits[0], &p[1].limits[1]);
+        // 8 is left: the reading takes 2, or 3, the others 4 in its two hours and 10 until the reset.
+        let p = plans(&fable, &last(5, 43.0), T0).remove(0);
         assert_eq!(
-            (own.left_after_usual_pct, own.resets_before_it_ends),
-            (39.0, false)
+            (p.left_after_usual_pct, p.left_after_highest_pct),
+            (2.0, 1.0)
         );
         assert_eq!(
-            (
-                week.others_meanwhile_pct,
-                week.left_after_usual_pct,
-                week.left_after_highest_pct
-            ),
-            (4.0, 1.0, 0.0)
+            (p.left_at_reset_usual_pct, p.left_at_reset_highest_pct),
+            (Some(-4.0), Some(-5.0))
         );
-        assert!(week.resets_before_it_ends);
+        assert_eq!((p.how_many_usual, p.resets_before_it_ends), (1, false));
+        let shown = serde_json::to_string(&p).unwrap();
+        assert!(!shown.contains("fable_limit"), "{shown}");
+        // The reset comes half way: half of it, and one hour of the others, is this week's.
+        let p = plans(&fable, &last(1, 43.0), T0).remove(0);
+        assert!(p.resets_before_it_ends);
+        assert_eq!((p.usual_pct, p.others_meanwhile_pct), (2.0, 2.0));
         assert_eq!(
-            (p[1].fits_usual, p[1].fits_highest, p[1].how_many_usual),
-            (true, false, 1)
+            (p.left_after_usual_pct, p.left_at_reset_usual_pct),
+            (5.0, Some(5.0))
         );
+        // Fable's own limit is told of where it alone would run out.
+        let p = plans(&fable, &last(5, 4.0), T0).remove(0);
+        assert_eq!(p.fable_limit_runs_out_first, Some(-2.0));
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub fn reading_costs(db: &Database, args: Value) -> Result<Value> {
     let mut out = json!({
         "one_more_reading": plans(&reading_averages(&stretches(&runs)), &last, now),
         "quota_read_minutes_ago": last["updated_at_s"].as_i64().map(|t| (now / 1000 - t) / 60),
-        "note": "Estimates, in percent of each weekly limit. What you deal but has not begun is not counted.",
+        "note": "Estimates, in percent of the service's week; below 0: over it by so much. What you have dealt but has not begun is not counted.",
     });
     let limit = get_i64(&args, "limit").unwrap_or(0).clamp(0, 1000) as usize;
     let find = get_string(&args, "find").map(|f| f.to_lowercase());
@@ -50,8 +50,8 @@ pub fn reading_costs(db: &Database, args: Value) -> Result<Value> {
                 json!({
                     "task": r.task_id, "title": r.title, "seat": r.worker_id, "model": r.model, "effort": r.effort,
                     "minutes": r.ended_at.map(|e| (e - r.started_at) / 60_000),
-                    "claude_week_pct": round(r.week_pct), "fable_week_pct": round(r.fable_pct),
-                    "pool": r.pool, "pool_before_after": [r.begin_pct, r.end_pct],
+                    "claude_week_pct": round(r.week_pct),
+                    "pool_before_after": r.pool.as_deref().filter(|p| *p != "claude_fable").map(|_| [r.begin_pct, r.end_pct]),
                     "finished": r.left_out.as_deref() != Some("not finished"),
                 })
             })
@@ -178,7 +178,7 @@ pub fn get_tools(prompts: &Prompts, states_config: &StatesConfig) -> Vec<Tool> {
         ),
         make_tool_with_prompts(
             "reading_costs",
-            "For coordinators: whether one more reading fits in what is left of each service's week, before you deal it. For each premium model, effort and kind ( whole, or part: a directed reading ): what one usually takes and what the dearest took, how long, what is left, what everything now running will take meanwhile, what would be left after, and how many fit. It forbids nothing: you decide. Tag a reading's task `reading:whole` or `reading:part` so that it is counted as what it is.",
+            "For coordinators: whether one more reading fits in what is left of each service's week, before you deal it. For each premium model, effort and kind ( whole, or part: a directed reading ): what one usually takes and what the dearest took, how long, what is left, what everything now running will take meanwhile, what would be left after it and at the reset ( below 0: over by so much ), and how many fit. Always in percent of the whole week: Fable's is Claude's. It forbids nothing: you decide. Tag a reading's task `reading:whole` or `reading:part` so that it is counted as what it is.",
             json!({
                 "worker_id": { "type": "string", "description": "Your seat." },
                 "find": { "type": "string", "description": "Also list what finished tasks took, those whose id, title, seat or model holds this text ( e.g. fable )." },
