@@ -73,19 +73,28 @@ pub fn seat_is_coordinator(conn: &rusqlite::Connection, worker_id: &str) -> bool
 }
 
 impl Database {
-    /// Each connected worker seat with a task it works on, one line a seat.
-    pub fn seats_at_work(&self) -> Result<Vec<(String, String)>> {
+    /// Each connected worker seat with a task it works on, one line a seat, and when it last asked something of its
+    /// task ( 0: never ). Not one which waits rightly: `tg-cpus` runs or queues something for it, or its last word on
+    /// a task says that it waits ( linux-invalid, 2026-12-28: nine false alarms in 45 minutes ).
+    pub fn seats_at_work(&self) -> Result<Vec<(String, String, i64)>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT w.id, MIN(t.id) FROM workers w JOIN tasks t ON t.worker_id = w.id
-                 WHERE t.status = 'working' AND t.deleted_at IS NULL GROUP BY w.id ORDER BY w.id",
+                "SELECT w.id, MIN(t.id), COALESCE(MAX((SELECT MAX(a.created_at) FROM attachments a
+                     WHERE a.task_id = t.id AND a.attachment_type = 'question')), 0)
+                 FROM workers w JOIN tasks t ON t.worker_id = w.id
+                 WHERE t.status = 'working' AND t.deleted_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM cpu_reservations c
+                         WHERE c.worker_id = w.id AND c.status IN ('waiting', 'held'))
+                 GROUP BY w.id
+                 HAVING MAX(COALESCE(t.current_thought, '') LIKE '%wait%') = 0
+                 ORDER BY w.id",
             )?;
             let all = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
             Ok(all
                 .into_iter()
-                .filter(|(id, _)| !seat_is_coordinator(conn, id))
+                .filter(|(id, _, _)| !seat_is_coordinator(conn, id))
                 .collect())
         })
     }

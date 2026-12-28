@@ -1782,7 +1782,7 @@ fn spawn_idle_watch(server: &TaskGraphServer) {
                 };
                 for (seat, task, at) in told {
                     let text = format!(
-                        "{seat} holds {task} and has done nothing for {} minutes. If it is not waiting for a long run, look at \
+                        "{seat} holds {task} and has done nothing for {} minutes. tg-cpus runs nothing for it, it has asked nothing: look at \
                          its window: it may have finished and be unable to report. Tools gone: type /mcp reconnect task-graph there.",
                         (now - at) / 60_000
                     );

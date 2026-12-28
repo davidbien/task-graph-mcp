@@ -165,3 +165,35 @@ fn only_coordinators_are_watched_for_silence() {
         [("orc-a".to_string(), 7)]
     );
 }
+
+#[test]
+fn a_seat_that_waits_rightly_is_not_taken_for_idle() {
+    let db = task_graph_mcp::db::Database::open_in_memory().unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO workers ( id, tags, registered_at, last_heartbeat ) VALUES
+             ( 'orc-a', '[\"coordinator\"]', 1, 1 ), ( 'plain-a', '[]', 1, 1 ), ( 'asked-a', '[]', 1, 1 ),
+             ( 'queued-a', '[]', 1, 1 ), ( 'ran-a', '[]', 1, 1 ), ( 'says-a', '[]', 1, 1 ), ( 'free-a', '[]', 1, 1 );
+             INSERT INTO tasks ( id, title, status, worker_id, current_thought, created_at, updated_at ) VALUES
+             ( 'O', 'o', 'working', 'orc-a', NULL, 1, 1 ), ( 'P', 'p', 'working', 'plain-a', 'Building', 1, 1 ),
+             ( 'A', 'a', 'working', 'asked-a', NULL, 1, 1 ), ( 'Q', 'q', 'working', 'queued-a', NULL, 1, 1 ),
+             ( 'R', 'r', 'working', 'ran-a', NULL, 1, 1 ), ( 'S', 's', 'working', 'says-a', 'Waiting for the last hash', 1, 1 ),
+             ( 'F', 'f', 'testing', 'free-a', NULL, 1, 1 );
+             INSERT INTO attachments ( task_id, attachment_type, sequence, name, content, created_at ) VALUES
+             ( 'A', 'question', 0, 'question', 'Which?', 55 ), ( 'P', 'note', 0, 'n', 'x', 66 );
+             INSERT INTO cpu_reservations ( machine, worker_id, kind, min_count, max_count, status, created_at, seen_at ) VALUES
+             ( 'm', 'queued-a', 'any', 1, 2, 'waiting', 1, 1 ), ( 'm', 'ran-a', 'any', 1, 2, 'ended', 1, 1 );",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let row = |seat: &str, task: &str, asked| (seat.to_string(), task.to_string(), asked);
+    assert_eq!(
+        db.seats_at_work().unwrap(),
+        [
+            row("asked-a", "A", 55),
+            row("plain-a", "P", 0),
+            row("ran-a", "R", 0)
+        ]
+    );
+}
