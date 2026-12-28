@@ -212,6 +212,7 @@ def probe_machine(cfg, m, full=True):
     if "end" not in sec:
         rep["error"] = "probe cut short (rc %s)" % p.get("rc")
     rep["sessions"] = qc.parse_sessions(sec.get("sessions", ""), m["name"])
+    rep["usage"] = qc.parse_usage(sec.get("sessions", ""))
     if not full:
         return rep, [], []
     readings, signals = [], []
@@ -646,6 +647,7 @@ def poll(args):
     history = qc.record_history(os.path.join(sdir, "history.jsonl"), readings, now, policy["history_days"], write)
     settings = qc.load_settings(os.path.join(sdir, qc.SETTINGS_FILE))
     seats = load_seats(cfg, args.seats_command, sdir)
+    usage = [u for r in reports for u in r.pop("usage", None) or []]
     status = build_status(cfg, reports, readings, signals, overrides, previous, now, history, settings, seats,
                           last=prev_poll)
     reason = meaningful_change(status, previous, cfg)
@@ -655,7 +657,7 @@ def poll(args):
         qc.write_atomic(os.path.join(sdir, "status.json"), text)
         qc.write_atomic(os.path.join(sdir, "status.md"), status_md(status))
         sync = task_graph_sync(cfg, reports, status.get("sessions") or [], directives=status.get("directives") or [],
-                               machines=machines)
+                               machines=machines, usage=usage)
         if cfg.get("ntfy_topic"):
             quota_alerts(cfg, status, prev_poll or previous, sync, state_dir=sdir)
         run_hooks(list(cfg.get("after_poll") or []) + list(args.after_poll or []), status, sdir, reason, cfg_path,
@@ -671,12 +673,12 @@ def poll(args):
     return 0
 
 
-def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machines=None):
+def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machines=None, usage=()):
     """Sends each task-graph machine its sessions' model and effort: a machine whose entry has
     `"task_graph": true` gets, over the SSH the probe used ( or locally ), a POST to its own task-graph server's
     /api/workers/profiles ( the server updates the seats it knows; the rest it reports, never creates ). With the
     poll's directives ( not None ) it gets them too, whole, at /api/directives/sync - so every coordinator's next tool call
-    and tg-wait carry WIND_DOWN / STAND_DOWN / STAND_UP. Never raises; logs a failure, a poll that changed a seat
+    and tg-wait carry WIND_DOWN / STAND_DOWN / STAND_UP; and what each session spent ( `usage` ). Never raises; logs a failure, a poll that changed a seat
     and the directives changed. Returns { machine: answer }."""
     runner = runner or run
     vias = {r.get("name"): r for r in reports}
@@ -690,6 +692,8 @@ def task_graph_sync(cfg, reports, sessions, runner=None, directives=None, machin
             continue
         payload = qc.task_graph_profiles(sessions)
         payload["context_warn_pct"] = int(cfg.get("context_warn_pct", 80))
+        if usage:
+            payload["token_use"] = list(usage)
         if directives is not None:
             payload["directives"] = qc.task_graph_directives(directives)
         elif not payload["profiles"]:

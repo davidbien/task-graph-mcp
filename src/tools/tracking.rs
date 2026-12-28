@@ -12,6 +12,47 @@ use rmcp::model::Tool;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+/// Handle `task_costs`.
+pub fn task_costs(db: &Database, args: Value) -> Result<Value> {
+    use crate::db::task_runs::{reading_averages, stretches};
+    let find = get_string(&args, "find").unwrap_or_default().to_lowercase();
+    let limit = get_i64(&args, "limit").unwrap_or(20).clamp(1, 1000) as usize;
+    let runs = db.task_runs(1000)?;
+    let round = |v: Option<f64>| v.map(|v| (v * 100.0).round() / 100.0);
+    let minutes = |ms: i64| (ms as f64 / 60_000.0).round();
+    let tasks: Vec<Value> = (runs.iter())
+        .filter(|r| r.settled)
+        .filter(|r| {
+            let model = r.model.as_deref().unwrap_or("");
+            let all = [&*r.task_id, &*r.title, &*r.worker_id, model].join("\n");
+            all.to_lowercase().contains(&find)
+        })
+        .take(limit)
+        .map(|r| {
+            json!({
+                "task": r.task_id, "title": r.title, "seat": r.worker_id, "model": r.model, "effort": r.effort,
+                "minutes": r.ended_at.map(|e| minutes(e - r.started_at)),
+                "week_pct": round(r.week_pct), "fable_pct": round(r.fable_pct), "mtok": round(r.mtok),
+                "pool": r.pool, "pool_before_after": [r.begin_pct, r.end_pct],
+                "finished": r.left_out.as_deref() != Some("not finished"),
+            })
+        })
+        .collect();
+    let averages: Vec<Value> = (reading_averages(&stretches(&runs)).iter())
+        .map(|a| {
+            json!({
+                "model": a.family, "effort": a.effort, "readings": a.readings, "minutes": minutes(a.time_ms),
+                "pct": round(Some(a.pct)), "week_pct": round(a.week_pct),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "tasks": tasks,
+        "average_reading": averages,
+        "note": "Estimates. week_pct: of Claude's week; fable_pct, and pct of a Fable reading: of Fable's own weekly limit; pct of another: of its pool's week. mtok: millions of tokens weighed by price.",
+    }))
+}
+
 /// Format a duration in milliseconds to a human-readable string.
 fn format_duration_ms(ms: i64) -> String {
     if ms < 1000 {
@@ -124,6 +165,16 @@ pub fn get_tools(prompts: &Prompts, states_config: &StatesConfig) -> Vec<Tool> {
                     "type": "integer",
                     "description": "Maximum number of transitions to return (default: 100)"
                 }
+            }),
+            vec![],
+            prompts,
+        ),
+        make_tool_with_prompts(
+            "task_costs",
+            "What each finished Claude task took: model, effort, minutes, and its percent of Claude's week and of Fable's own weekly limit, by the tokens its seat spent, whoever else was at work ( estimates ); and the average reading of each premium model and effort. For Codex and Antigravity only the pool's percent before and after, everyone's use in it. Newest first.",
+            json!({
+                "find": { "type": "string", "description": "Only tasks whose id, title, seat or model holds this text, whatever the case ( e.g. fable, invalid- )." },
+                "limit": { "type": "integer", "description": "At most this many tasks ( default 20 )." }
             }),
             vec![],
             prompts,

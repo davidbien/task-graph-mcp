@@ -571,7 +571,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
         | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives"
-        | "list_worktrees" | "list_machines" | "list_projects" => {
+        | "list_worktrees" | "list_machines" | "list_projects" | "task_costs" => {
             vec![]
         }
         // Skills tools are read-only
@@ -1500,6 +1500,9 @@ enum WorkerProfilesPayload {
         /// Tell a seat's coordinator when its context is this full; left out or 0: tell nobody.
         #[serde(default)]
         context_warn_pct: i64,
+        /// What each Claude session spent in the last two hours ( `db::task_runs` ).
+        #[serde(default)]
+        token_use: Vec<task_graph_mcp::db::task_runs::TokenUse>,
     },
 }
 
@@ -1510,16 +1513,20 @@ async fn api_sync_worker_profiles(
     State(server): State<TaskGraphServer>,
     Json(payload): Json<WorkerProfilesPayload>,
 ) -> Response {
-    let (profiles, warn_pct) = match payload {
-        WorkerProfilesPayload::List(v) => (v, 0),
+    let (profiles, warn_pct, token_use) = match payload {
+        WorkerProfilesPayload::List(v) => (v, 0, Vec::new()),
         WorkerProfilesPayload::Envelope {
             profiles,
             context_warn_pct,
-        } => (profiles, context_warn_pct),
+            token_use,
+        } => (profiles, context_warn_pct, token_use),
     };
     let db = Arc::clone(&server.tool_handler.load().db);
     let res = tokio::task::spawn_blocking(move || {
         let synced = db.sync_worker_profiles(&profiles)?;
+        if !token_use.is_empty() {
+            db.note_token_use(&token_use, task_graph_mcp::db::now_ms())?;
+        }
         Ok((synced, db.warn_full_contexts(warn_pct)?))
     })
     .await

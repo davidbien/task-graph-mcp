@@ -564,6 +564,7 @@ impl ToolHandler {
             "list_worktrees" => json(worktrees::list_worktrees(&self.db, arguments)),
             "register_machine" => json(worktrees::register_machine(&self.db, arguments)),
             "list_machines" => json(worktrees::list_machines(&self.db, arguments)),
+            "task_costs" => json(tracking::task_costs(&self.db, arguments)),
             "register_project" => json(worktrees::register_project(&self.db, arguments)),
             "list_projects" => json(worktrees::list_projects(&self.db, arguments)),
             "register_tree" => json(worktrees::register_tree(&self.db, arguments)),

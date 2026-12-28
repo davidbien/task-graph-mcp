@@ -128,9 +128,9 @@
 
         <details class="card" id="runs" open>
             <summary><h2>What a reading takes</h2>
-                <div class="reason">Time, and percent of its pool's week ( Fable: of its own weekly limit ), for readings by Astra and Carbon at high, and Fable at high or extra high. Readings which overlap are measured together, from the first one's start to the last one's end, and the cost is shared out evenly. The same model's other work meanwhile, and a reading not finished, take their part by their time. A stretch does not count if another model, or a seat with no task, was active on the pool, on any machine.</div></summary>
+                <div class="reason">Time, and percent of its pool's week ( Fable: of its own weekly limit ), for readings by Astra and Carbon at high, and Fable at high or extra high. A Fable reading is measured by the tokens its own seat spent, whoever else is at work: an estimate, close to what the quota shows. Astra's and Carbon's are measured by the quota alone: readings which overlap are measured together, from the first one's start to the last one's end, and the cost is shared out evenly. The same model's other work meanwhile, and a reading not finished, take their part by their time. A stretch does not count if another model, or a seat with no task, was active on the pool, on any machine.</div></summary>
             <div style="overflow-x:auto"><table>
-                <thead><tr><th>Model</th><th>Effort</th><th>Readings counted</th><th>Average time</th><th>Average cost</th><th>Readings in a week</th></tr></thead>
+                <thead><tr><th>Model</th><th>Effort</th><th>Readings counted</th><th>Average time</th><th>Average cost</th><th>Of all Claude's week</th><th>Readings in a week</th></tr></thead>
                 <tbody id="averages"></tbody></table></div>
             <h3>Each stretch</h3>
             <div style="overflow-x:auto"><table>
@@ -398,15 +398,16 @@
         if (!r.ok) return;
         const { stretches, averages } = await r.json();
         document.getElementById("averages").innerHTML = averages.map(a => row([a.family, esc(a.effort), a.readings,
-            spent(a.time_ms), a.pct.toFixed(1) + "%", a.pct > 0 ? "about " + Math.round(100 / a.pct) : "-"])).join("")
-            || `<tr><td colspan="6" class="empty">None measured yet.</td></tr>`;
+            spent(a.time_ms), a.pct.toFixed(1) + "%", a.week_pct != null ? a.week_pct.toFixed(1) + "%" : "-", a.pct > 0 ? "about " + Math.round(100 / a.pct) : "-"])).join("")
+            || `<tr><td colspan="7" class="empty">None measured yet.</td></tr>`;
         document.getElementById("each").innerHTML = (allRuns ? stretches : stretches.slice(0, 15)).map(s => {
             const pct = s.begin_pct != null && s.end_pct != null, n = s.readings.length;
             return row([s.readings.map(x => `<div><a href="/tasks/${encodeURIComponent(x.task_id)}" title="${esc(x.title)}">${esc(x.task_id)}</a> ${
                     x.ended_at ? spent(x.ended_at - x.started_at) : "running"}</div>`).join(""),
                 esc([...new Set(s.readings.map(x => x.model))].join(", ")) + " " + esc(s.effort), esc(fmtTime(s.started_at / 1000)),
                 spent((s.ended_at || Date.now()) - s.started_at), pct ? `${+s.begin_pct.toFixed(2)}% to ${+s.end_pct.toFixed(2)}%` : "-",
-                s.each_pct != null ? (s.shared_by_time.length ? "about " : "") + s.each_pct.toFixed(1) + "%" : "-",
+                s.each_pct != null ? (s.shared_by_time.length || s.by_tokens ? "about " : "") + s.each_pct.toFixed(1) + "%"
+                    + (s.week_pct != null ? `<div class="reason">${s.week_pct.toFixed(1)}% of all Claude's week</div>` : "") : "-",
                 s.left_out ? "no: " + esc(s.left_out) : !s.ended_at ? "when it ends"
                     : (s.counted < n ? `${s.counted} of ${n}` : "yes") + (s.shared_by_time.length ? `<div class="reason">The part of ${esc(s.shared_by_time.join(", "))} taken off, by its time</div>` : "")]);
         }).join("") || `<tr><td colspan="7" class="empty">None yet.</td></tr>`;

@@ -670,13 +670,49 @@ def write_atomic(path, text):
 #  SESSIONS_READER runs on each machine ( sent over SSH, nothing installed ); it prints one "S {json}" line a session.
 #  The poller's own Claude probe ( quota-claude-reading ) runs in a folder whose name ends in PROBE_DIR_NAME, and
 #  its transcripts are left out.
+#  A "U {json}" line a session tells what it spent, its subagents' part with it: [ start of the 5 minutes, 1 for Fable
+#  else 0, millions of tokens ] for the last USE_MINUTES, the tokens weighed as their prices are ( input 1, cache written
+#  1.25 or for an hour 2, cache read 0.1, output 5 ). So weighed they follow the week's fall closely ( 2026-12-28: 0.98 ).
 
 PROBE_DIR_NAME = "quota-poller-claude-probe"
 
 SESSIONS_READER = r'''
-import glob, json, os, re, time
+import calendar, glob, json, os, re, time
 root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
 now = time.time()
+USE_MINUTES = 120
+def spent(f):
+    ids = {}
+    since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(now - USE_MINUTES * 60))
+    for g in [f] + glob.glob(os.path.join(glob.escape(f[:-6]), "**", "*.jsonl"), recursive=True):
+        try:
+            if now - os.path.getmtime(g) > USE_MINUTES * 60:
+                continue
+            fh = open(g, "rb")
+            fh.seek(max(0, os.path.getsize(g) - (1 << 25)))
+        except OSError:
+            continue
+        with fh:
+            for l in fh:
+                if b'"usage"' not in l:
+                    continue
+                try:
+                    d = json.loads(l)
+                    m, t = d["message"], d["timestamp"]
+                    if d["type"] != "assistant" or m["model"] == "<synthetic>" or t < since:
+                        continue
+                    u = m["usage"]
+                    w, h = u.get("cache_creation_input_tokens") or 0, (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+                    at = calendar.timegm(time.strptime(t[:16], "%Y-%m-%dT%H:%M"))
+                    # a reply is written line by line, each with the tokens so far: the last one counts
+                    ids[m.get("id") or d["uuid"]] = (at - at % 300, int("fable" in m["model"]), (u.get("input_tokens") or 0)
+                        + 1.25 * (w - h) + 2 * h + .1 * (u.get("cache_read_input_tokens") or 0) + 5 * (u.get("output_tokens") or 0))
+                except Exception:
+                    continue
+    out = {}
+    for at, fable, n in ids.values():
+        out[at, fable] = out.get((at, fable), 0) + n
+    return [[a, b, round(n / 1e6, 4)] for (a, b), n in sorted(out.items())]
 pats = {k: re.compile(p) for k, p in (("model", r'"model":"(claude-[^"]+)"'), ("effort", r'"effort":"([a-z]+)"'),
         ("title", r'"customTitle":"([^"]+)"'), ("agent", r'"agentName":"([^"]+)"'), ("cwd", r'"cwd":"([^"]+)"'))}
 for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
@@ -684,7 +720,7 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
         continue
     try:
         mt = os.path.getmtime(f)
-        if now - mt > MINUTES * 60:
+        if now - mt > max(MINUTES, USE_MINUTES) * 60:
             continue
         size = os.path.getsize(f)
         with open(f, "rb") as fh:
@@ -716,6 +752,11 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
         except Exception:
             continue
     name = got["title"] or got["agent"] or (cwd.split("/")[-1] if cwd else os.path.basename(os.path.dirname(f)))
+    use = spent(f)
+    if use:
+        print("U " + json.dumps({"session": os.path.basename(f)[:8], "name": name, "use": use}))
+    if now - mt > MINUTES * 60:
+        continue
     print("S " + json.dumps({"tool": "claude", "name": name, "model": got["model"], "effort": got["effort"],
                              "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8], "context": ctx}))
 
@@ -847,6 +888,18 @@ def sessions_reader_command(minutes, python):
     code = "MINUTES = %d\n%s" % (int(minutes), SESSIONS_READER)
     enc = base64.b64encode(zlib.compress(code.encode("utf-8"), 9)).decode("ascii")
     return "%s -c \"import base64, zlib; exec(zlib.decompress(base64.b64decode('%s')))\"" % (python, enc)
+
+
+def parse_usage(text):
+    """The reader's "U" lines -> [ { session, name, use } ]."""
+    out = []
+    for line in (text or "").splitlines():
+        if line.strip().startswith("U {"):
+            try:
+                out.append(json.loads(line.strip()[2:]))
+            except ValueError:
+                continue
+    return out
 
 
 def parse_sessions(text, machine):

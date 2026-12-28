@@ -5,11 +5,14 @@
 //!
 //! Readings of one model and effort which overlap are measured together: from the first one's start to the last one's
 //! end, shared out among them. Only readings by the premium models are averaged ( `family` ).
+//!
+//! A Claude task is measured by what its seat spent, whoever else is on the pool: the poller sends every session's
+//! tokens, weighed by price, and `rates` finds what a million of them takes of the week.
 
 use super::Database;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Another session's activity this soon after the start may still be the end of what it did before.
@@ -50,6 +53,100 @@ pub struct TaskRun {
     pub shared_with: Vec<String>,
     pub settled: bool,
     pub left_out: Option<String>,
+    /// What the seat spent, in millions of tokens weighed by price, and by it the percent of the pool's week and of
+    /// Fable's own weekly limit. None: not a Claude task, or not known.
+    pub mtok: Option<f64>,
+    pub week_pct: Option<f64>,
+    pub fable_pct: Option<f64>,
+}
+
+/// What one Claude session spent, as the poller sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenUse {
+    pub session: String,
+    pub name: String,
+    /// ( start of the five minutes in s, 1 for Fable else 0, millions of tokens weighed by price ).
+    #[serde(rename = "use")]
+    pub spent: Vec<(i64, u8, f64)>,
+}
+
+const BUCKET_MS: i64 = 5 * 60_000;
+const KEEP_USE_MS: i64 = 30 * 24 * 3_600_000;
+/// The rates are found over this long, in spans of this long: a reading is a whole percent, so short spans tell little.
+const RATE_OVER_MS: i64 = 7 * 24 * 3_600_000;
+const RATE_SPAN_MS: i64 = 4 * 3_600_000;
+const RATE_MIN_SPANS: usize = 6;
+/// The poller's word of the last minutes of a run comes this much later.
+const USE_WITHIN_MS: i64 = 5 * 60_000;
+
+/// What a million weighed tokens takes, in percent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Rates {
+    /// Of Claude's week, spent by Fable and by another model.
+    pub week_by_fable: Option<f64>,
+    pub week_by_other: Option<f64>,
+    /// Of Fable's own weekly limit.
+    pub fable: Option<f64>,
+}
+
+/// The rates which best explain how the week fell, by least squares over spans of four hours. `used` is ( start of the
+/// five minutes in ms, by Fable, millions of tokens ) of all sessions together.
+pub fn rates(week: &PoolReadings, fable: &PoolReadings, used: &[(i64, bool, f64)]) -> Rates {
+    let Some(from) = used.iter().map(|u| u.0).min() else {
+        return Rates::default();
+    };
+    // ( by Fable, by others, percent fallen ) of each span that held no refill.
+    let spans = |r: &PoolReadings| -> Vec<(f64, f64, f64)> {
+        let last = r.last().map_or(0, |x| x.0);
+        let mut out = Vec::new();
+        let mut a = from.max(last - RATE_OVER_MS);
+        while a + RATE_SPAN_MS <= last {
+            let b = a + RATE_SPAN_MS;
+            let first = (r.iter()).rposition(|x| x.0 <= a && a - x.0 <= READING_WITHIN_MS);
+            let end = (r.iter()).rposition(|x| x.0 <= b && b - x.0 <= READING_WITHIN_MS);
+            if let (Some(i), Some(j)) = (first, end)
+                && !refilled(&r[i..=j])
+            {
+                let sum = |by: bool| {
+                    (used.iter())
+                        .filter(|u| u.1 == by && u.0 >= a && u.0 < b)
+                        .map(|u| u.2)
+                        .sum::<f64>()
+                };
+                out.push((sum(true), sum(false), r[i].1 - r[j].1));
+            }
+            a = b;
+        }
+        out
+    };
+    let mut out = Rates::default();
+    let positive = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+    let own = spans(fable);
+    if own.iter().filter(|s| s.0 > 0.0).count() >= RATE_MIN_SPANS {
+        let (xy, xx) = (own.iter()).fold((0.0, 0.0), |t, s| (t.0 + s.0 * s.2, t.1 + s.0 * s.0));
+        out.fable = positive(xy / xx);
+    }
+    let all = spans(week);
+    if all.iter().filter(|s| s.0 + s.1 > 0.0).count() >= RATE_MIN_SPANS {
+        let sum = |f: fn(&(f64, f64, f64)) -> f64| all.iter().map(f).sum::<f64>();
+        let (ff, fo, oo) = (sum(|s| s.0 * s.0), sum(|s| s.0 * s.1), sum(|s| s.1 * s.1));
+        let (fy, oy) = (sum(|s| s.0 * s.2), sum(|s| s.1 * s.2));
+        let det = ff * oo - fo * fo;
+        if ff == 0.0 {
+            out.week_by_other = positive(oy / oo);
+        } else if oo == 0.0 {
+            out.week_by_fable = positive(fy / ff);
+        } else if det > 1e-9 * ff * oo {
+            out.week_by_fable = positive((fy * oo - oy * fo) / det);
+            out.week_by_other = positive((ff * oy - fo * fy) / det);
+        }
+    }
+    out
+}
+
+/// Whether the pool was refilled among these readings.
+fn refilled(r: &[(i64, f64)]) -> bool {
+    r.windows(2).any(|w| w[1].1 - w[0].1 >= REFILL_PCT)
 }
 
 /// The sessions in the poller's last.json.
@@ -107,7 +204,7 @@ fn cost(r: &PoolReadings, start: i64, end: i64) -> (Option<f64>, Option<f64>, bo
         .iter()
         .position(|x| x.0 >= end && x.0 - end <= READING_WITHIN_MS);
     let refilled = match (first, last) {
-        (Some(a), Some(b)) => r[a..=b].windows(2).any(|w| w[1].1 - w[0].1 >= REFILL_PCT),
+        (Some(a), Some(b)) => refilled(&r[a..=b]),
         _ => false,
     };
     (first.map(|i| r[i].1), last.map(|i| r[i].1), refilled)
@@ -136,6 +233,9 @@ pub struct Stretch {
     pub each_pct: Option<f64>,
     /// The same model's other work meanwhile, whose part was taken off by its time: `each_pct` is an estimate.
     pub shared_by_time: Vec<String>,
+    /// Fable: each reading by its own tokens, alone in its stretch; `week_pct` is what it took of all Claude's week.
+    pub by_tokens: bool,
+    pub week_pct: Option<f64>,
 }
 
 /// What a reading takes on average.
@@ -145,8 +245,10 @@ pub struct ReadingAverage {
     pub effort: String,
     pub readings: usize,
     pub time_ms: i64,
-    /// Percent of the pool's week.
+    /// Percent of the pool's week; Fable: of its own weekly limit.
     pub pct: f64,
+    /// Fable: percent of all Claude's week.
+    pub week_pct: Option<f64>,
 }
 
 /// The model family and effort a reading is measured under; None: no reading, or not by a premium model at its level.
@@ -189,6 +291,10 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
         let mut groups: Vec<Vec<TaskRun>> = Vec::new();
         let mut until = i64::MIN;
         for r in readings {
+            if let Some(pct) = r.fable_pct.filter(|_| family == "Fable") {
+                out.push(by_tokens(family, &effort, r, pct));
+                continue;
+            }
             if groups.is_empty() || r.started_at > until {
                 groups.push(Vec::new());
                 until = i64::MIN;
@@ -206,6 +312,25 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
     }
     out.sort_by_key(|s| -s.started_at);
     out
+}
+
+fn by_tokens(family: &'static str, effort: &str, r: &TaskRun, pct: f64) -> Stretch {
+    let counted = counts(r);
+    Stretch {
+        family,
+        effort: effort.into(),
+        started_at: r.started_at,
+        ended_at: r.ended_at,
+        begin_pct: r.begin_pct,
+        end_pct: r.end_pct,
+        left_out: r.left_out.clone().filter(|_| !counted),
+        counted: usize::from(counted),
+        each_pct: Some(pct),
+        shared_by_time: Vec::new(),
+        by_tokens: true,
+        week_pct: r.week_pct,
+        readings: vec![r.clone()],
+    }
 }
 
 fn stretch(
@@ -280,16 +405,20 @@ fn stretch(
         counted,
         each_pct,
         shared_by_time: shared_by_time.into_iter().map(String::from).collect(),
+        by_tokens: false,
+        week_pct: None,
         readings,
     }
 }
 
+/// Readings, their time, their percent; how many have a share of all Claude's week, and it.
+type Sum = (usize, i64, f64, usize, f64);
+
 /// Each family's average over the stretches that count: all they took, by all the readings in them.
 pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
-    let mut sums: std::collections::BTreeMap<(&'static str, &str), (usize, i64, f64)> =
-        Default::default();
+    let mut sums: std::collections::BTreeMap<(&'static str, &str), Sum> = Default::default();
     for s in stretches {
-        let Some(each) = s.each_pct else {
+        let Some(each) = s.each_pct.filter(|_| s.counted > 0) else {
             continue;
         };
         let sum = sums.entry((s.family, &s.effort)).or_default();
@@ -299,19 +428,64 @@ pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
             .filter_map(|r| Some(r.ended_at? - r.started_at))
             .sum::<i64>();
         sum.2 += each * s.counted as f64;
+        if let Some(week) = s.week_pct {
+            sum.3 += 1;
+            sum.4 += week;
+        }
     }
     (sums.into_iter())
-        .map(|((family, effort), (n, ms, pct))| ReadingAverage {
-            family,
-            effort: effort.into(),
-            readings: n,
-            time_ms: ms / n as i64,
-            pct: pct / n as f64,
-        })
+        .map(
+            |((family, effort), (n, ms, pct, weeks, week))| ReadingAverage {
+                family,
+                effort: effort.into(),
+                readings: n,
+                time_ms: ms / n as i64,
+                pct: pct / n as f64,
+                week_pct: (weeks > 0).then(|| week / weeks as f64),
+            },
+        )
         .collect()
 }
 
+/// What `seat` spent between, ( by Fable, by others ): a five minutes the run only touches gives its part of them.
+fn spent_by(conn: &rusqlite::Connection, seat: &str, start: i64, end: i64) -> Result<(f64, f64)> {
+    let mut stmt = conn.prepare(
+        "SELECT fable, at, mtok FROM token_use WHERE name = ?1 AND at > ?2 - ?4 AND at < ?3",
+    )?;
+    let mut out = (0.0, 0.0);
+    let mut rows = stmt.query(params![seat, start, end, BUCKET_MS])?;
+    while let Some(r) = rows.next()? {
+        let (fable, at, mtok): (bool, i64, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let part = mtok * ((at + BUCKET_MS).min(end) - at.max(start)) as f64 / BUCKET_MS as f64;
+        *(if fable { &mut out.0 } else { &mut out.1 }) += part;
+    }
+    Ok(out)
+}
+
 impl Database {
+    /// Takes in what the sessions spent. The poller sends the last two hours each time, the first five minutes of
+    /// them perhaps in part: the larger number holds.
+    pub fn note_token_use(&self, uses: &[TokenUse], now: i64) -> Result<usize> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let mut n = 0;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO token_use (session, fable, at, name, mtok) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT DO UPDATE SET mtok = MAX(mtok, excluded.mtok), name = excluded.name",
+                )?;
+                for u in uses {
+                    for (at, fable, mtok) in &u.spent {
+                        n += stmt.execute(params![u.session, *fable != 0, at * 1000, u.name, mtok])?;
+                    }
+                }
+            }
+            tx.execute("DELETE FROM token_use WHERE at < ?1", params![now - KEEP_USE_MS])?;
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
     /// One look: the tasks being worked on, who else is on their pools, and what the ended ones took. `history` is
     /// asked for only when one has ended.
     pub fn note_task_runs(
@@ -355,6 +529,7 @@ impl Database {
             };
             let mut history = Some(history);
             let mut text = None;
+            let mut found: Option<Rates> = None;
             for (id, task, seat, pool, start, end, shared) in open {
                 let mut others: BTreeSet<String> = serde_json::from_str(&shared).unwrap_or_default();
                 others.extend(
@@ -376,6 +551,37 @@ impl Database {
                 let (begin_pct, end_pct, refilled) = cost(&readings, start, end);
                 if end_pct.is_none() && pool.is_some() && now - end <= READING_WITHIN_MS {
                     continue; // the poller has not looked since
+                }
+                let claude = matches!(pool.as_deref(), Some("claude" | FABLE_POOL));
+                if claude && now - end < USE_WITHIN_MS {
+                    continue;
+                }
+                let (mut mtok, mut week_pct, mut fable_pct) = (None, None, None);
+                if claude {
+                    let (fable, other) = spent_by(&tx, &seat, start, end)?;
+                    if fable + other > 0.0 {
+                        let k = match found {
+                            Some(k) => k,
+                            None => {
+                                let h = text.as_deref().unwrap_or("");
+                                let mut stmt = tx.prepare("SELECT at, fable, mtok FROM token_use WHERE at > ?1")?;
+                                let used: Vec<(i64, bool, f64)> = stmt
+                                    .query_map(params![now - RATE_OVER_MS - RATE_SPAN_MS], |r| {
+                                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                    })?
+                                    .collect::<Result<_, _>>()?;
+                                rates(&pool_readings(h, "claude"), &pool_readings(h, FABLE_POOL), &used)
+                            }
+                        };
+                        found = Some(k);
+                        // Nothing spent on a model needs no rate for it.
+                        let took = |spent: f64, rate: Option<f64>| {
+                            if spent == 0.0 { Some(0.0) } else { rate.map(|r| r * spent) }
+                        };
+                        mtok = Some(fable + other);
+                        week_pct = took(fable, k.week_by_fable).zip(took(other, k.week_by_other)).map(|(a, b)| a + b);
+                        fable_pct = took(fable, k.fable).filter(|_| fable > 0.0);
+                    }
                 }
                 let next: Option<String> = tx
                     .query_row(
@@ -413,8 +619,9 @@ impl Database {
                     None
                 };
                 tx.execute(
-                    "UPDATE task_runs SET begin_pct = ?2, end_pct = ?3, left_out = ?4, settled = 1 WHERE id = ?1",
-                    params![id, begin_pct, end_pct, left_out],
+                    "UPDATE task_runs SET begin_pct = ?2, end_pct = ?3, left_out = ?4, settled = 1,
+                         mtok = ?5, week_pct = ?6, fable_pct = ?7 WHERE id = ?1",
+                    params![id, begin_pct, end_pct, left_out, mtok, week_pct, fable_pct],
                 )?;
             }
             tx.commit()?;
@@ -427,7 +634,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT task_id, title, worker_id, pool, model, effort, started_at, ended_at, begin_pct, end_pct,
-                        shared_with, settled, left_out
+                        shared_with, settled, left_out, mtok, week_pct, fable_pct
                  FROM task_runs ORDER BY started_at DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], |r| {
@@ -445,6 +652,9 @@ impl Database {
                     shared_with: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
                     settled: r.get(11)?,
                     left_out: r.get(12)?,
+                    mtok: r.get(13)?,
+                    week_pct: r.get(14)?,
+                    fable_pct: r.get(15)?,
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -657,6 +867,9 @@ mod tests {
             shared_with: with.iter().map(|s| s.to_string()).collect(),
             settled: true,
             left_out: (!with.is_empty()).then(|| "shared".into()),
+            mtok: None,
+            week_pct: None,
+            fable_pct: None,
         };
         // Two versions of Astra side by side, a third right after; then one alone.
         let mut runs = vec![
@@ -681,6 +894,7 @@ mod tests {
                 readings,
                 time_ms: time * M,
                 pct,
+                week_pct: None,
             }]
         };
         assert_eq!(reading_averages(&s), astra(4, 25, 4.0));
@@ -724,6 +938,129 @@ mod tests {
         assert_eq!(stretches(&runs).len(), 1);
         runs[2].model = Some("claude-fable-5-2".into());
         assert_eq!(stretches(&runs).len(), 2);
+    }
+
+    /// Three days: Fable and the others spend unlike amounts each four hours, and the week falls by 0.15 and 0.04 a
+    /// million, Fable's own limit by 0.3.
+    fn three_days() -> (String, Vec<TokenUse>) {
+        let (mut week, mut own) = (100.0, 100.0);
+        let mut lines = Vec::new();
+        let mut spent = Vec::new();
+        for i in 0..72 * 12 {
+            let at = T0 / 1000 + i * 300;
+            for (window, left) in [("weekly", week), ("weekly_fable", own)] {
+                lines.push(serde_json::json!({"pool": "claude", "window": window, "observed_at": at, "remaining_pct": left}).to_string());
+            }
+            let span = i / 48;
+            let (f, o) = ((span % 3) as f64 * 0.1, (span % 4) as f64 * 0.2);
+            spent.extend([(at, 1, f), (at, 0, o)].into_iter().filter(|s| s.2 > 0.0));
+            week -= 0.15 * f + 0.04 * o;
+            own -= 0.3 * f;
+        }
+        let all = TokenUse {
+            session: "all".into(),
+            name: "the others".into(),
+            spent,
+        };
+        (lines.join("\n"), vec![all])
+    }
+
+    #[test]
+    fn what_a_million_tokens_takes_is_found() {
+        let (h, uses) = three_days();
+        let mut used: Vec<_> = (uses[0].spent.iter())
+            .map(|s| (s.0 * 1000, s.1 != 0, s.2))
+            .collect();
+        used.sort_by_key(|u| u.0);
+        let (week, own) = (pool_readings(&h, "claude"), pool_readings(&h, FABLE_POOL));
+        let k = rates(&week, &own, &used);
+        let near = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-3;
+        assert!(
+            near(k.week_by_fable, 0.15) && near(k.week_by_other, 0.04) && near(k.fable, 0.3),
+            "{k:?}"
+        );
+        // Too little to go by.
+        assert_eq!(rates(&week, &own, &[]), Rates::default());
+        assert_eq!(
+            rates(&week[..100].to_vec(), &own[..100].to_vec(), &used),
+            Rates::default()
+        );
+        // Opus alone.
+        used.retain(|u| !u.1);
+        let falls: PoolReadings = (0..72 * 12)
+            .map(|i| {
+                let at = T0 + i * 300_000;
+                (
+                    at,
+                    100.0 - 0.04 * used.iter().filter(|u| u.0 < at).map(|u| u.2).sum::<f64>(),
+                )
+            })
+            .collect();
+        let k = rates(&falls, &Vec::new(), &used);
+        assert!(
+            near(k.week_by_other, 0.04) && k.week_by_fable.is_none() && k.fable.is_none(),
+            "{k:?}"
+        );
+    }
+
+    #[test]
+    fn a_claude_task_is_measured_by_its_own_tokens_with_others_on_the_pool() {
+        let db = setup();
+        db.with_conn(|c| {
+            Ok(c.execute(
+                "UPDATE workers SET pool = 'claude', model_kind = 'claude-fable-5-2', effort = 'xhigh' WHERE id = 'astra1-x'",
+                [],
+            )?)
+        })
+        .unwrap();
+        let (h, mut uses) = three_days();
+        let start = T0 + 48 * 60 * M;
+        // Half of the first five minutes is the run's, all of the second, nothing of the third.
+        let at = start / 1000 - 150;
+        uses.push(TokenUse {
+            session: "mine".into(),
+            name: "astra1-x".into(),
+            spent: vec![(at, 1, 0.02), (at + 300, 1, 0.03), (at + 600, 1, 0.5)],
+        });
+        db.note_token_use(&uses, start).unwrap();
+        // Sent again with the first five minutes only in part: nothing is lost, nothing is counted twice.
+        uses[1].spent[0].2 = 0.005;
+        db.note_token_use(&uses[1..], start).unwrap();
+        step(&db, 1, "A", "astra1-x", "working", start);
+        db.note_task_runs(&[], String::new, start + M).unwrap();
+        let end = start + 450_000;
+        step(&db, 2, "A", "astra1-x", "testing", end);
+        let mut other = seen("fable2", start + 2 * M);
+        other.pool = FABLE_POOL;
+        let look = |now| {
+            db.note_task_runs(std::slice::from_ref(&other), || h.clone(), now)
+                .unwrap();
+            db.task_runs(9).unwrap()[0].clone()
+        };
+        assert!(!look(end + M).settled, "the last minutes are still to come");
+        let r = look(end + 6 * M);
+        assert_eq!((r.settled, r.left_out.as_deref()), (true, Some("shared")));
+        assert!((r.mtok.unwrap() - 0.04).abs() < 1e-9, "{r:?}");
+        // At 0.3 percent of Fable's limit a million, and 0.15 of the week.
+        let per_million = |pct: Option<f64>| pct.unwrap() / 0.04;
+        assert!((per_million(r.fable_pct) - 0.3).abs() < 0.01, "{r:?}");
+        assert!((per_million(r.week_pct) - 0.15).abs() < 0.01, "{r:?}");
+        let s = stretches(&[r.clone()]);
+        assert!(s[0].by_tokens && s[0].left_out.is_none(), "{s:?}");
+        let a = &reading_averages(&s)[0];
+        assert_eq!(
+            (a.readings, Some(a.pct), a.week_pct),
+            (1, r.fable_pct, r.week_pct)
+        );
+        // Not finished: it is shown, and in no average.
+        let mut cut = r;
+        cut.left_out = Some(NOT_FINISHED.into());
+        let s = stretches(&[cut]);
+        assert_eq!(
+            (s[0].counted, s[0].left_out.as_deref()),
+            (0, Some(NOT_FINISHED))
+        );
+        assert!(s[0].each_pct.is_some() && reading_averages(&s).is_empty());
     }
 
     #[test]

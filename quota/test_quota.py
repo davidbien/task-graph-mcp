@@ -342,6 +342,35 @@ class Sessions(unittest.TestCase):
             self.assertEqual({s["name"]: s["context"] for s in qc.parse_sessions(out, "m")},
                              {name: want for name, (_, want) in cases.items()})
 
+    def test_the_reader_tells_what_each_session_spent(self):
+        at = int(time.time()) // 300 * 300 - 600
+        def reply(mid, t, out, model="claude-opus-5-6", **usage):
+            return {"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t)),
+                    "message": {"id": mid, "model": model, "usage": dict(usage, output_tokens=out)}}
+        with tempfile.TemporaryDirectory() as home:
+            d = os.path.join(home, ".claude", "projects", "-x-proj")
+            os.makedirs(os.path.join(d, "abcdefgh-1", "subagents"))
+            def write(name, entries):
+                with open(os.path.join(d, name), "w") as f:
+                    for e in entries:
+                        f.write(json.dumps(e, separators=(",", ":")) + "\n")
+            write("abcdefgh-1.jsonl", [
+                {"type": "custom-title", "customTitle": "seat"},
+                reply("old", at - 3 * 3600, 9000000),
+                reply("a", at, 100000), reply("a", at + 1, 200000),  # one reply, written twice: the last counts
+                reply("b", at + 301, 0, input_tokens=1000000, cache_read_input_tokens=10000000,
+                      cache_creation_input_tokens=3000000, cache_creation={"ephemeral_1h_input_tokens": 1000000})])
+            write(os.path.join("abcdefgh-1", "subagents", "agent-1.jsonl"), [reply("s", at, 1000000, "claude-fable-5-2")])
+            # Quiet for an hour: no longer a session at work, but what it spent is still told.
+            write("quiet.jsonl", [{"type": "custom-title", "customTitle": "quiet"}, reply("q", at - 3600, 200000)])
+            os.utime(os.path.join(d, "quiet.jsonl"), (at - 3600, at - 3600))
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True,
+                                 env=dict(os.environ, HOME=home, USERPROFILE=home),
+                                 stdout=subprocess.PIPE, universal_newlines=True).stdout
+        self.assertEqual([s["name"] for s in qc.parse_sessions(out, "m")], ["seat"])
+        self.assertEqual({u["name"]: u["use"] for u in qc.parse_usage(out)},
+                         {"seat": [[at, 0, 1.0], [at, 1, 5.0], [at + 300, 0, 6.5]], "quiet": [[at - 3600, 0, 1.0]]})
+
     def test_the_reader_reads_codex_chats(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as home:
