@@ -12,45 +12,52 @@ use rmcp::model::Tool;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// Handle `task_costs`.
-pub fn task_costs(db: &Database, args: Value) -> Result<Value> {
-    use crate::db::task_runs::{reading_averages, stretches};
-    let find = get_string(&args, "find").unwrap_or_default().to_lowercase();
-    let limit = get_i64(&args, "limit").unwrap_or(20).clamp(1, 1000) as usize;
+/// Handle `reading_costs`.
+pub fn reading_costs(db: &Database, args: Value) -> Result<Value> {
+    use crate::db::task_runs::{plans, reading_averages, stretches};
+    let seat =
+        get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
+    if !db.with_conn(|c| Ok(crate::db::directives::seat_is_coordinator(c, &seat)))? {
+        return Err(
+            ToolError::invalid_value("worker_id", "reading_costs is for coordinators").into(),
+        );
+    }
     let runs = db.task_runs(1000)?;
-    let round = |v: Option<f64>| v.map(|v| (v * 100.0).round() / 100.0);
-    let minutes = |ms: i64| (ms as f64 / 60_000.0).round();
-    let tasks: Vec<Value> = (runs.iter())
-        .filter(|r| r.settled)
-        .filter(|r| {
-            let model = r.model.as_deref().unwrap_or("");
-            let all = [&*r.task_id, &*r.title, &*r.worker_id, model].join("\n");
-            all.to_lowercase().contains(&find)
-        })
-        .take(limit)
-        .map(|r| {
-            json!({
-                "task": r.task_id, "title": r.title, "seat": r.worker_id, "model": r.model, "effort": r.effort,
-                "minutes": r.ended_at.map(|e| minutes(e - r.started_at)),
-                "week_pct": round(r.week_pct), "fable_pct": round(r.fable_pct), "mtok": round(r.mtok),
-                "pool": r.pool, "pool_before_after": [r.begin_pct, r.end_pct],
-                "finished": r.left_out.as_deref() != Some("not finished"),
+    let last: Value = std::fs::read_to_string(crate::dashboard::quota_dir().join("last.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let now = crate::db::now_ms();
+    let mut out = json!({
+        "one_more_reading": plans(&reading_averages(&stretches(&runs)), &last, now),
+        "quota_read_minutes_ago": last["updated_at_s"].as_i64().map(|t| (now / 1000 - t) / 60),
+        "note": "Estimates, in percent of each weekly limit. What you deal but has not begun is not counted.",
+    });
+    let limit = get_i64(&args, "limit").unwrap_or(0).clamp(0, 1000) as usize;
+    let find = get_string(&args, "find").map(|f| f.to_lowercase());
+    if find.is_some() || limit > 0 {
+        let round = |v: Option<f64>| v.map(|v| (v * 100.0).round() / 100.0);
+        let find = find.unwrap_or_default();
+        out["tasks"] = (runs.iter())
+            .filter(|r| r.settled)
+            .filter(|r| {
+                let model = r.model.as_deref().unwrap_or("");
+                let all = [&*r.task_id, &*r.title, &*r.worker_id, model].join("\n");
+                all.to_lowercase().contains(&find)
             })
-        })
-        .collect();
-    let averages: Vec<Value> = (reading_averages(&stretches(&runs)).iter())
-        .map(|a| {
-            json!({
-                "model": a.family, "effort": a.effort, "readings": a.readings, "minutes": minutes(a.time_ms),
-                "pct": round(Some(a.pct)), "week_pct": round(a.week_pct),
+            .take(if limit == 0 { 20 } else { limit })
+            .map(|r| {
+                json!({
+                    "task": r.task_id, "title": r.title, "seat": r.worker_id, "model": r.model, "effort": r.effort,
+                    "minutes": r.ended_at.map(|e| (e - r.started_at) / 60_000),
+                    "claude_week_pct": round(r.week_pct), "fable_week_pct": round(r.fable_pct),
+                    "pool": r.pool, "pool_before_after": [r.begin_pct, r.end_pct],
+                    "finished": r.left_out.as_deref() != Some("not finished"),
+                })
             })
-        })
-        .collect();
-    Ok(json!({
-        "tasks": tasks,
-        "average_reading": averages,
-        "note": "Estimates. week_pct: of Claude's week; fable_pct, and pct of a Fable reading: of Fable's own weekly limit; pct of another: of its pool's week. mtok: millions of tokens weighed by price.",
-    }))
+            .collect();
+    }
+    Ok(out)
 }
 
 /// Format a duration in milliseconds to a human-readable string.
@@ -170,13 +177,14 @@ pub fn get_tools(prompts: &Prompts, states_config: &StatesConfig) -> Vec<Tool> {
             prompts,
         ),
         make_tool_with_prompts(
-            "task_costs",
-            "What each finished Claude task took: model, effort, minutes, and its percent of Claude's week and of Fable's own weekly limit, by the tokens its seat spent, whoever else was at work ( estimates ); and the average reading of each premium model and effort. For Codex and Antigravity only the pool's percent before and after, everyone's use in it. Newest first.",
+            "reading_costs",
+            "For coordinators: whether one more reading fits in what is left of each service's week, before you deal it. For each premium model, effort and kind ( whole, or part: a directed reading ): what one usually takes and what the dearest took, how long, what is left, what everything now running will take meanwhile, what would be left after, and how many fit. It forbids nothing: you decide. Tag a reading's task `reading:whole` or `reading:part` so that it is counted as what it is.",
             json!({
-                "find": { "type": "string", "description": "Only tasks whose id, title, seat or model holds this text, whatever the case ( e.g. fable, invalid- )." },
-                "limit": { "type": "integer", "description": "At most this many tasks ( default 20 )." }
+                "worker_id": { "type": "string", "description": "Your seat." },
+                "find": { "type": "string", "description": "Also list what finished tasks took, those whose id, title, seat or model holds this text ( e.g. fable )." },
+                "limit": { "type": "integer", "description": "At most this many of them ( default 20 )." }
             }),
-            vec![],
+            vec!["worker_id"],
             prompts,
         ),
         make_tool_with_prompts(

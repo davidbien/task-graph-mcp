@@ -1124,7 +1124,7 @@ out = {}
 try:
     if "profiles" in payload:
         out.update(call("/api/workers/profiles",
-                        {k: payload[k] for k in ("profiles", "context_warn_pct") if k in payload}))
+                        {k: payload[k] for k in ("profiles", "context_warn_pct", "token_use") if k in payload}))
     if "directives" in payload:
         out["directives"] = call("/api/directives/sync", {"directives": payload["directives"]})
 except Exception as e:

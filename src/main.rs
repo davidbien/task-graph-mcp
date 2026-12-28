@@ -571,7 +571,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
         | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives"
-        | "list_worktrees" | "list_machines" | "list_projects" | "task_costs" => {
+        | "list_worktrees" | "list_machines" | "list_projects" | "reading_costs" => {
             vec![]
         }
         // Skills tools are read-only

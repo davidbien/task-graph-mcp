@@ -58,6 +58,8 @@ pub struct TaskRun {
     pub mtok: Option<f64>,
     pub week_pct: Option<f64>,
     pub fable_pct: Option<f64>,
+    /// What its coordinator tagged it: `whole` ( `reading:whole` ) or `part` ( `reading:part` ).
+    pub reading: Option<String>,
 }
 
 /// What one Claude session spent, as the poller sends it.
@@ -219,6 +221,8 @@ const REFILLED: &str = "quota reset meanwhile";
 pub struct Stretch {
     pub family: &'static str,
     pub effort: String,
+    /// `whole` or `part`.
+    pub kind: &'static str,
     pub readings: Vec<TaskRun>,
     pub started_at: i64,
     /// None: one of them still runs, or waits for the poller.
@@ -243,24 +247,39 @@ pub struct Stretch {
 pub struct ReadingAverage {
     pub family: &'static str,
     pub effort: String,
+    /// `whole`: a whole part of the product; `part`: a directed reading, of one question or a few files.
+    pub kind: &'static str,
     pub readings: usize,
     pub time_ms: i64,
     /// Percent of the pool's week; Fable: of its own weekly limit.
     pub pct: f64,
     /// Fable: percent of all Claude's week.
     pub week_pct: Option<f64>,
+    /// What the dearest of them took.
+    pub highest_pct: f64,
+    pub highest_week_pct: Option<f64>,
 }
 
-/// The model family and effort a reading is measured under; None: no reading, or not by a premium model at its level.
-/// The versions of one family are taken together ( David, 2026-12-26 ).
-fn family(r: &TaskRun) -> Option<(&'static str, &str)> {
+/// The model family, effort and kind a reading is measured under; None: no reading, or not by a premium model at its
+/// level. The coordinator's tag says it; without one the title is guessed at. The versions of one family are taken
+/// together ( David, 2026-12-26 ).
+fn family(r: &TaskRun) -> Option<(&'static str, &str, &'static str)> {
     let title = r.title.to_lowercase();
-    let mut words = title.split(|c: char| !c.is_alphanumeric());
-    if !words.any(|w| matches!(w, "read" | "reading" | "reader" | "review" | "reviewed")) {
-        return None;
-    }
+    let word = |list: &[&str]| {
+        title
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| list.contains(&w))
+    };
+    let kind = match r.reading.as_deref() {
+        Some("whole") => "whole",
+        Some(_) => "part",
+        None if !word(&["read", "reading", "reader", "review", "reviewed"]) => return None,
+        None if word(&["whole"]) => "whole",
+        None => "part",
+    };
     match (model_family(r)?, r.effort.as_deref()?) {
-        (f, e @ "high") | (f @ "Fable", e @ "xhigh") => Some((f, e)),
+        (f, e @ "high") | (f @ "Fable", e @ "xhigh") => Some((f, e, kind)),
+        (f, e) if r.reading.is_some() => Some((f, e, kind)),
         _ => None,
     }
 }
@@ -278,21 +297,21 @@ fn counts(r: &TaskRun) -> bool {
 
 /// The readings among `runs`, in stretches, newest first.
 pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
-    let mut of: std::collections::BTreeMap<(&'static str, String), Vec<&TaskRun>> =
+    let mut of: std::collections::BTreeMap<(&'static str, String, &'static str), Vec<&TaskRun>> =
         Default::default();
     for r in runs {
-        if let Some((f, e)) = family(r) {
-            of.entry((f, e.to_string())).or_default().push(r);
+        if let Some((f, e, kind)) = family(r) {
+            of.entry((f, e.to_string(), kind)).or_default().push(r);
         }
     }
     let mut out = Vec::new();
-    for ((family, effort), mut readings) in of {
+    for ((family, effort, kind), mut readings) in of {
         readings.sort_by_key(|r| r.started_at);
         let mut groups: Vec<Vec<TaskRun>> = Vec::new();
         let mut until = i64::MIN;
         for r in readings {
             if let Some(pct) = r.fable_pct.filter(|_| family == "Fable") {
-                out.push(by_tokens(family, &effort, r, pct));
+                out.push(by_tokens(family, &effort, kind, r, pct));
                 continue;
             }
             if groups.is_empty() || r.started_at > until {
@@ -307,18 +326,25 @@ pub fn stretches(runs: &[TaskRun]) -> Vec<Stretch> {
         out.extend(
             groups
                 .into_iter()
-                .map(|g| stretch(family, effort.clone(), g, runs)),
+                .map(|g| stretch(family, effort.clone(), kind, g, runs)),
         );
     }
     out.sort_by_key(|s| -s.started_at);
     out
 }
 
-fn by_tokens(family: &'static str, effort: &str, r: &TaskRun, pct: f64) -> Stretch {
+fn by_tokens(
+    family: &'static str,
+    effort: &str,
+    kind: &'static str,
+    r: &TaskRun,
+    pct: f64,
+) -> Stretch {
     let counted = counts(r);
     Stretch {
         family,
         effort: effort.into(),
+        kind,
         started_at: r.started_at,
         ended_at: r.ended_at,
         begin_pct: r.begin_pct,
@@ -336,6 +362,7 @@ fn by_tokens(family: &'static str, effort: &str, r: &TaskRun, pct: f64) -> Stret
 fn stretch(
     family: &'static str,
     effort: String,
+    kind: &'static str,
     readings: Vec<TaskRun>,
     all: &[TaskRun],
 ) -> Stretch {
@@ -397,6 +424,7 @@ fn stretch(
     Stretch {
         family,
         effort,
+        kind,
         started_at: start,
         ended_at: end,
         begin_pct,
@@ -411,40 +439,137 @@ fn stretch(
     }
 }
 
-/// Readings, their time, their percent; how many have a share of all Claude's week, and it.
-type Sum = (usize, i64, f64, usize, f64);
-
 /// Each family's average over the stretches that count: all they took, by all the readings in them.
 pub fn reading_averages(stretches: &[Stretch]) -> Vec<ReadingAverage> {
-    let mut sums: std::collections::BTreeMap<(&'static str, &str), Sum> = Default::default();
-    for s in stretches {
-        let Some(each) = s.each_pct.filter(|_| s.counted > 0) else {
-            continue;
-        };
-        let sum = sums.entry((s.family, &s.effort)).or_default();
-        sum.0 += s.counted;
-        sum.1 += (s.readings.iter())
-            .filter(|r| counts(r))
-            .filter_map(|r| Some(r.ended_at? - r.started_at))
-            .sum::<i64>();
-        sum.2 += each * s.counted as f64;
-        if let Some(week) = s.week_pct {
-            sum.3 += 1;
-            sum.4 += week;
+    let mut of: std::collections::BTreeMap<
+        (&'static str, &str, &'static str),
+        Vec<(&Stretch, f64)>,
+    > = Default::default();
+    for s in stretches.iter().filter(|s| s.counted > 0) {
+        if let Some(each) = s.each_pct {
+            of.entry((s.family, &s.effort, s.kind))
+                .or_default()
+                .push((s, each));
         }
     }
-    (sums.into_iter())
-        .map(
-            |((family, effort), (n, ms, pct, weeks, week))| ReadingAverage {
+    (of.into_iter())
+        .map(|((family, effort, kind), list)| {
+            let n: usize = list.iter().map(|(s, _)| s.counted).sum();
+            let ms: i64 = (list.iter().flat_map(|(s, _)| &s.readings))
+                .filter(|r| counts(r))
+                .filter_map(|r| Some(r.ended_at? - r.started_at))
+                .sum();
+            let weeks: Vec<f64> = list.iter().filter_map(|(s, _)| s.week_pct).collect();
+            ReadingAverage {
                 family,
                 effort: effort.into(),
+                kind,
                 readings: n,
                 time_ms: ms / n as i64,
-                pct: pct / n as f64,
-                week_pct: (weeks > 0).then(|| week / weeks as f64),
-            },
-        )
+                pct: (list.iter())
+                    .map(|(s, p)| p * s.counted as f64)
+                    .sum::<f64>()
+                    / n as f64,
+                week_pct: (!weeks.is_empty())
+                    .then(|| weeks.iter().sum::<f64>() / weeks.len() as f64),
+                highest_pct: list.iter().map(|l| l.1).fold(0.0, f64::max),
+                highest_week_pct: weeks.iter().copied().reduce(f64::max),
+            }
+        })
         .collect()
+}
+
+/// One weekly limit and what one more reading would leave of it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LimitLeft {
+    pub limit: &'static str,
+    pub left_pct: f64,
+    /// Hours until it is full again. None: it is not being used, or not known.
+    pub resets_in_h: Option<f64>,
+    pub usual_pct: f64,
+    pub highest_pct: f64,
+    /// What all that runs now would take of it in the time of the reading, at the rate of the last half hour or longer.
+    pub others_meanwhile_pct: f64,
+    /// Left when the reading ends, if it takes the usual, and if it takes as much as the dearest did. Below 0: it does
+    /// not fit.
+    pub left_after_usual_pct: f64,
+    pub left_after_highest_pct: f64,
+    /// The limit is full again before the reading would end.
+    pub resets_before_it_ends: bool,
+}
+
+/// Whether one more reading of this kind fits in what is left.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Plan {
+    pub model: &'static str,
+    pub effort: String,
+    pub kind: &'static str,
+    /// How many readings the numbers rest on.
+    pub from_readings: usize,
+    pub usual_minutes: i64,
+    pub limits: Vec<LimitLeft>,
+    /// The usual one, and the dearest, leaves something of every limit.
+    pub fits_usual: bool,
+    pub fits_highest: bool,
+    /// How many of the usual one after the other, all else going on as it does.
+    pub how_many_usual: i64,
+}
+
+/// What each kind of reading would leave of its limits, from the averages and the poller's last.json.
+pub fn plans(averages: &[ReadingAverage], last: &serde_json::Value, now: i64) -> Vec<Plan> {
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    let plan = |a: &ReadingAverage| {
+        let own = (a.pct, a.highest_pct);
+        let of: Vec<(&'static str, &str, &str, (f64, f64))> = match a.family {
+            "Astra" => vec![("Codex week", "codex", "weekly", own)],
+            "Carbon" => vec![("Gemini week", "antigravity_gemini", "weekly", own)],
+            _ => {
+                let mut v = vec![("Fable's own week", "claude", "weekly_fable", own)];
+                if let (Some(w), Some(h)) = (a.week_pct, a.highest_week_pct) {
+                    v.push(("Claude week, all models", "claude", "weekly", (w, h)));
+                }
+                v
+            }
+        };
+        let hours = a.time_ms as f64 / 3_600_000.0;
+        let mut how_many = i64::MAX;
+        let mut limits = Vec::new();
+        for (limit, pool, window, (usual, highest)) in of {
+            let w = &last["pools"][pool][window];
+            let left = w["remaining_pct"].as_f64()?;
+            let resets_in_h = w["resets_at"]
+                .as_f64()
+                .map(|t| (t - now as f64 / 1000.0) / 3600.0)
+                .filter(|h| *h > 0.0);
+            let others = w["rate_pct_per_hour"].as_f64().unwrap_or(0.0).max(0.0) * hours;
+            if usual + others > 0.0 {
+                how_many = how_many.min((left / (usual + others)).floor() as i64);
+            }
+            limits.push(LimitLeft {
+                limit,
+                left_pct: round(left),
+                resets_in_h: resets_in_h.map(round),
+                usual_pct: round(usual),
+                highest_pct: round(highest),
+                others_meanwhile_pct: round(others),
+                left_after_usual_pct: round(left - usual - others),
+                left_after_highest_pct: round(left - highest - others),
+                resets_before_it_ends: resets_in_h.is_some_and(|h| h < hours),
+            });
+        }
+        Some(Plan {
+            model: a.family,
+            effort: a.effort.clone(),
+            kind: a.kind,
+            from_readings: a.readings,
+            usual_minutes: a.time_ms / 60_000,
+            fits_usual: limits.iter().all(|l| l.left_after_usual_pct > 0.0),
+            fits_highest: limits.iter().all(|l| l.left_after_highest_pct > 0.0),
+            how_many_usual: if how_many == i64::MAX { 0 } else { how_many },
+            limits,
+        })
+    };
+    averages.iter().filter_map(plan).collect()
 }
 
 /// What `seat` spent between, ( by Fable, by others ): a five minutes the run only touches gives its part of them.
@@ -633,9 +758,9 @@ impl Database {
     pub fn task_runs(&self, limit: u32) -> Result<Vec<TaskRun>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT task_id, title, worker_id, pool, model, effort, started_at, ended_at, begin_pct, end_pct,
-                        shared_with, settled, left_out, mtok, week_pct, fable_pct
-                 FROM task_runs ORDER BY started_at DESC LIMIT ?1",
+                "SELECT r.task_id, r.title, r.worker_id, r.pool, r.model, r.effort, r.started_at, r.ended_at,
+                        r.begin_pct, r.end_pct, r.shared_with, r.settled, r.left_out, r.mtok, r.week_pct, r.fable_pct, t.tags
+                 FROM task_runs r LEFT JOIN tasks t ON t.id = r.task_id ORDER BY r.started_at DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], |r| {
                 Ok(TaskRun {
@@ -655,6 +780,12 @@ impl Database {
                     mtok: r.get(13)?,
                     week_pct: r.get(14)?,
                     fable_pct: r.get(15)?,
+                    reading: r
+                        .get::<_, Option<String>>(16)?
+                        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+                        .and_then(|t| {
+                            (t.iter()).find_map(|t| t.strip_prefix("reading:").map(String::from))
+                        }),
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -870,6 +1001,7 @@ mod tests {
             mtok: None,
             week_pct: None,
             fable_pct: None,
+            reading: None,
         };
         // Two versions of Astra side by side, a third right after; then one alone.
         let mut runs = vec![
@@ -891,10 +1023,13 @@ mod tests {
             vec![ReadingAverage {
                 family: "Astra",
                 effort: "high".into(),
+                kind: "whole",
                 readings,
                 time_ms: time * M,
                 pct,
                 week_pct: None,
+                highest_pct: 4.0,
+                highest_week_pct: None,
             }]
         };
         assert_eq!(reading_averages(&s), astra(4, 25, 4.0));
@@ -1054,6 +1189,7 @@ mod tests {
         );
         // Not finished: it is shown, and in no average.
         let mut cut = r;
+        assert_eq!(s[0].kind, "part");
         cut.left_out = Some(NOT_FINISHED.into());
         let s = stretches(&[cut]);
         assert_eq!(
@@ -1061,6 +1197,82 @@ mod tests {
             (0, Some(NOT_FINISHED))
         );
         assert!(s[0].each_pct.is_some() && reading_averages(&s).is_empty());
+    }
+
+    #[test]
+    fn the_coordinators_tag_says_what_a_reading_is() {
+        let db = setup();
+        db.with_conn(|c| {
+            Ok(c.execute("UPDATE tasks SET title = 'Backup, then perhaps the cure', tags = '[\"x\",\"reading:whole\"]' WHERE id = 'A'", [])?)
+        })
+        .unwrap();
+        step(&db, 1, "A", "astra2-x", "working", T0);
+        db.note_task_runs(&[], String::new, T0 + M).unwrap();
+        let mut r = db.task_runs(9).unwrap().remove(0);
+        assert_eq!(family(&r), Some(("Astra", "high", "whole")));
+        r.effort = Some("medium".into());
+        assert_eq!(family(&r), Some(("Astra", "medium", "whole")));
+        r.reading = Some("part".into());
+        assert_eq!(family(&r), Some(("Astra", "medium", "part")));
+        r.reading = None;
+        assert_eq!(family(&r), None);
+        r.effort = Some("high".into());
+        r.title = "A directed reading".into();
+        assert_eq!(family(&r), Some(("Astra", "high", "part")));
+    }
+
+    #[test]
+    fn a_coordinator_sees_whether_one_more_reading_fits() {
+        let average = |family, pct, highest_pct, week_pct| ReadingAverage {
+            family,
+            effort: "xhigh".into(),
+            kind: "whole",
+            readings: 4,
+            time_ms: 120 * M,
+            pct,
+            week_pct,
+            highest_pct,
+            highest_week_pct: week_pct.map(|w: f64| w * 1.5),
+        };
+        let last = serde_json::json!({"pools": {
+            "claude": {"weekly": {"remaining_pct": 7.0, "resets_at": T0 / 1000 + 3600, "rate_pct_per_hour": 2.0},
+                       "weekly_fable": {"remaining_pct": 43.0, "resets_at": T0 / 1000 + 36000}},
+            "codex": {"weekly": {"remaining_pct": 100.0, "resets_at": null, "rate_pct_per_hour": null}}}});
+        let p = plans(
+            &[
+                average("Astra", 6.0, 11.0, None),
+                average("Carbon", 3.0, 4.0, None),
+                average("Fable", 4.0, 5.0, Some(2.0)),
+            ],
+            &last,
+            T0,
+        );
+        // Nothing is said of a pool the poller does not know.
+        assert_eq!(
+            p.iter().map(|p| p.model).collect::<Vec<_>>(),
+            ["Astra", "Fable"]
+        );
+        assert_eq!((p[0].how_many_usual, p[0].fits_highest), (16, true));
+        assert_eq!(p[0].limits[0].resets_in_h, None);
+        // Of all Claude's week 7 is left: the reading takes 2, or 3, and the others 4 in its two hours.
+        let (own, week) = (&p[1].limits[0], &p[1].limits[1]);
+        assert_eq!(
+            (own.left_after_usual_pct, own.resets_before_it_ends),
+            (39.0, false)
+        );
+        assert_eq!(
+            (
+                week.others_meanwhile_pct,
+                week.left_after_usual_pct,
+                week.left_after_highest_pct
+            ),
+            (4.0, 1.0, 0.0)
+        );
+        assert!(week.resets_before_it_ends);
+        assert_eq!(
+            (p[1].fits_usual, p[1].fits_highest, p[1].how_many_usual),
+            (true, false, 1)
+        );
     }
 
     #[test]

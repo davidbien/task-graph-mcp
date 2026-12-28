@@ -327,7 +327,7 @@ Environment variables:
 | `project_history(from?: datetime_str, to?: datetime_str, states?: status_str[], limit?: int = 100)` | Project-wide history with date range filters. |
 | `log_metrics(worker_id: worker_str, task: task_str, cost_usd?: float, values?: int[8])` | Log metrics (aggregated). |
 | `get_metrics(task: task_str\|task_str[])` | Get metrics for task(s). |
-| `task_costs(find: str?, limit: int?)` | What each finished task took: minutes, and for Claude its percent of the week and of Fable's own limit by the tokens its seat spent ( estimates ); and the average reading of each premium model. Needs the quota poller. |
+| `reading_costs(worker_id: worker_str, find: str?, limit: int?)` | For coordinators: whether one more reading fits in what is left of each service's week: what one usually takes, by model, effort and kind ( task tag `reading:whole` or `reading:part` ), what is left and what would be. With `find`, what finished tasks took. Needs the quota poller. |
 | `give_feedback(message: str, category?: str, sentiment?: str, agent_id?: str, tool_name?: str, task_id?: str)` | Record feedback about tools, workflows, or UX. Enabled by default; rejects writes past size limit (default: 1MB). |
 | `list_feedback()` | Read the feedback markdown file. |
 

@@ -720,7 +720,8 @@ class TaskGraphDirectives(unittest.TestCase):
                 f.write("TASK_GRAPH_HTTP_ADDR=127.0.0.1:%d\nTASK_GRAPH_TOKEN=t\n" % srv.server_port)
             env = {k: v for k, v in os.environ.items() if not k.startswith("TASK_GRAPH")}
             env["HOME"] = home
-            payload = {"profiles": [], "directives": qc.task_graph_directives(self.STOP)}
+            spent = [{"session": "s", "name": "n", "use": [[300, 1, 0.5]]}]
+            payload = {"profiles": [], "token_use": spent, "directives": qc.task_graph_directives(self.STOP)}
             out = subprocess.run(["sh", "-c", qc.task_graph_sender_command()], input=json.dumps(payload).encode(),
                                  stdout=subprocess.PIPE, env=env, timeout=20).stdout.decode()
         srv.shutdown()
@@ -729,6 +730,7 @@ class TaskGraphDirectives(unittest.TestCase):
         self.assertNotIn("error", got)
         self.assertEqual(got["directives"]["changed"], 1)
         self.assertEqual([p for p, b in seen], ["/api/workers/profiles", "/api/directives/sync"])
+        self.assertEqual(seen[0][1]["token_use"], spent)
 
 
 class QuotaSettings(unittest.TestCase):
