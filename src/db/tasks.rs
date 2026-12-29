@@ -564,6 +564,11 @@ impl Database {
                     params![new_id, old_id],
                 )?;
 
+                tx.execute(
+                    "UPDATE work_group_tasks SET task_id = ?1 WHERE task_id = ?2",
+                    params![new_id, old_id],
+                )?;
+
                 // Sequence table
                 tx.execute(
                     "UPDATE task_sequence SET task_id = ?1 WHERE task_id = ?2",

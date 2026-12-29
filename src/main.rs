@@ -543,7 +543,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         "connect" | "disconnect" | "handoff_self" | "cleanup_stale" | "set_directive"
         | "add_overlay" | "remove_overlay" | "bind_worktree" | "register_machine"
         | "register_project" | "register_tree" | "retire_tree" | "schedule_notice"
-        | "scheduled_notices" => {
+        | "scheduled_notices" | "collaborate" | "group_post" => {
             vec![MutationKind::AgentChanged]
         }
         "swap_worktree" | "handoff_ready" | "assume_handoff" => {
@@ -571,7 +571,7 @@ fn mutations_for_tool(tool_name: &str) -> Vec<MutationKind> {
         | "get_schema" | "search" | "query" | "check_gates" | "task_history" | "get_metrics"
         | "project_history" | "list_workflows" | "get_prompts" | "give_feedback"
         | "list_feedback" | "scan" | "status_summary" | "wait_for_events" | "list_directives"
-        | "list_worktrees" | "list_machines" | "list_projects" | "reading_costs" => {
+        | "list_worktrees" | "list_machines" | "list_projects" | "reading_costs" | "group_read" => {
             vec![]
         }
         // Skills tools are read-only
@@ -1776,6 +1776,13 @@ fn spawn_idle_watch(server: &TaskGraphServer) {
                     *at = s.last_at.max(*at);
                 }
                 let now = task_graph_mcp::db::now_ms();
+                db.watch_groups(&active, read_at, now)?;
+                // One who waits for another of its group does not stand idle: the group does, or nobody in it.
+                for g in db.groups(true)? {
+                    if let Some(at) = g.seats().filter_map(|s| active.get(s)).max().copied() {
+                        active.extend(g.seats().map(|s| (s.to_string(), at)));
+                    }
+                }
                 let told = match watch.lock() {
                     Ok(mut w) => w.check(&db.seats_at_work()?, &active, read_at, now),
                     Err(_) => return Ok(()),

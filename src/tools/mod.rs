@@ -12,6 +12,7 @@ pub mod feedback;
 pub mod files;
 pub mod gates;
 pub mod grades;
+pub mod groups;
 pub mod notices;
 pub mod overlays;
 pub mod prompts_tool;
@@ -227,6 +228,9 @@ impl ToolHandler {
         // Scheduled notices ( N1 )
         tools.extend(notices::get_tools());
 
+        // Seats which work together ( V033 )
+        tools.extend(groups::get_tools());
+
         // Prompt query tools
         tools.extend(prompts_tool::get_tools());
 
@@ -361,6 +365,9 @@ impl ToolHandler {
             "create" => json(tasks::create(&self.db, &self.config, arguments)),
             "grade" => json(grades::grade(&self.db, arguments)),
             "schedule_notice" => json(notices::schedule_notice(&self.db, arguments)),
+            "collaborate" => json(groups::collaborate(&self.db, arguments)),
+            "group_post" => json(groups::group_post(&self.db, arguments)),
+            "group_read" => json(groups::group_read(&self.db, arguments)),
             "scheduled_notices" => json(notices::scheduled_notices(&self.db, arguments)),
             "findings" => grades::findings(
                 &self.db,

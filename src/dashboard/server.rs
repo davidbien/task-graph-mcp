@@ -1185,6 +1185,28 @@ async fn task_detail_page(
             .join("\n")
     };
 
+    // The groups of seats which worked on it together ( V033 ): what they said to each other.
+    let groups: String = (state
+        .db()
+        .groups_of_task(&task_id)
+        .unwrap_or_default()
+        .iter())
+    .map(|g| {
+        format!(
+            r#"<li><a href="/groups/{0}">{0}</a> {1} messages</li>"#,
+            html_escape(&g.id),
+            g.messages
+        )
+    })
+    .collect();
+    let groups_html = if groups.is_empty() {
+        groups
+    } else {
+        format!(
+            r#"<div class="card"><h2 class="card-title">Worked on together</h2><ul class="dep-list">{groups}</ul></div>"#
+        )
+    };
+
     // Status badge class
     let status_badge = match task.status.as_str() {
         "completed" => "badge-success",
@@ -1301,6 +1323,7 @@ async fn task_detail_page(
         .replace("{{completed_at}}", &format_timestamp(task.completed_at))
         .replace("{{blocked_by}}", &blocked_by_html)
         .replace("{{blocks}}", &blocks_html)
+        .replace("{{groups}}", &groups_html)
         .replace("{{status_pending}}", status_pending)
         .replace("{{status_assigned}}", status_assigned)
         .replace("{{status_working}}", status_working)
@@ -2312,6 +2335,40 @@ async fn api_cancel_scheduled_notice(
         )
             .into_response(),
     }
+}
+
+/// Groups of seats which work together ( V033 ): all of them, or with an id in the path what one of them said.
+async fn groups_page() -> Html<String> {
+    page(templates::GROUPS_TEMPLATE)
+}
+
+async fn api_groups(State(state): State<DashboardServer>) -> axum::response::Response {
+    group_answer((state.db().groups(false)).map(|g| Some(serde_json::json!({ "groups": g }))))
+}
+
+async fn api_group(
+    State(state): State<DashboardServer>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let db = state.db();
+    group_answer(db.group(&id).and_then(|g| {
+        let Some(g) = g else { return Ok(None) };
+        let messages = db.group_messages(&id, 0, 5000)?;
+        Ok(Some(
+            serde_json::json!({ "group": g, "messages": messages }),
+        ))
+    }))
+}
+
+fn group_answer(r: anyhow::Result<Option<serde_json::Value>>) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let (code, e) = match r {
+        Ok(Some(v)) => return axum::Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such group".to_string()),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    (code, axum::Json(serde_json::json!({ "error": e }))).into_response()
 }
 
 async fn file_marks_page() -> Html<String> {
@@ -3473,6 +3530,10 @@ fn build_router(state: DashboardServer) -> Router {
         .route("/api/findings", get(api_findings))
         .route("/api/findings/{task_id}/grade", post(api_finding_grade))
         .route("/notices", get(notices_page))
+        .route("/groups", get(groups_page))
+        .route("/groups/{id}", get(groups_page))
+        .route("/api/groups", get(api_groups))
+        .route("/api/groups/{id}", get(api_group))
         .route("/machines", get(machines_page))
         .route("/seat/{id}", get(seat_page))
         .route("/api/seat/{id}/screen", get(api_seat_screen))
@@ -3740,6 +3801,7 @@ mod tests {
             ("activity", t::ACTIVITY_TEMPLATE),
             ("findings", t::FINDINGS_TEMPLATE),
             ("notices", t::NOTICES_TEMPLATE),
+            ("groups", t::GROUPS_TEMPLATE),
             ("machines", t::MACHINES_TEMPLATE),
             ("seat", t::SEAT_TEMPLATE),
             ("file_marks", t::FILE_MARKS_TEMPLATE),
@@ -3781,11 +3843,11 @@ mod tests {
                 menu(&with_monitor_link(t::INDEX_TEMPLATE, url)),
                 "{name}'s menu"
             );
-            assert_eq!(with.len(), 14, "{name}'s menu");
+            assert_eq!(with.len(), 15, "{name}'s menu");
             assert!(with.contains(&"http://host:8770/?a=1&amp;b=2 Phone monitor".to_string()));
             for none in [None, Some(""), Some("javascript:alert(1)")] {
                 let html = with_monitor_link(page, none);
-                assert_eq!(menu(&html).len(), 13, "{name}'s menu");
+                assert_eq!(menu(&html).len(), 14, "{name}'s menu");
                 assert!(!html.contains("MONITOR_LINK"));
             }
         }
@@ -4251,6 +4313,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn groups_and_what_they_said_are_served() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.with_conn(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO workers (id, tags, max_claims, registered_at, last_heartbeat) VALUES
+                     ('orc-x', '[\"coordinator\"]', 1, 1, 1), ('a-x', '[]', 1, 1, 1), ('b-x', '[]', 1, 1, 1);
+                 INSERT INTO tasks (id, title, status, priority, created_at, updated_at) VALUES ('t-1', 'T', 'working', 5, 1, 1);",
+            )?)
+        })
+        .unwrap();
+        let change = crate::db::groups::GroupChange {
+            brief: Some("Design <it>".into()),
+            members: vec![("a-x".into(), Some("writes".into())), ("b-x".into(), None)],
+            tasks: Some(vec!["t-1".into()]),
+            ..Default::default()
+        };
+        db.collaborate("orc-x", Some("g one"), &change).unwrap();
+        db.group_post("a-x", None, &[], "hello").unwrap();
+        let server = DashboardServer::new(Arc::clone(&db), 0, Arc::new(StatesConfig::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(server)).await;
+        });
+        assert_eq!(http_req(addr, "GET", "/groups/g%20one").await.0, 200);
+        let (_, all) = http_req(addr, "GET", "/api/groups").await;
+        assert!(all.contains("\"messages\":1"), "{all}");
+        let (_, one) = http_req(addr, "GET", "/api/groups/g%20one").await;
+        assert!(
+            one.contains("\"text\":\"hello\"") && one.contains("\"part\":\"writes\""),
+            "{one}"
+        );
+        assert_eq!(http_req(addr, "GET", "/api/groups/none").await.0, 404);
+        let (_, page) = http_req(addr, "GET", "/tasks/t-1").await;
+        assert!(page.contains("/groups/g one") && page.contains("Worked on together"));
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn notices_page_serves_menu_and_api_cancels_from_list() {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let states_cfg = Arc::new(StatesConfig::default());
@@ -4315,6 +4416,7 @@ mod tests {
             ("activity", templates::ACTIVITY_TEMPLATE),
             ("findings", templates::FINDINGS_TEMPLATE),
             ("notices", templates::NOTICES_TEMPLATE),
+            ("groups", templates::GROUPS_TEMPLATE),
             ("machines", templates::MACHINES_TEMPLATE),
             ("seat", templates::SEAT_TEMPLATE),
             ("file_marks", templates::FILE_MARKS_TEMPLATE),

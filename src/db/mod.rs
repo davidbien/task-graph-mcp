@@ -22,6 +22,7 @@ pub mod deps;
 pub mod directives;
 pub mod export;
 pub mod grades;
+pub mod groups;
 pub mod import;
 pub mod locks;
 pub mod overlays;

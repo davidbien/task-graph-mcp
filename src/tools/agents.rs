@@ -456,6 +456,12 @@ pub fn connect(opts: ConnectOptions<'_>, args: Value) -> Result<Value> {
         );
     }
 
+    // The groups it is in ( V033 ): a context just cleared does not know.
+    let groups = db.groups_of(&worker.id)?;
+    if !groups.is_empty() {
+        response["groups"] = json!(groups);
+    }
+
     if let Some(u) = db.worker_remote_urls()?.remove(&worker.id) {
         response["remote_url"] = json!(u);
     }

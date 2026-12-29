@@ -331,6 +331,17 @@ Environment variables:
 | `give_feedback(message: str, category?: str, sentiment?: str, agent_id?: str, tool_name?: str, task_id?: str)` | Record feedback about tools, workflows, or UX. Enabled by default; rejects writes past size limit (default: 1MB). |
 | `list_feedback()` | Read the feedback markdown file. |
 
+### Groups: seats which work together
+
+| Tool | Description |
+|------|-------------|
+| `collaborate(worker_id: worker_str, group?: str, brief?: str, members?: [{seat, part?}], kind?: str, tasks?: task_str[], report_every?: int, remove?: str[], end?: bool, reason?: str)` | For coordinators: put two or more seats in a group which talks directly, e.g. on one reading or design, or one who repairs and one it can ask. The coordinator decides who does what; the server lays down no roles. Each member is told who the others are, one not started yet when it connects. With an existing group: changes only what is given. |
+| `group_post(worker_id: worker_str, text: str, to?: worker_str[], group?: str)` | Send a message to all the others of the group, or to some. It wakes them, not the sender and not the coordinator, and is kept. |
+| `group_read(group?: str, worker_id?: worker_str, since?: int, limit?: int)` | The brief, the members and what was said; without a group, the live groups. |
+
+The dashboard's Groups page shows what was said, and a task's page links to its groups. With the quota poller, the
+coordinator is told of a member which is gone, or has done nothing for 15 minutes since a message to it.
+
 ### File Coordination
 
 | Tool | Description |
