@@ -191,6 +191,9 @@ class StartSeat(unittest.TestCase):
             self.assertNotIn(" -c ", p.stdout.split("tg-codex-seat")[1])      # it would end Remote Control
             self.assertIn("launch fork 01-ab -m gpt-a", run("gpt-a", "--chat", "01-ab").stdout)
             self.assertIn("launch --context 500000 -m gpt-a", run("gpt-a", "--context", "500K").stdout)
+            claude = subprocess.run([sys.executable, HERE + "/tg-start-seat", "opus1-linux-alpha", home, "claude", "opus",
+                                     "--context", "700K", "--dry-run"], capture_output=True, text=True, env=env)
+            self.assertIn(" --autocompact 700000 ", claude.stdout, claude.stderr)
             self.assertIn("872000 tokens at the most", run("gpt-a", "--context", "1M").stderr)
             self.assertIn("give it as 500K", run("gpt-a", "--context", "big").stderr)
             self.assertIn("codex has no model 'nope'", run("nope").stderr)

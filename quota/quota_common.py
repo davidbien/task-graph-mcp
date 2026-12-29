@@ -715,6 +715,17 @@ def spent(f):
     return [[a, b, round(n / 1e6, 4)] for (a, b), n in sorted(out.items())]
 pats = {k: re.compile(p) for k, p in (("model", r'"model":"(claude-[^"]+)"'), ("effort", r'"effort":"([a-z]+)"'),
         ("title", r'"customTitle":"([^"]+)"'), ("agent", r'"agentName":"([^"]+)"'), ("cwd", r'"cwd":"([^"]+)"'))}
+try:
+    conf = json.load(open(os.path.join(os.path.dirname(root), "settings.json"), encoding="utf-8"))
+except Exception:
+    conf = {}
+def window(model, name):  # what its seat was started with ( tg-start-seat ), else its machine is set to; None: Claude Code's own
+    try:
+        return int(open(os.path.join(os.path.expanduser("~"), ".cache", "task-graph-mcp", "context-" + name)).read())
+    except (OSError, ValueError):
+        pass
+    n = ((conf.get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow") or conf.get("autoCompactWindow")
+    return n if isinstance(n, int) else None
 for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
     if "quota-poller-claude-probe" in f:
         continue
@@ -758,7 +769,8 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
     if now - mt > MINUTES * 60:
         continue
     print("S " + json.dumps({"tool": "claude", "name": name, "model": got["model"], "effort": got["effort"],
-                             "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8], "context": ctx}))
+                             "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8], "context": ctx,
+                             "context_limit": window(got["model"], name)}))
 
 # Antigravity ( agy, the IDE ): ~/.gemini/antigravity*/conversation_summaries.db names each conversation ( title ),
 #  and its conversations/<id>.db holds a protobuf per generation, in gen_metadata: field 3.28 is the model with its
@@ -930,9 +942,10 @@ def parse_sessions(text, machine):
     return sorted(out.values(), key=lambda s: -(s.get("last_s") or 0))
 
 
-# How large a Claude model's context may grow, in tokens: its transcript does not say. The first pattern the model
-#  matches counts; the config's `context_limits` ( same form ) go before these. Antigravity's records name their own.
-CONTEXT_LIMITS = {"claude-haiku-*": 200000, "claude-*": 1000000}
+# How large a Claude model's context may grow, in tokens, where its machine's settings name no size ( /autocompact ): Claude
+#  Code's own for the models with 1M ( 2026-12-29 ). The first pattern the model matches counts; the config's
+#  `context_limits` ( same form ) go before these. Antigravity's and Codex's records name their own.
+CONTEXT_LIMITS = {"claude-haiku-*": 200000, "claude-*": 400000}
 
 
 def context_limit(session, limits=None):

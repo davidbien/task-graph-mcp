@@ -424,9 +424,25 @@ class Sessions(unittest.TestCase):
             self.assertEqual(poller.codex_usage({}, d, fails, NOW + 120), first)
             self.assertEqual(poller.codex_usage({"codex_refresh_minutes": 0}, d, fails, NOW), [])
 
+    def test_a_claude_sessions_limit_is_its_seats_then_its_machines(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(home + "/.claude/projects/p")
+            os.makedirs(home + "/.cache/task-graph-mcp")
+            for name, model in (("a", "claude-opus-5-6"), ("b", "claude-opus-5-6"), ("c", "claude-fable-5-2")):
+                with open("%s/.claude/projects/p/%s.jsonl" % (home, name), "w") as f:
+                    f.write('{"type":"assistant","message":{"model":"%s"},"customTitle":"%s"}\n' % (model, name))
+            with open(home + "/.claude/settings.json", "w") as f:
+                f.write('{"modelSettings":{"claude-opus-5-6":{"autoCompactWindow":550000}}}')
+            with open(home + "/.cache/task-graph-mcp/context-b", "w") as f:
+                f.write("800000\n")
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True, stdout=subprocess.PIPE,
+                                 env=dict(os.environ, HOME=home, USERPROFILE=home), universal_newlines=True).stdout
+            self.assertEqual({s["name"]: qc.context_limit(s) for s in qc.parse_sessions(out, "m")},
+                             {"a": 550000, "b": 800000, "c": 400000})
+
     def test_context_limit(self):
         opus = {"model": "claude-opus-5-5", "context": 854000}
-        self.assertEqual(qc.context_limit(opus), 1000000)
+        self.assertEqual(qc.context_limit(opus), 400000)
         self.assertEqual(qc.context_limit(opus, {"claude-opus-*": 500000}), 500000, "the config's goes first")
         self.assertEqual(qc.context_limit({"model": "gemini-4-neon", "context_limit": 512000}), 512000)
         self.assertIsNone(qc.context_limit({"model": "gemini-4-neon"}))
