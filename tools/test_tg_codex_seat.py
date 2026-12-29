@@ -78,7 +78,7 @@ class Typing(unittest.TestCase):
 
     def test_a_reopened_chat_gets_its_effort_back_once(self):
         s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")
-        s.reopened = True
+        s.reopened = s.started = True
         self.assertEqual(self.at(s, IDLE.replace("sol1-linux-alpha", "old"), -9), ("name", "/rename sol1-linux-alpha"))
         self.assertIsNone(self.at(s, BUSY, 0))
         self.assertEqual(self.at(s, IDLE, 2), ("model", "/model gpt-a --reasoning=high"))
@@ -90,12 +90,26 @@ class Typing(unittest.TestCase):
 
     def test_events_wait_for_a_started_chat_and_an_empty_prompt(self):
         s = seat()
-        s.pending = ["one\n  two"]
+        s.pending, s.started = ["one\n  two"], True
         self.assertIsNone(self.at(s, FRESH, 0))
         self.assertIsNone(self.at(s, TRUST, 1))
         self.assertIsNone(self.at(s, screen("x", draft="David is typing"), 2))
         self.assertEqual(self.at(s, BUSY, 3), ("event", "task-graph: one two"))
         self.assertIsNone(self.at(s, BUSY, 5))
+
+    def test_a_task_that_waits_already_does_not_go_before_the_start_sentence(self):
+        home = screen("   the logo", name="")
+        s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")
+        s.pending = ["a task"]
+        self.assertEqual([self.at(s, t, n) for n, t in enumerate((home, BUSY, TRUST, home))], [None] * 4)
+        self.assertEqual(self.at(s, FRESH, 5), None)
+        self.assertEqual(self.at(s, FRESH, 14)[0], "name")
+        s = cs.Seat("sol1-linux-alpha", "%1", "Go.", "gpt-a", "high")       # the home screen stays
+        s.pending = ["a task"]
+        self.assertIsNone(self.at(s, home, 0))
+        self.assertEqual(self.at(s, home, 21)[0], "start")
+        self.assertEqual(self.at(s, BUSY, 24), ("event", "task-graph: a task"))
+        self.assertEqual(self.at(s, IDLE, 60), ("model", "/model gpt-a --reasoning=high"))
 
     def test_its_own_doings_cost_no_turn(self):
         mine = lambda e: cs.worth_a_turn(e, "sol1-linux-alpha")
@@ -119,6 +133,7 @@ class Typing(unittest.TestCase):
 
     def test_compacted_seat_is_woken_once_unless_it_carries_on(self):
         s = seat()
+        s.started = True
         self.assertIsNone(self.at(s, COMPACTED, 0))
         self.assertIsNone(self.at(s, BUSY, 4))              # an automatic one, carrying on by itself
         self.assertIsNone(self.at(s, COMPACTED, 6))

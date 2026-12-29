@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.expanduser("~/.cache/task-graph-mcp")
 TICK_S = 2
 GRACE_S = 8           # a person who has just cleared or compacted may want to type first
+HOME_S = 20           # Codex opens on a home screen, which is no chat yet: one that stays gets the start sentence too
 RETRY_S = 30          # the same line is not typed again sooner
 MAX_LINE = 900        # Codex turns a longer line into a "[Pasted Content]" box
 PLACEHOLDER = "Ask Codex to do anything"
@@ -93,6 +94,7 @@ class Seat:
     def __init__(self, seat, pane, start, model=None, effort=None):
         self.seat, self.pane, self.start, self.model, self.effort = seat, pane, start, model, effort
         self.pending, self.since, self.typed = [], {}, {}
+        self.started = False      # the start sentence was typed: before it nothing else is, or the seat never reads its rules
         self.reopened = False     # a copy of an old chat: its name and effort are lost, once
 
     def tmux(self, *args):
@@ -121,9 +123,15 @@ class Seat:
             return -1
         return now - self.since.setdefault(what, now)
 
+    def start_line(self):
+        self.started = True
+        which = " Give connect exactly this: model=\"%s\", effort=\"%s\"." % (self.model, self.effort) if self.model else ""
+        return self.start + which + " " + NOTE
+
     def next_line(self, s, now):
         """The line to type now, or None. Its kind too: a kind is not typed again within RETRY_S."""
         fresh, compacted = self.lasted("fresh", s["fresh"], now), self.lasted("compacted", s["compacted"], now)
+        home = self.lasted("home", not self.started and s["prompt"] and not s["fresh"] and not s["busy"], now)
         if not s["prompt"] or s["draft"]:
             return None
         ready = lambda kind: now - self.typed.get(kind, -1e9) >= RETRY_S
@@ -134,8 +142,12 @@ class Seat:
                 return "name", "/rename " + self.seat
             if self.effort and " %s ·" % self.effort not in s["footer"] and ready("model"):
                 return "model", "/model %s --reasoning=%s" % (self.model, self.effort)
-            which = " Give connect exactly this: model=\"%s\", effort=\"%s\"." % (self.model, self.effort) if self.model else ""
-            return "start", self.start + which + " " + NOTE
+            return "start", self.start_line()
+        if not self.started:      # 2026-12-28: astra4 to astra8 had their task typed into the home screen, and no rules
+            if home < HOME_S:
+                return None
+            self.reopened = bool(self.effort)     # no name or effort can be set there: once its first turn has ended
+            return "start", self.start_line()
         if self.reopened and not s["busy"]:
             if self.seat not in s["footer"] and ready("name"):
                 return "name", "/rename " + self.seat
@@ -170,7 +182,7 @@ def start_wait(seat):
 
 def watch(a):
     me = Seat(a.seat, a.pane, a.start, a.model, a.effort)
-    me.reopened = a.reopened and bool(a.effort)
+    me.reopened, me.started = a.reopened and bool(a.effort), a.reopened
     wait, retry_at = start_wait(a.seat), 0
     log(a.seat, "watching pane %s" % a.pane)
     try:
