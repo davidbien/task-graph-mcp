@@ -151,12 +151,35 @@ class Config(unittest.TestCase):
         self.assertEqual(cs.with_server(new, "http://other", "x"), new)
 
 
+class Context(unittest.TestCase):
+    def test_the_folders_own_setting_comes_and_goes(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            path = d + "/.codex/config.toml"
+            status = lambda: subprocess.run(["git", "-C", d, "status", "--short"], capture_output=True, text=True).stdout
+            for n in (500000, 600000):
+                cs.set_context(d, n)
+                with open(path) as f:
+                    self.assertIn("\nmodel_context_window = %d\n" % n, f.read())
+            self.assertEqual(status(), "")
+            with open(d + "/.git/info/exclude") as f:
+                self.assertEqual(f.read().count("/.codex/config.toml"), 1)
+            cs.set_context(d, None)
+            self.assertFalse(os.path.exists(path))
+            with open(path, "w") as f:
+                f.write("x = 1\n")
+            cs.set_context(d, None)                      # somebody's own: left alone
+            self.assertRaises(SystemExit, cs.set_context, d, 500000)
+            with open(path) as f:
+                self.assertEqual(f.read(), "x = 1\n")
+
+
 class StartSeat(unittest.TestCase):
     def test_dry_run_and_refusals(self):
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(home + "/.codex")
             with open(home + "/.codex/models_cache.json", "w") as f:
-                json.dump({"models": [{"slug": "gpt-a", "visibility": "list",
+                json.dump({"models": [{"slug": "gpt-a", "visibility": "list", "max_context_window": 872000,
                                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]}]}, f)
             env = dict(os.environ, HOME=home, USERPROFILE=home, TG_MACHINE="box", TG_START_SENTENCE="")
             run = lambda *a: subprocess.run([sys.executable, HERE + "/tg-start-seat", "sol1-linux-alpha", home, "codex",
@@ -167,6 +190,9 @@ class StartSeat(unittest.TestCase):
             self.assertIn("tg-codex-seat launch -m gpt-a", p.stdout)
             self.assertNotIn(" -c ", p.stdout.split("tg-codex-seat")[1])      # it would end Remote Control
             self.assertIn("launch fork 01-ab -m gpt-a", run("gpt-a", "--chat", "01-ab").stdout)
+            self.assertIn("launch --context 500000 -m gpt-a", run("gpt-a", "--context", "500K").stdout)
+            self.assertIn("872000 tokens at the most", run("gpt-a", "--context", "1M").stderr)
+            self.assertIn("give it as 500K", run("gpt-a", "--context", "big").stderr)
             self.assertIn("codex has no model 'nope'", run("nope").stderr)
             self.assertIn("no effort 'max'", run("gpt-a", "--effort", "max").stderr)
             self.assertIn("py -3 %USERPROFILE%\\.local\\bin\\tg-codex-seat launch -m gpt-a", run("gpt-a", "--host", "winbox").stdout)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tg-codex-seat: what a Codex CLI seat needs beside it ( started by tg-start-seat, never by hand ).
 
-    tg-codex-seat launch [codex arguments]             run codex with task-graph and Remote Control
+    tg-codex-seat launch [--context TOKENS] [codex arguments]             run codex with task-graph and Remote Control
     tg-codex-seat stop <seat>                          end a seat: its turn first, then its session
     tg-codex-seat headers                              ( Codex calls it ) the token for task-graph's server
     tg-codex-seat watch <seat> --pane N --start S      keep that seat awake, until its pane closes
@@ -240,9 +240,46 @@ def with_server(text, url, helper):
         "[mcp_servers.task-graph]\nurl = '%s'\nhttp_headers_helper = '%s'\n" % (url, helper))
 
 
+CONTEXT_MARK = "# Written by tg-codex-seat for the seat in this folder; taken away when one starts here without --context.\n"
+
+
+def set_context(tree, tokens):
+    """The context window of the seat in this folder, in tokens; None: Codex's own. In the folder's settings, as a -c would
+    take the seat out of Remote Control and ~/.codex/config.toml is every seat's. Codex shows 95 % of it."""
+    path = os.path.join(tree, ".codex", "config.toml")
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    ours = old is not None and old.startswith(CONTEXT_MARK)
+    if tokens is None:
+        if ours:
+            os.remove(path)
+        return
+    if old is not None and not ours:
+        raise SystemExit("tg-codex-seat: %s is there and not this tool's: set model_context_window in it by hand" % path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(CONTEXT_MARK + "model_context_window = %d\n" % tokens)
+    r = subprocess.run(["git", "-C", tree, "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
+    if r.returncode == 0:                      # never seen by git, so never committed
+        exclude, line = os.path.join(tree, r.stdout.strip()), "/.codex/config.toml"
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, "a+", encoding="utf-8") as f:
+            f.seek(0)
+            text = f.read()
+            if line not in text.splitlines():
+                f.write(("" if not text or text.endswith("\n") else "\n") + line + "\n")
+
+
 def launch(args):
     """Runs codex under its background server, with Remote Control on. Only there can a phone reach the seat, and any
     -c or --profile on the command line would take it out: so task-graph is set up in config.toml, once a machine."""
+    tokens = None
+    if args[:1] == ["--context"]:
+        tokens, args = int(args[1]), args[2:]
+    set_context(os.getcwd(), tokens)
     exe = codex_exe()
     me = os.path.abspath(__file__)
     helper = 'py -3 "%s" headers' % me if os.name == "nt" else "python3 %s headers" % me

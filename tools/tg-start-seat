@@ -9,7 +9,7 @@ after a real start failed ( exit 2 ), it prints what would run.
 
 Usage:
     tg-start-seat <seat> <tree> <client> <model> [--effort E] [--project P] [--machine M] [--host H]
-                  [--start-sentence S] [--resume]
+                  [--start-sentence S] [--resume] [--context N]
 
     <client>  claude ( Claude Code ), agy ( Antigravity CLI, Gemini ) or codex ( Codex CLI, OpenAI )
     <model>   claude: its model name ( opus, sonnet ... ). agy: one whole id from `agy models`, whose last word is
@@ -17,6 +17,8 @@ Usage:
               refuse an id it does not know, it starts its default model. The tool checks the id against
               `agy models` and refuses another; give agy no --effort. codex: a model's id as Codex lists it
               ( gpt-6.2-sol ), with --effort.
+
+    --context  how large the seat's context may grow before it compacts, e.g. 500K ( codex, agy; default: the client's own ).
 
 What it does, in order:
   1. bind_worktree in task-graph: the seat is registered, bound to <machine>:<tree>, with its pool, model and effort.
@@ -80,6 +82,26 @@ LINK_RE = re.compile(r"https://(?:antigravity\.google\.com/r/|claude\.ai/code/se
 POOLS = {"claude": "claude", "agy": "antigravity_gemini", "codex": "codex"}
 
 
+def parse_context(text):
+    """500K, 1M or 500000 -> tokens."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KM]?)", text.strip().upper())
+    n = int(float(m.group(1)) * {"": 1, "K": 1000, "M": 1000000}[m.group(2)]) if m else 0
+    if not 100000 <= n <= 2000000:
+        raise SystemExit("tg-start-seat: --context %s: give it as 500K, 1M or 500000" % text)
+    return n
+
+
+def check_codex_context(model, tokens):
+    """Codex cuts a larger window down without a word."""
+    try:
+        with open(os.path.expanduser("~/.codex/models_cache.json"), encoding="utf-8") as f:
+            most = {m["slug"]: m.get("max_context_window") for m in json.load(f)["models"]}.get(model)
+    except (OSError, ValueError, KeyError):
+        return
+    if most and tokens > most:
+        raise SystemExit("tg-start-seat: %s takes a context of %d tokens at the most" % (model, most))
+
+
 def check_codex_model(model, effort):
     """The model and effort against the list Codex keeps of what this account may run; nothing to say without one."""
     try:
@@ -96,12 +118,13 @@ def check_codex_model(model, effort):
 
 CODEX_TRUST = "Trust and continue"
 CHAT = None                                     # --chat: an existing Codex chat to open in place of a new one
+CONTEXT = None                                  # --context, in tokens
 
 
 def codex_args(model):
     """No -c here: it would take the seat out of Remote Control. The helper sets the effort. An old chat is copied, not
     resumed: the ChatGPT app lists only the chats which began under the server, and one begun in a terminal stays so."""
-    return [*(["fork", CHAT] if CHAT else []), "-m", model, "--dangerously-bypass-approvals-and-sandbox"]
+    return [*(["--context", str(CONTEXT)] if CONTEXT else []), *(["fork", CHAT] if CHAT else []), "-m", model, "--dangerously-bypass-approvals-and-sandbox"]
 
 
 def to_host(files, home):
@@ -747,10 +770,17 @@ def main():
                          "turn Remote Control on, send its link and type the start sentence")
     ap.add_argument("--chat", help="codex: go on in a copy of this chat ( its id ), not a new one; no start sentence "
                                    "is typed")
+    ap.add_argument("--context", help="codex, agy: how large its context may grow before it compacts, e.g. 500K")
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()
-    global HOST, CHAT
+    global HOST, CHAT, CONTEXT
     HOST, CHAT = a.host, a.chat
+    if a.context:
+        CONTEXT = parse_context(a.context)
+        if a.client == "claude" or a.resume or (a.client == "agy" and HOST):
+            ap.error("--context is for a new codex seat, or a new agy seat not on a --host")
+        if a.client == "codex":
+            check_codex_context(a.model, CONTEXT)
     if CHAT and a.client != "codex":
         ap.error("--chat is for codex")
     models = label = None
@@ -799,6 +829,10 @@ def main():
             a.effort, label = check_agy_model(a.model, a.effort, models)
         a.effort = a.effort or "medium"
         cmd = client_command(a.client, a.seat, a.model, a.effort)
+        if a.client == "agy" and not (a.dry_run or a.resume):
+            check_client(cmd)
+        if a.client == "agy" and CONTEXT:
+            cmd = ["env", "AGY_CLI_AUTO_COMPACT_OVERRIDE=%d" % CONTEXT, *cmd]
         start_sentence = render_start_sentence(template, a.seat, os.path.expanduser("~"), os.sep)
     project = a.project or project_of(a.seat)
     bind = {"worker_id": a.seat, "worktree": "%s:%s" % (a.machine, tree), "machine": a.machine, "path": tree,
