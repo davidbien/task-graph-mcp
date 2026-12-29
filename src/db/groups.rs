@@ -474,6 +474,17 @@ impl Database {
         })
     }
 
+    /// A seat has connected: the groups it is in, where it is no longer "not started".
+    pub fn groups_at_connect(&self, seat: &str) -> Result<Vec<Group>> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_group_members SET state = 'here' WHERE worker_id = ?1 AND state = 'new'",
+                params![seat],
+            )?;
+            live_groups_of(conn, seat)
+        })
+    }
+
     /// The groups a seat is in now.
     pub fn groups_of(&self, seat: &str) -> Result<Vec<Group>> {
         self.with_conn(|conn| live_groups_of(conn, seat))

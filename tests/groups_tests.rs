@@ -162,6 +162,11 @@ fn members_come_and_go_and_one_not_started_hears_when_it_connects() {
     let p = db.group_post("a-x", None, &[], "Welcome").unwrap();
     assert_eq!(p.not_connected, ["d-x"]);
     seat(&db, "d-x", "[]");
+    assert_eq!(db.group("g").unwrap().unwrap().members[3].state, "new");
+    assert_eq!(
+        db.groups_at_connect("d-x").unwrap()[0].members[3].state,
+        "here"
+    );
     let held = db.release_held_notices("d-x").unwrap();
     assert!(
         held[0].1.starts_with("You are in group g") && held[1].1.contains("Welcome"),
