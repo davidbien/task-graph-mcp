@@ -315,7 +315,7 @@ def option_of(args, name):
 def main():
     ap = argparse.ArgumentParser(prog="tg-clear", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     how = ap.add_mutually_exclusive_group()
-    how.add_argument("--compact", nargs="?", const="", metavar="HINT", help="/compact, with a hint or none")
+    how.add_argument("--compact", nargs="?", const="", metavar="HINT", help="/compact, with a hint of at most 502 characters ( the whole line 511 ) or none")
     how.add_argument("--restart", action="store_true", help="end this session and start a new one of the same seat")
     how.add_argument("--cancel", action="store_true", help="take the request back")
     ap.add_argument("--context", help="with --restart: where it compacts by itself, e.g. 300K")
