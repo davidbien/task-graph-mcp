@@ -86,6 +86,7 @@
         td code { font-size: 0.8rem; overflow-wrap: anywhere; }
         .pill { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 0.1rem 0.45rem; border-radius: 1rem; border: 1px solid; }
         .held-pill { color: var(--success); }
+        .down-pill { color: var(--accent); }
         .waiting-pill { color: var(--warning); }
     </style>
     <link rel="stylesheet" href="/static/responsive.css">
@@ -125,6 +126,8 @@
     </main>
 <script type="module">
 const REFRESH_MS = 5000;
+// The server asks every machine once a minute ( TG_STATS_COMMANDS ): one not heard from for this long is down, or cut off.
+const DOWN_MS = 5 * 60 * 1000;
 const STALE_MS = 2 * 60 * 1000;   // a running tg-cpus sends every 30 s
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -310,12 +313,14 @@ function card(m, now) {
   const used = new Set(held).size;
   const twice = held.length - used;
   const age = m.stats_at == null ? null : now - m.stats_at;
-  const when = age == null ? "" : `<span class="muted ${age > STALE_MS ? "stale" : ""}">stats from ${age < 60000 ? "under a minute" : span(age)} ago</span>`;
-  const up = m.stats && m.stats.uptime_s != null ? `<span class="muted">up ${span(m.stats.uptime_s * 1000)}</span>` : "";
+  const down = age != null && age > DOWN_MS;
+  const when = down ? `<span class="pill down-pill">down</span><span class="stale">no answer since ${day(m.stats_at)}, ${clock(m.stats_at)} ( ${span(age)} )</span>`
+    : age == null ? "" : `<span class="muted ${age > STALE_MS ? "stale" : ""}">stats from ${age < 60000 ? "under a minute" : span(age)} ago</span>`;
+  const up = !down && m.stats && m.stats.uptime_s != null ? `<span class="muted">up ${span(m.stats.uptime_s * 1000)}</span>` : "";
   return `<section class="card">
     <div class="head"><h2>${esc(m.name)}</h2>
       ${m.aliases.length ? `<span class="muted">${esc(m.aliases.join(", "))}</span>` : ""}${up}${when}</div>
-    ${statsHtml(m, now)}
+    ${down ? "" : statsHtml(m, now)}
     ${historyHtml(m)}
     <h3>CPU reservations${l ? `: ${used} of ${total} CPUs held${twice ? `, ${twice} of them shared by two` : ""}` : ""}</h3>
     ${cpusHtml(m)}
