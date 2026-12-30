@@ -162,6 +162,9 @@ a Codex seat can neither wait with `tg-wait` nor start itself after `/clear`. `t
 --effort E` therefore opens a second tmux window, `helper`, which runs `tg-codex-seat watch`. It runs `tg-wait <seat>`
 itself and types into the seat's window: each event, the start sentence in a new chat, a line to carry on after a
 compaction. It types only into an empty prompt, and ends with the seat.
+It also sends task-graph the link of the seat's chat ( `codex://threads/<chat>?hostId=remote-control%3A<environment>`, both
+read from `~/.codex/state_*.sqlite` ), and again after a `/clear`: the seat's name on the dashboard then opens the chat in the
+ChatGPT desktop app, on a computer paired with the seat's machine; `screen` beside it opens the page `/seat/<seat>`.
 **End a seat with `tg-codex-seat stop <seat>`**: its turn runs in Codex's background server and outlives a killed session. It reads Codex's screen ( 0.180.0 ), so a new
 Codex that draws it otherwise can stop it: its log is `~/.cache/task-graph-mcp/codex-seat-<seat>.log`. The seat
 runs under Codex's background server with Remote Control on ( no `-c` or `--profile`: either takes it out ), so

@@ -88,7 +88,7 @@ pub fn get_tools(prompts: &Prompts) -> Vec<Tool> {
             "Set or update your Remote Control link after connecting ( Remote Control often comes on after start-up: /remote-control ). The dashboard shows your seat's name as this link. An empty string clears it.",
             json!({
                 "worker_id": { "type": "string", "description": "Your seat name (worker ID)." },
-                "remote_url": { "type": "string", "description": "Your link: https://claude.ai/code/session_... ( Claude Code ) or https://antigravity.google.com/r/... ( agy ); empty clears it." }
+                "remote_url": { "type": "string", "description": "Your link: https://claude.ai/code/session_... ( Claude Code ) or https://antigravity.google.com/r/... ( agy ); a Codex seat's codex://threads/... is sent by its helper; empty clears it." }
             }),
             vec!["worker_id", "remote_url"],
             prompts,
@@ -815,6 +815,9 @@ fn resolve_base_workflow(
 /// Whether `u` can stand as a seat's Remote Control link: https://, at most 2048 characters, no whitespace,
 /// quotes or angle brackets.
 pub fn valid_remote_url(u: &str) -> bool {
+    if crate::remote_links::is_chat_link(u) {
+        return true;
+    }
     u.len() <= 2048
         && u.len() > "https://".len()
         && u.get(..8)
@@ -834,7 +837,7 @@ pub fn set_remote_url(db: &Database, args: Value) -> Result<Value> {
         return Err(ToolError::new(
             crate::error::ErrorCode::InvalidFieldValue,
             format!(
-                "remote_url must be an https:// link with no spaces or quotes ( at most 2048 characters ), got '{}'",
+                "remote_url must be an https:// link with no spaces or quotes ( at most 2048 characters ), or a Codex chat's codex://threads/ link, got '{}'",
                 url
             ),
         )

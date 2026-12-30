@@ -160,7 +160,8 @@ def start_codex_helper(seat, pane_id, start_sentence, home, model, effort):
 def start_codex_seat(seat, tree, cmd, start_sentence, no_start, home, model, effort):
     """The seat's session, its folder trusted, and the helper beside it, which types the start sentence."""
     if HOST:
-        to_host({codex_helper(): "tg-codex-seat", load_tg_wait().__file__: "tg-wait"}, home)
+        to_host({codex_helper(): "tg-codex-seat", load_tg_wait().__file__: "tg-wait",
+                 os.path.abspath(__file__): "tg-start-seat"}, home)       # the helper sends the chat's link with it
         start_in_desktop(seat, tree, cmd, home)
     else:
         tmux("new-session", "-d", "-s", seat, "-x", "200", "-y", "50", "-c", tree, *desktop_agent(), *cmd)

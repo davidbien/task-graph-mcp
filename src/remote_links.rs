@@ -527,6 +527,26 @@ pub fn codex_link(id: &str) -> String {
     format!("/seat/{id}")
 }
 
+/// Whether a link opens a Codex chat in the ChatGPT desktop app: `codex://threads/<chat>`, with
+/// `?hostId=remote-control%3A<environment>` for a chat on another machine, paired with the one the app runs on. The app
+/// takes this form though OpenAI does not document it ( tried on 2026-12-30, app 26.1218 ). Nothing else of codex:// is a
+/// seat's link: others change the app's settings.
+pub fn is_chat_link(u: &str) -> bool {
+    let word = |s: &str, more: &[u8]| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+    };
+    let Some(rest) = u.strip_prefix("codex://threads/") else {
+        return false;
+    };
+    let (chat, host) = match rest.split_once("?hostId=remote-control%3A") {
+        Some((c, h)) => (c, Some(h)),
+        None => (rest, None),
+    };
+    chat.len() == 36 && word(chat, b"-") && host.is_none_or(|h| h.len() <= 100 && word(h, b"_-"))
+}
+
 /// The links seats have without sending one: the Remote Control pages in this machine's tmux sessions, and our own page
 /// for each Codex seat, here or on a machine of TG_SEAT_HOSTS.
 pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String, String> {
@@ -546,7 +566,8 @@ pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String
 }
 
 /// Every seat's link as the supervisor's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
-/// TG_DASHBOARD_URL ( no such address: no link ), and so any seat's whose own link Google refuses now.
+/// TG_DASHBOARD_URL ( no such address: no link ), as its chat's link opens on a paired computer only, and so any seat's
+/// whose own link Google refuses now.
 pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     let base = std::env::var("TG_DASHBOARD_URL").ok();
     let mut links = local_links(db);
@@ -554,10 +575,14 @@ pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     links
         .into_iter()
         .filter_map(|(seat, l)| {
-            let ours = link_refused(&l)
+            let ours = (link_refused(&l) || is_chat_link(&l))
                 .then(|| absolute(&codex_link(&seat), base.as_deref()))
                 .flatten();
-            let link = ours.or_else(|| absolute(&l, base.as_deref()))?;
+            let link = ours.or_else(|| {
+                (!is_chat_link(&l))
+                    .then(|| absolute(&l, base.as_deref()))
+                    .flatten()
+            })?;
             Some((seat, link))
         })
         .collect()

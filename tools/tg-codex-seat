@@ -16,6 +16,9 @@ stands beside the seat, in a second window of its tmux session, and types into t
     whose connect() returns a hand-off note if one waits;
   - after a /compact: a line to carry on.
 
+It sends task-graph the link of the seat's chat ( codex://threads/... ), again after each /clear: on a computer whose ChatGPT
+app is paired with this machine the dashboard's link opens the chat there.
+
 A seat is ended by `stop`, not by killing its tmux session: the chat runs in Codex's background server, which every seat on
 the machine shares, and its turn goes on there without the window ( linux-invalid, 2026-12-24 ).
 
@@ -23,10 +26,13 @@ It types only into an empty prompt, and gives a person some seconds to type firs
 Its log: ~/.cache/task-graph-mcp/codex-seat-<seat>.log.
 """
 import argparse
+import glob
 import json
 import os
+import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -37,6 +43,8 @@ TICK_S = 2
 GRACE_S = 8           # a person who has just cleared or compacted may want to type first
 HOME_S = 20           # Codex opens on a home screen, which is no chat yet: one that stays gets the start sentence too
 RETRY_S = 30          # the same line is not typed again sooner
+LINK_S = 20           # how often the seat's chat is looked up
+LINK_RETRY_S = 600    # task-graph did not take the link
 MAX_LINE = 900        # Codex turns a longer line into a "[Pasted Content]" box
 PLACEHOLDER = "Ask Codex to do anything"
 NOTE = ("Your client is Codex, so do not run tg-wait and do not wait or poll for messages: a helper beside you types "
@@ -175,6 +183,44 @@ def beside(name):
     return p if os.path.isfile(p) else shutil.which(name) or p
 
 
+def chat_link(seat, home=None, app="/Applications/ChatGPT.app"):
+    """The link which opens the seat's newest chat in the ChatGPT app, or None: no chat of that name yet, or this machine
+    has no Remote Control. Read from Codex's own database. Where the app itself is installed, the chat is one of its own
+    ( the Studio ), and the link names no machine."""
+    home = home or os.path.join(os.path.expanduser("~"), ".codex")
+    number = lambda p: int(re.search(r"_(\d+)\.sqlite$", p).group(1))
+    files = [p for p in glob.glob(os.path.join(home, "state_*.sqlite")) if re.search(r"_\d+\.sqlite$", p)]
+    if not files:
+        return None
+    try:
+        db = sqlite3.connect("%s?mode=ro" % pathlib.Path(max(files, key=number)).resolve().as_uri(), uri=True, timeout=2)
+        try:
+            chat = db.execute("select id from threads where name = ? and archived = 0 order by created_at desc limit 1",
+                              (seat,)).fetchone()
+            host = db.execute("select environment_id from remote_control_enrollments order by updated_at desc limit 1").fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:       # a newer Codex keeps it elsewhere: the dashboard's name opens the screen, as before
+        return None
+    if not chat:
+        return None
+    link = "codex://threads/" + chat[0]
+    if os.path.isdir(app):
+        return link
+    return link + "?hostId=remote-control%3A" + host[0] if host else None
+
+
+def send_link(seat, link):
+    """True once task-graph has the link. One older than 2026-12-30 refuses it."""
+    try:
+        load("tg-start-seat").Mcp().tool("set_remote_url", {"worker_id": seat, "remote_url": link})
+    except Exception as e:                       # whatever it is, the seat must stay awake
+        log(seat, "the chat's link was not taken: %s" % str(e)[:300])
+        return False
+    log(seat, "the chat's link: " + link)
+    return True
+
+
 def start_wait(seat):
     return subprocess.Popen([sys.executable, beside("tg-wait"), seat], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
@@ -184,6 +230,7 @@ def watch(a):
     me = Seat(a.seat, a.pane, a.start, a.model, a.effort)
     me.reopened, me.started = a.reopened and bool(a.effort), a.reopened
     wait, retry_at = start_wait(a.seat), 0
+    sent, link_at = None, 0
     log(a.seat, "watching pane %s" % a.pane)
     try:
         while True:
@@ -209,19 +256,31 @@ def watch(a):
             if line:
                 me.typed[line[0]] = time.time()
                 me.type(line[1])
+            if time.time() >= link_at:
+                link, link_at = chat_link(a.seat), time.time() + LINK_S
+                if link and link != sent:
+                    if send_link(a.seat, link):
+                        sent = link
+                    else:
+                        link_at = time.time() + LINK_RETRY_S
             time.sleep(TICK_S)
     finally:
         if wait and wait.poll() is None:
             wait.terminate()
 
 
-def connection():
+def load(tool):
     import importlib.machinery
     import importlib.util
-    ld = importlib.machinery.SourceFileLoader("tg_wait", beside("tg-wait"))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("tg_wait", ld))
+    name = tool.replace("-", "_")
+    ld = importlib.machinery.SourceFileLoader(name, beside(tool))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
     ld.exec_module(mod)
-    return mod.resolve_connection()
+    return mod
+
+
+def connection():
+    return load("tg-wait").resolve_connection()
 
 
 def headers():

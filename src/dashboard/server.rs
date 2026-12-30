@@ -202,13 +202,22 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
 /// opens in a new tab and does not toggle a row it sits in.
 ///
 /// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen. So does an agy seat's while
-/// Google refuses its link, with a mark which says so.
+/// Google refuses its link, with a mark which says so. Once a Codex seat's helper has sent its chat's link, the name opens
+/// the chat in the ChatGPT app, and `screen` beside it our page: for a phone, or a computer not paired with the machine.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
     if remote_url == Some(crate::remote_links::codex_link(id).as_str()) {
         return format!(
             r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a>"#,
             html_escape(&crate::remote_links::codex_link(id)),
             html_escape(id)
+        );
+    }
+    if let Some(u) = remote_url.filter(|u| crate::remote_links::is_chat_link(u)) {
+        return format!(
+            r#"<a class="remote-link" href="{0}" title="Its chat in the ChatGPT app: {1}" onclick="event.stopPropagation()">{1}</a> <a class="remote-link seat-screen" href="{2}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">screen</a>"#,
+            html_escape(u),
+            html_escape(id),
+            html_escape(&crate::remote_links::codex_link(id))
         );
     }
     if remote_url.is_some_and(crate::remote_links::link_refused) {
@@ -3860,6 +3869,28 @@ mod tests {
         assert_eq!(crate::remote_links::codex_link("a/\"b"), "/seat/a%2F%22b");
         // Only its own page: no other path becomes a link.
         assert_eq!(seat_name_html("a1", Some("/seat/b1")), "a1");
+    }
+
+    #[test]
+    fn a_codex_seats_name_opens_its_chat_and_screen_its_page() {
+        let chat = "codex://threads/01a2c817-94be-74b3-aae0-39084c1d05ce";
+        let remote = format!("{chat}?hostId=remote-control%3Aenv_e_6b2d");
+        for link in [chat, remote.as_str()] {
+            assert!(crate::tools::agents::valid_remote_url(link), "{link}");
+            let html = seat_name_html("astra1-x", Some(link));
+            assert!(html.contains(&format!(r#"href="{link}""#)), "{html}");
+            assert!(html.contains(r#"href="/seat/astra1-x""#), "{html}");
+        }
+        // No other codex:// link: those reach the app's settings.
+        for link in [
+            "codex://settings/connections/remoteControl/add?pairingCode=x",
+            "codex://threads/new?prompt=x",
+            "codex://threads/01a2c817-94be-74b3-aae0-39084c1d05ce?prompt=x",
+            "codex://threads/01a2c817-94be-74b3-aae0-39084c1d05ce?hostId=remote-control%3Aenv&prompt=x",
+        ] {
+            assert!(!crate::tools::agents::valid_remote_url(link), "{link}");
+            assert_eq!(seat_name_html("a1", Some(link)), "a1");
+        }
     }
 
     #[test]

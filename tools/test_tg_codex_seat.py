@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -200,6 +201,35 @@ class StartSeat(unittest.TestCase):
             self.assertIn("no effort 'max'", run("gpt-a", "--effort", "max").stderr)
             self.assertIn("py -3 %USERPROFILE%\\.local\\bin\\tg-codex-seat launch -m gpt-a", run("gpt-a", "--host", "winbox").stdout)
             self.assertEqual(run("gpt-a", "--resume").returncode, 2)
+
+
+class ChatLink(unittest.TestCase):
+    def test_the_newest_chat_of_the_seats_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            none = os.path.join(home, "no-app")
+            self.assertIsNone(cs.chat_link("a1-x", home, none))
+            open(os.path.join(home, "state_4.sqlite"), "w").close()       # an older Codex's
+            db = sqlite3.connect(os.path.join(home, "state_10.sqlite"))
+            db.execute("create table threads ( id, name, archived, created_at )")
+            db.execute("create table remote_control_enrollments ( environment_id, updated_at )")
+            db.executemany("insert into threads values ( ?, ?, ?, ? )", [
+                ("old", "a1-x", 0, 1), ("new", "a1-x", 0, 3), ("put-away", "a1-x", 1, 4), ("other", "b1-x", 0, 5)])
+            db.commit()
+            self.assertIsNone(cs.chat_link("a1-x", home, none))           # no Remote Control
+            db.execute("insert into remote_control_enrollments values ( 'env_1', 1 )")
+            db.commit()
+            db.close()
+            self.assertEqual(cs.chat_link("a1-x", home, none), "codex://threads/new?hostId=remote-control%3Aenv_1")
+            self.assertEqual(cs.chat_link("a1-x", home, home), "codex://threads/new")      # the app's own machine
+            self.assertIsNone(cs.chat_link("c1-x", home, none))
+
+    def test_a_refused_link_does_not_end_the_helper(self):
+        old, cs.load = cs.load, lambda tool: (_ for _ in ()).throw(RuntimeError("refused"))
+        old_log, cs.log = cs.log, lambda *a: None
+        try:
+            self.assertFalse(cs.send_link("a1-x", "codex://threads/x"))
+        finally:
+            cs.load, cs.log = old, old_log
 
 
 class PaneTarget(unittest.TestCase):
