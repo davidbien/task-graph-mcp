@@ -65,6 +65,25 @@ def test_what_stands_in_the_prompt():
     assert tc.typed_in_prompt("\u276f an old message\n\u25cf Four\n  1. Yes") is None                 # no prompt: a menu
 
 
+def test_a_seat_cleared_since_is_not_told_of_an_old_call_off():
+    typed, now = [], {"sessionId": "new", "status": "idle"}
+    saved = {n: getattr(tc, n) for n in ("session", "type_line", "log", "tmux", "tell")}
+    try:
+        tc.session = lambda pid: now
+        tc.type_line = lambda pane, line, good: typed.append(line) or True
+        tc.log = tc.tell = lambda *a: None
+        tc.tmux = lambda *a: "\u2500" * 9 + "\n\u276f "
+        r = {"seat": "none-x", "pid": 1, "pane": "%0", "what": "clear", "transcript": "/x/old.jsonl", "tell": None}
+        tc.called_off(r, "a message came in")
+        assert not typed
+        now["sessionId"] = "old"
+        tc.called_off(r, "a message came in")
+        assert len(typed) == 1
+    finally:
+        for n, v in saved.items():
+            setattr(tc, n, v)
+
+
 def test_a_message_is_kept_while_the_seat_is_held():
     with tempfile.TemporaryDirectory() as home:
         state = FakeState([(200, {"events": ["hello"], "cursor": 7})])

@@ -230,7 +230,9 @@ def called_off(r, why):
     text = ("[tg-clear] Your %s was called off: %s after you asked for it. Take that in, write your hand-off anew if it "
             "changed anything, and run tg-clear again." % (r["what"], why))
     # What called it off mostly starts a turn of its own first: tried again after it.
-    if not wait_until(lambda: free() and type_line(pane, text, lambda: idle(pid)), 30 * 60, 1):
+    old = os.path.basename(r["transcript"])[:-len(".jsonl")]
+    past = lambda: session(pid).get("sessionId") != old or tw.holder(seat)      # ended, cleared, or it has asked again
+    if not wait_until(lambda: past() or free() and type_line(pane, text, lambda: idle(pid)), 30 * 60, 1):
         tell(r["tell"], seat, "called off ( %s ), and the seat could not be told" % why)
 
 
