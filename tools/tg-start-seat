@@ -120,6 +120,7 @@ def check_codex_model(model, effort):
 CODEX_TRUST = "Trust and continue"
 CHAT = None                                     # --chat: an existing Codex chat to open in place of a new one
 CONTEXT = None                                  # --context, in tokens
+PERMISSION = None                               # --permission-mode, claude only; None: no permission prompts
 
 
 def codex_args(model):
@@ -335,6 +336,10 @@ def claude_context():
     return ["--autocompact", str(CONTEXT)] if CONTEXT else []
 
 
+def claude_permissions():
+    return ["--permission-mode", PERMISSION] if PERMISSION else ["--dangerously-skip-permissions"]
+
+
 def note_context(seat, home):
     """What a claude seat was started with, for the quota poller there: its transcript does not say. None: no note."""
     if HOST:
@@ -355,7 +360,7 @@ def note_context(seat, home):
 def client_command(client, seat, model, effort):
     if client == "claude":
         exe = find_client("claude")
-        return [exe, "-n", seat, "--model", model, "--effort", effort, *claude_context(), "--dangerously-skip-permissions"]
+        return [exe, "-n", seat, "--model", model, "--effort", effort, *claude_context(), *claude_permissions()]
     if client == "agy":
         exe = find_client("agy")
         return [exe, "--model", model, "--dangerously-skip-permissions",
@@ -738,7 +743,7 @@ def remote_client_command(client, seat, model, effort, home, copy_settings=True)
             raise SystemExit("tg-start-seat: no Claude Code extension under %s on %s" % (ext, HOST))
         exe = "%s\\%s\\resources\\native-binary\\claude.exe" % (ext, max(dirs, key=_version))
         # Without its name Claude Code titles the session itself, from the first message.
-        return [exe, "--name", seat, "--model", model, "--effort", effort, *claude_context(), "--dangerously-skip-permissions"]
+        return [exe, "--name", seat, "--model", model, "--effort", effort, *claude_context(), *claude_permissions()]
     raise SystemExit("tg-start-seat: client must be claude or agy, not %r" % client)
 
 
@@ -794,9 +799,13 @@ def main():
     ap.add_argument("--chat", help="codex: go on in a copy of this chat ( its id ), not a new one; no start sentence "
                                    "is typed")
     ap.add_argument("--context", help="how large its context may grow before it compacts, e.g. 500K")
+    ap.add_argument("--permission-mode", choices=["auto"], help="claude: auto, as a VS Code chat runs; left out: no permission prompts")
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()
-    global HOST, CHAT, CONTEXT
+    global HOST, CHAT, CONTEXT, PERMISSION
+    if a.permission_mode and a.client != "claude":
+        ap.error("--permission-mode is for a claude seat")
+    PERMISSION = a.permission_mode
     HOST, CHAT = a.host, a.chat
     if a.context:
         CONTEXT = parse_context(a.context)

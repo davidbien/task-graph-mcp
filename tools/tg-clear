@@ -372,10 +372,12 @@ def main():
         now = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
         model, effort = a.model or option_of(now, "--model"), a.effort or option_of(now, "--effort")
         context = a.context or option_of(now, "--autocompact")
+        mode = option_of(now, "--permission-mode")          # as it was started: a restart never widens it
         if not model:
             return refuse("Say --model: this session was started without one.")
         r["start"] = [seat, s["cwd"], "claude", model, *(["--effort", effort] if effort else []),
-                      *(["--context", context] if context else []), *(["--no-bind"] if a.no_bind else [])]
+                      *(["--context", context] if context else []),
+                      *(["--permission-mode", mode] if mode else []), *(["--no-bind"] if a.no_bind else [])]
         dry = subprocess.run([sys.executable, os.path.join(HERE, "tg-start-seat"), *r["start"], "--dry-run"], env=clean_env(),
                              capture_output=True, text=True)
         if dry.returncode:      # said now, not when the old session is gone
