@@ -317,12 +317,8 @@ def context_line():
         if not used:
             return None
         size = context_size(s.get("name") or "", model)
-        line = "%dK of %dK used ( %d %% )" % (round(used / 1000), round(size / 1000), round(100 * used / size))
-        if 2 * used >= size:
-            line += "; past half: " + ("between two pieces of work, handoff_self, then tg-clear as the last thing of the turn"
-                                       if os.environ.get("TMUX_PANE") else
-                                       "between two pieces of work, handoff_self, then ask David to type /clear")
-        return line
+        # The bare numbers: when to clear is the seat's to judge, by what it is doing ( David, 2026-12-29 ).
+        return "%dK of %dK" % (round(used / 1000), round(size / 1000))
     except Exception:       # whatever is wrong with it, the events are given out
         return None
 

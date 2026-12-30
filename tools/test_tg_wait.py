@@ -254,18 +254,16 @@ def run_checks():
         tok = {"TASK_GRAPH_TOKEN": SECRET}
         me = dict(tok, CLAUDE_PID="77")
         claude("s-alpha", 294000)
-        got = told(dict(me, TMUX_PANE="%1"))
-        check("its context, against the default size, with tg-clear past half", got.startswith("294K of 400K used ( 74 % )") and "tg-clear" in got, repr(got))
         got = told(me)
-        check("outside tmux David types /clear", "David" in str(got) and "tg-clear" not in str(got), repr(got))
+        check("its context, against the default size, as bare numbers", got == "294K of 400K", repr(got))
         claude("s-alpha", 200000, modelSettings={"claude-opus-5-6": {"autoCompactWindow": 550000}})
         got = told(me)
-        check("the machine's setting counts, and no advice below half", got == "200K of 550K used ( 36 % )", repr(got))
+        check("the machine's setting counts", got == "200K of 550K", repr(got))
         os.makedirs(os.path.join(home, ".cache", "task-graph-mcp"), exist_ok=True)
         with open(os.path.join(home, ".cache", "task-graph-mcp", "context-s-alpha"), "w") as f:
             f.write("700000\n")
         got = told(me)
-        check("what the seat was started with goes before it", got == "200K of 700K used ( 29 % )", repr(got))
+        check("what the seat was started with goes before it", got == "200K of 700K", repr(got))
         check("no Claude Code session: no line", told(tok) == "")
         with open(os.path.join(home, ".claude", "sessions", "77.json"), "w") as f:
             f.write("{")
