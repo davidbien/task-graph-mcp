@@ -191,6 +191,8 @@ fn parse_hosts(raw: &str) -> HashMap<String, String> {
 pub enum SeatOp {
     Read,
     Type(String),
+    /// Typed with no Enter after it: a menu's number or letter, or words for a field inside a menu.
+    Put(String),
     Press(String),
 }
 
@@ -205,6 +207,13 @@ pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Va
                 return Some(serde_json::json!({ "ok": false }));
             }
             q["text"] = line.into();
+        }
+        SeatOp::Put(t) => {
+            let text = printable(t);
+            if text.is_empty() {
+                return Some(serde_json::json!({ "ok": false }));
+            }
+            q["put"] = text.into();
         }
         SeatOp::Press(k) if KEYS.contains(&k.as_str()) => q["key"] = k.as_str().into(),
         SeatOp::Press(_) => return Some(serde_json::json!({ "ok": false })),
@@ -390,8 +399,24 @@ fn one_line(text: &str) -> String {
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The few keys a menu or a running turn needs.
-const KEYS: [&str; 4] = ["Enter", "Escape", "Up", "Down"];
+/// Type into a pane and send nothing: SeatOp::Put.
+pub fn put(pane: &str, text: &str) -> bool {
+    let text = printable(text);
+    !text.is_empty() && tmux(&["send-keys", "-t", pane, "-l", "--", &text]).is_some()
+}
+
+/// The text with each control character made a space; unlike `one_line` its own spaces stay.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The keys a menu, a dialog or a running turn needs, by tmux's names. No C-c: twice, it ends a client.
+const KEYS: [&str; 15] = [
+    "Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "BTab", "Space", "BSpace", "PPage",
+    "NPage", "Home", "End", "C-u",
+];
 
 /// Press one of KEYS.
 pub fn press(pane: &str, key: &str) -> bool {
@@ -877,6 +902,20 @@ mod tests {
     #[test]
     fn a_typed_line_has_no_control_characters() {
         assert_eq!(super::one_line(" go\non\u{1b}[A\tnow "), "go on [A now");
+    }
+
+    #[test]
+    fn a_menus_field_keeps_its_spaces_and_only_known_keys_are_pressed() {
+        assert_eq!(super::printable(" a\n b\u{1b}"), " a  b ");
+        for refused in ["C-c", "C-d", "kill-server", ""] {
+            assert!(!super::KEYS.contains(&refused));
+            assert!(!super::press("no-such-pane", refused));
+        }
+        assert!(
+            ["Tab", "BTab", "Space", "Left"]
+                .iter()
+                .all(|k| super::KEYS.contains(k))
+        );
     }
 
     // Screens read from live probe seats on 2026-12-18.

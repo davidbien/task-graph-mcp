@@ -55,6 +55,10 @@
         #mic { font-size: 1.3rem; }
         #mic.on { background: var(--accent); border-color: var(--accent); }
         .keys { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.6rem; font-size: 0.875rem; color: var(--text-secondary); }
+        .keys button { min-width: 2.9rem; min-height: 2.75rem; }
+        #choices { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.6rem; }
+        #choices button { text-align: left; padding: 0.7rem 0.9rem; overflow-wrap: anywhere; }
+        #choices button.at { border-color: var(--info); color: #fff; }
         #err { color: var(--accent); margin-top: 0.5rem; min-height: 1.2em; }
         @media (max-width: 700px) {
             main { padding: 0.75rem; }
@@ -89,15 +93,26 @@
         <h1 id="name"></h1>
         <div class="sub" id="state">Reading its screen&hellip;</div>
         <div id="screen" aria-label="The seat's screen"></div>
+        <div id="choices" aria-label="The choices on its screen"></div>
         <form id="form">
             <textarea id="text" rows="2" placeholder="Type to this seat" aria-label="Type to this seat"></textarea>
             <button type="button" id="mic" aria-pressed="false" title="Speak: tap, talk, tap again">&#127908;</button>
+            <button type="button" id="put" title="Types it and does not press Enter: for a field inside a menu">Type only</button>
             <button id="send">Send</button>
         </form>
         <div class="keys">Keys for a menu:
             <button type="button" data-key="Up">&uarr;</button>
             <button type="button" data-key="Down">&darr;</button>
+            <button type="button" data-key="Left">&larr;</button>
+            <button type="button" data-key="Right">&rarr;</button>
             <button type="button" data-key="Enter">Enter</button>
+            <button type="button" data-key="Space" title="Ticks a box">Space</button>
+            <button type="button" data-key="Tab">Tab</button>
+            <button type="button" data-key="BTab" title="Shift and Tab: Claude Code's modes">&#8679; Tab</button>
+            <button type="button" data-key="BSpace">&#9003;</button>
+            <button type="button" data-key="C-u" title="Empties its prompt">Clear line</button>
+            <button type="button" data-key="PPage">Page &uarr;</button>
+            <button type="button" data-key="NPage">Page &darr;</button>
             <button type="button" data-key="Escape" title="Stops what it is doing">Esc ( stops it )</button>
         </div>
         <div id="err"></div>
@@ -113,6 +128,40 @@ let shown = null;
 // A client pads its lines to the window's width and rules lines across it: neither fits a phone.
 const tidy = t => t.split("\n").map(l => l.trimEnd().replace(/^\s*\u2500{20,}$/, "\u2500".repeat(24))).join("\n").replace(/\n{3,}/g, "\n\n");
 
+// The numbered choices of a menu which waits now, as buttons; each types its number. Only
+// at the screen's end, with a menu's footer or its cursor on a number, so that a numbered list in an answer gives none.
+function choices(text) {
+  const lines = text.trimEnd().split("\n").slice(-40).map(l => l.replace(/[\u2502\u2503|]/g, " "));
+  const option = /^\s*(?:([\u276f\u203a>])\s*)?(?:\[[ x\u2713\u2714]\]\s*)?([1-9])[.)]\s+(\S.*)$/;
+  const end = lines.slice(-8).join("\n");
+  const waits = /enter to (select|confirm)|enter select|enter continue|esc to cancel|needs you/i.test(end);
+  const rows = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = option.exec(lines[i]);
+    if (!rows.length && !waits && i < lines.length - 10) break;       // a message sent long ago, not a menu
+    if (!m) continue;
+    if (rows.length && +m[2] >= rows[0].n) break;             // an older list above this one
+    rows.unshift({ at: !!m[1], n: +m[2], label: m[3].trim() });
+    if (m[2] === "1") break;
+  }
+  return rows.length > 1 && rows[0].n === 1 && (waits || rows.some(r => r.at)) ? rows : [];
+}
+
+let offered = "";
+function offer(rows) {
+  const now = JSON.stringify(rows);
+  if (now === offered) return;          // the same buttons: not taken from under a finger
+  offered = now;
+  $("choices").replaceChildren(...rows.map(r => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = r.n + ". " + r.label;
+    b.classList.toggle("at", r.at);
+    b.addEventListener("click", () => send({ text: String(r.n), enter: false }));
+    return b;
+  }));
+}
+
 async function read() {
   try {
     const r = await fetch(api + "/screen", { cache: "no-store" });
@@ -123,10 +172,12 @@ async function read() {
       const atEnd = shown === null || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
       box.textContent = shown = text;
       if (atEnd) box.scrollTop = box.scrollHeight;
+      offer(choices(text));
     }
     $("state").textContent = /esc to interrupt|^\s*esc to cancel/m.test(text.trimEnd().split("\n").slice(-6).join("\n")) ? "Working. What you send is read at its next step." : "Waiting at its prompt.";
   } catch (e) {
     $("state").textContent = "Cannot read its screen: " + e.message;
+    offer([]);
   }
 }
 
@@ -143,7 +194,7 @@ async function send(body) {
     return false;
   } finally {
     document.querySelectorAll("main button").forEach(b => b.disabled = false);
-    read();
+    setTimeout(read, 250);       // once the client has drawn what the key did
   }
 }
 
@@ -152,6 +203,11 @@ $("form").addEventListener("submit", async e => {
   const text = $("text").value.trim();
   if (mic) { mic.onresult = null; mic.stop(); }      // what it hears after this is not for the next message
   if (text && await send({ text })) $("text").value = "";
+});
+$("put").addEventListener("click", async () => {
+  const text = $("text").value;
+  if (mic) { mic.onresult = null; mic.stop(); }
+  if (text && await send({ text, enter: false })) $("text").value = "";
 });
 $("text").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); }

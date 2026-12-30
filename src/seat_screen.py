@@ -1,5 +1,5 @@
 # Run by remote_links::remote_seat on another machine, over ssh: python -c, nothing installed. Its one line of input is the request:
-# {"all"} reads every session's screen, the links of Claude's and the state of agy's; {"agy"} only the last; {"seat"} reads the seat's screen, with "text" it types a line, with "key" it presses a key. Prints one JSON object and
+# {"all"} reads every session's screen, the links of Claude's and the state of agy's; {"agy"} only the last; {"seat"} reads the seat's screen, with "text" it types a line, with "put" it types and sends no Enter, with "key" it presses a key. Prints one JSON object and
 # always exits 0, as the caller tries a second Python when the first is not there.
 import json, os, re, subprocess, sys, time
 Q = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
@@ -70,6 +70,8 @@ def answer():
             if "[Pasted Content" not in "".join((tmux("capture-pane", "-p", "-t", panes[0]) or "").rstrip().splitlines()[-6:]):
                 return {"ok": True}
         return {"ok": False}
+    if Q.get("put"):
+        return {"ok": tmux("send-keys", "-t", panes[0], "-l", Q["put"]) is not None}
     if Q.get("key"):
         return {"ok": tmux("send-keys", "-t", panes[0], Q["key"]) is not None}
     text = tmux("capture-pane", "-p", "-J", "-S", "-400", "-t", panes[0])

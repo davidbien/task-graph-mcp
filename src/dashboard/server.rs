@@ -2170,6 +2170,7 @@ async fn reach_seat(
                     .map(|t| serde_json::json!({ "screen": t }))
                     .ok_or(none),
                 SeatOp::Type(t) => Ok(serde_json::json!({ "ok": rl::type_line(&pane, &t) })),
+                SeatOp::Put(t) => Ok(serde_json::json!({ "ok": rl::put(&pane, &t) })),
                 SeatOp::Press(k) => Ok(serde_json::json!({ "ok": rl::press(&pane, &k) })),
             };
         }
@@ -2214,9 +2215,11 @@ async fn api_seat_screen(
 struct SeatInput {
     text: Option<String>,
     key: Option<String>,
+    enter: Option<bool>,
 }
 
-/// `POST /api/seat/{id}/type` with `{"text"}` ( a line, sent ) or `{"key"}` ( Enter, Escape, Up, Down ).
+/// `POST /api/seat/{id}/type` with `{"text"}` ( a line, sent; with `"enter": false` typed only ) or
+/// `{"key"}` ( Enter, Escape, Up, Tab, Space and the like: remote_links::KEYS ).
 async fn api_seat_type(
     State(state): State<DashboardServer>,
     headers: axum::http::HeaderMap,
@@ -2234,6 +2237,7 @@ async fn api_seat_type(
         );
     }
     let op = match (input.text, input.key) {
+        (Some(t), None) if input.enter == Some(false) => crate::remote_links::SeatOp::Put(t),
         (Some(t), None) => crate::remote_links::SeatOp::Type(t),
         (None, Some(k)) => crate::remote_links::SeatOp::Press(k),
         _ => return seat_error(StatusCode::BAD_REQUEST, "nothing was typed"),
