@@ -269,6 +269,28 @@ def run_checks():
             f.write("{")
         check("a broken record costs no event", told(me) == "")
 
+        # 5d. a coordinator's line of a worker's report says how full that worker's context is
+        lines = ["[#1] alpha-A testing by w1-alpha, commit abc", "[#2] alpha-B report attached by w1-alpha",
+                 "[#3] alpha-C completed by orc-alpha", "[#4] alpha-D report attached by w2-alpha",
+                 "[#5] alpha-E consult by w1-alpha", "[N#6] notice to=x from=w1-alpha"]
+        seat = lambda n, role, c: {"worker": n, "role": role, "context": c}
+        seats = {"seats": [seat("w1-alpha", "worker", {"used": 62, "limit": 100}), seat("w2-alpha", "worker", None),
+                           seat("orc-alpha", "coordinator", {"used": 5, "limit": 100})]}
+        want = [lines[0] + "; context 62 %", lines[1] + "; context 62 %"] + lines[2:]
+        for name, argv, answer, expect in (
+                ("a report's line has its worker's context", ["--all", "--name", "orc-alpha"], (200, seats), want),
+                ("without the seats' list the events come as they are", ["--all", "--name", "orc-alpha"], (500, {}), lines),
+                ("a worker's own wait asks for no list", ["w1-alpha"], None, lines)):
+            srv, state, base = run_server([(200, {"events": lines, "timed_out": False, "cursor": 6})] + ([answer] if answer else []))
+            try:
+                p = run_tool([*argv, "--no-cursor-file", "--url", base], home, tok)
+                paths = [x[0] for x in state.requests]
+                check(name, json.loads(p.stdout)["events"] == expect and paths == ["/api/wait"] + (["/api/seats"] if answer else []),
+                      p.stdout + p.stderr + str(paths))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
         # 6. HTTP 401 exits 2 without leaking token
         srv, state, base = run_server([])
         try:

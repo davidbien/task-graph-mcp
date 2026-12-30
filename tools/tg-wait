@@ -323,6 +323,28 @@ def context_line():
         return None
 
 
+REPORT = re.compile(r"\[#\d+\] \S+ (?:testing|completed|report attached) by ([^\s,]+)")
+
+
+def add_contexts(events, seats_url, headers):
+    """To each line of a worker's report, how full that worker's context is, as the quota poller last saw it: its coordinator
+    decides by it whether the seat gets another task or is ended ( David, 2026-12-29 ). Never costs an event."""
+    try:
+        if not any(isinstance(e, str) and REPORT.match(e) for e in events):
+            return events
+        with urllib.request.urlopen(urllib.request.Request(seats_url, headers=headers), timeout=5) as resp:
+            seats = json.loads(resp.read().decode("utf-8", errors="replace"))["seats"]
+        full = {x["worker"]: round(100 * x["context"]["used"] / x["context"]["limit"]) for x in seats
+                if x.get("role") == "worker" and x.get("context")}
+        out = []
+        for e in events:
+            m = REPORT.match(e) if isinstance(e, str) else None
+            out.append("%s; context %d %%" % (e, full[m[1]]) if m and m[1] in full else e)
+        return out
+    except Exception:       # whatever is wrong with it, the events are given out
+        return events
+
+
 def load_cursors(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -541,6 +563,8 @@ def main():
                     data["your_context"] = line
                 print(json.dumps(data, indent=2))
 
+        if events and args.all:
+            events = data["events"] = add_contexts(events, wait_base[:-len("wait")] + "seats", headers)
         if events:
             give_out(args.name or args.worker_id or "all", give)
         give()
