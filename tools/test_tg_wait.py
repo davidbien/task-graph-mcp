@@ -274,9 +274,9 @@ def run_checks():
                  "[#3] alpha-C completed by orc-alpha", "[#4] alpha-D report attached by w2-alpha",
                  "[#5] alpha-E consult by w1-alpha", "[N#6] notice to=x from=w1-alpha"]
         seat = lambda n, role, c: {"worker": n, "role": role, "context": c}
-        seats = {"seats": [seat("w1-alpha", "worker", {"used": 62, "limit": 100}), seat("w2-alpha", "worker", None),
+        seats = {"seats": [seat("w1-alpha", "worker", {"used": 434231, "limit": 512000}), seat("w2-alpha", "worker", None),
                            seat("orc-alpha", "coordinator", {"used": 5, "limit": 100})]}
-        want = [lines[0] + "; context 62 %", lines[1] + "; context 62 %"] + lines[2:]
+        want = [lines[0] + "; context 434K of 512K", lines[1] + "; context 434K of 512K"] + lines[2:]
         for name, argv, answer, expect in (
                 ("a report's line has its worker's context", ["--all", "--name", "orc-alpha"], (200, seats), want),
                 ("without the seats' list the events come as they are", ["--all", "--name", "orc-alpha"], (500, {}), lines),
