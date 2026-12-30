@@ -1466,8 +1466,9 @@ impl Database {
                 (
                     seat.clone(),
                     format!(
-                        "Your own context is {size}. At the next good point store your hand-off with handoff_self and \
-                         tell the owner you are ready for a fresh context, or ask for a /compact; start nothing long first."
+                        "Your own context is {size}. At the next good point store your hand-off with handoff_self, then: in \
+                         tmux, run tg-clear as the last thing of the turn; elsewhere tell the owner you are ready for a \
+                         fresh context. Start nothing long first."
                     ),
                 )
             } else {

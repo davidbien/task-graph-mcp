@@ -8,6 +8,7 @@ clients this project is built for: **Claude Code** and **Gemini in Antigravity**
 | `tg-wait` | Waits in the background for task-graph events for a seat ( or a whole project ), prints them as JSON and exits, so the session wakes. |
 | `tg-wait.cmd` | Windows launcher for `tg-wait` ( runs it with `py -3`, else `python` ). |
 | `tg-cpus` | Runs one heavy command on processors reserved through the server, and gives them back when it ends, however it ends: `tg-cpus run --min 8 --max 16 -- ninja -j {n}`; `tg-cpus list`. `tg-cpus --help` has the rest. |
+| `tg-clear` | A Claude Code seat in tmux gives itself a fresh context: after `handoff_self` it types `/clear` ( or `/compact`, or starts the seat again with another context size, model or effort ). Messages which come in meanwhile are kept for the new context. |
 | `tg-session-start` | Claude Code `SessionStart` hook: after `/clear`, a restart or a resume it gives the seat its hand-off note ( `handoff_self` ) and starts its first turn. |
 | `tg-agy-compact` | Antigravity ( `agy` ) `Stop` hook: a Gemini session left idle by a typed `/compact` carries on by itself. |
 | `tg-overlay` | Registers a project's overlays ( `<root>/task-graph-mcp/overlay-<name>.yaml`, committed in its repo ) with the server, as a coordinator seat. |
@@ -24,8 +25,8 @@ load `tg-wait` from beside themselves, or from `PATH` ).
 
 ```sh
 mkdir -p ~/.local/bin
-cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-agy-compact tools/tg-overlay tools/tg-codex-seat tools/tg-start-seat ~/.local/bin/
-chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-agy-compact ~/.local/bin/tg-overlay ~/.local/bin/tg-codex-seat ~/.local/bin/tg-start-seat
+cp tools/tg-wait tools/tg-cpus tools/tg-session-start tools/tg-clear tools/tg-agy-compact tools/tg-overlay tools/tg-codex-seat tools/tg-start-seat ~/.local/bin/
+chmod +x ~/.local/bin/tg-wait ~/.local/bin/tg-cpus ~/.local/bin/tg-session-start ~/.local/bin/tg-clear ~/.local/bin/tg-agy-compact ~/.local/bin/tg-overlay ~/.local/bin/tg-codex-seat ~/.local/bin/tg-start-seat
 ```
 
 Windows: copy `tg-wait` and `tg-wait.cmd` to a folder on `PATH` ( e.g. `%USERPROFILE%\.local\bin` ) and run

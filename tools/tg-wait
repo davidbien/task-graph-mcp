@@ -34,6 +34,7 @@ Cross-platform (Python 3.8+, standard library only — Linux, macOS, and Windows
   Windows:       tg-wait.cmd <worker_id>  (beside tg-wait on PATH, or py <repo>\\tools\\tg-wait <worker_id>)
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -196,8 +197,66 @@ def resolve_connection(cli_url="", cli_token=""):
 
 def default_cursor_path(name):
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name or "all").strip("._") or "all"
+    return os.path.join(cache_dir(), "cursors", f"{safe}.json")
+
+
+def cache_dir():
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    return os.path.join(base, "task-graph-mcp", "cursors", f"{safe}.json")
+    return os.path.join(base, "task-graph-mcp")
+
+
+# The hold: from a seat's request for a fresh context until its new context works ( tg-clear ), its tg-wait keeps what
+#  comes in to itself. The hold is a file with the PID of the tg-clear at work; with that process gone it holds nothing.
+def hold_path(seat):
+    return os.path.join(cache_dir(), "hold-" + re.sub(r"[^A-Za-z0-9._-]+", "_", seat))
+
+
+def holder(seat):
+    """The PID of the tg-clear which holds this seat's messages, else None."""
+    if os.name == "nt":
+        return None     # os.kill( pid, 0 ) ends a process there; tg-clear does not run there
+    try:
+        with open(hold_path(seat), encoding="utf-8") as f:
+            pid = int(f.read())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def hold(seat, pid):
+    with open(hold_path(seat), "w", encoding="utf-8") as f:
+        f.write(str(pid))
+
+
+def release(seat):
+    with contextlib.suppress(OSError):
+        os.unlink(hold_path(seat))
+
+
+@contextlib.contextmanager
+def hold_lock(seat):
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    os.makedirs(cache_dir(), exist_ok=True)
+    with open(hold_path(seat) + ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def give_out(seat, give):
+    """Run `give` once no tg-clear holds the seat, then END THE PROCESS with the lock still on: a tg-clear which gets the
+    lock afterwards finds this process gone, and knows that a message is on its way."""
+    while True:
+        with hold_lock(seat):
+            if not holder(seat):
+                give()
+                sys.stdout.flush()
+                os._exit(0)
+        time.sleep(0.5)
 
 
 def load_cursors(path):
@@ -403,14 +462,22 @@ def main():
                 cursors["since_directive_id"] = data["directive_cursor"]
             if "worker_event_cursor" in data:
                 cursors["since_worker_event_id"] = data["worker_event_cursor"]
-            if cursor_path:
-                save_cursors(cursor_path, cursors)
             events = data.get("events") or []
         else:
             events = []
 
-        if events or args.once:
-            print(json.dumps(data, indent=2))
+        # The place in the events is saved only as they are given out: were this process ended while they are held, the
+        #  next tg-wait gets them again.
+        def give():
+            if cursor_path and isinstance(data, dict):
+                save_cursors(cursor_path, cursors)
+            if events or args.once:
+                print(json.dumps(data, indent=2))
+
+        if events:
+            give_out(args.name or args.worker_id or "all", give)
+        give()
+        if args.once:
             return 0
 
 

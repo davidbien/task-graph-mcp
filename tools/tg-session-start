@@ -115,6 +115,20 @@ ROLE = (" Before any work, read your role's page whole, in ai_memory: coordinato
         "whatever the note says.")
 
 
+def old_transcript(seat):
+    """Where a context which cleared itself ( tg-clear ) left its transcript. Said once."""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "task-graph-mcp", "last-transcript-" + seat)
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read().strip()
+        os.unlink(path)
+    except OSError:
+        return ""
+    return (f"\n\nYour previous context's transcript, only to search ( grep, tail ) for a thing the note lacks, never to "
+            f"read whole: {old}")
+
+
 def build_output(seat, source, info):
     connect = f'connect(worker_id="{seat}", force=true) with your usual tags, model and effort'
     pending = info.get("pending")
@@ -150,6 +164,7 @@ def build_output(seat, source, info):
     )
     out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
     if source in ("startup", "clear"):
+        out["hookSpecificOutput"]["additionalContext"] += old_transcript(seat)
         out["hookSpecificOutput"]["initialUserMessage"] = (
             f"Start: you are {seat}, just after a fresh context. Take in the hand-off your previous context "
             f"left ( in your context above ): connect first, read your role's page ( coordinator.md or worker.md ), "

@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""tg-clear: a Claude Code seat in tmux gives itself a fresh context.
+
+  handoff_self( worker_id=<seat>, note=... )   # first: the note, of any length
+  tg-clear                                     # then, as the LAST thing of the turn: /clear
+  tg-clear --compact [HINT]                    # /compact instead ( no note needed; the whole line 511 characters at most )
+  tg-clear --restart [--context 300K] [--model M] [--effort E]   # a new session of the same seat, with these
+  tg-clear --cancel                            # take the request back
+
+No message is lost between the note and the clear:
+  1. The request holds this seat's tg-wait: what comes in is kept there and wakes nobody. Had tg-wait already ended, a
+     message is on its way to this context: the request is refused.
+  2. When the turn has ended and the prompt is empty, the command is typed. But if anything reached the session after
+     the request ( a message typed, another background command's end ), or it went on working, the request is called off,
+     tg-wait is let go, and the seat is told: its note is no longer true.
+  3. The new context's first turn has begun: tg-wait is let go, and gives it what was kept.
+A failure is told to the seat named by --tell or TG_SUPERVISOR ( environment, or ~/.config/task-graph-mcp.env ).
+Log: ~/.cache/task-graph-mcp/tg-clear.log. Linux and macOS, Python 3.8+, the standard library only.
+"""
+import argparse
+import calendar
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+NOTE_FRESH_S = 20 * 60      # an older note was not written for this clear
+TURN_END_S = 10 * 60        # the turn which asked ends within this
+PROMPT_EMPTY_S = 10 * 60    # what the user has half typed is waited for this long
+NEW_SESSION_S = 60
+COMPACT_S = 15 * 60
+FIRST_TURN_S = 120
+COMMAND_MOST = 511          # a longer line is taken as a message ( sessions.md )
+
+
+def load(name):
+    path = os.path.join(HERE, name)
+    if not os.path.isfile(path):
+        path = os.path.expanduser("~/.local/bin/" + name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+sys.dont_write_bytecode = True
+tw = load("tg-wait")
+
+
+def log(seat, text):
+    path = os.path.join(tw.cache_dir(), "tg-clear.log")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("%s %s: %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), seat, text))
+
+
+def session(pid):
+    """What Claude Code says of its running session: name, sessionId, status, cwd. {} when there is none."""
+    try:
+        with open(os.path.expanduser("~/.claude/sessions/%d.json" % pid), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def utc_ms():
+    now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (now % 1 * 1000)
+
+
+def transcript(session_id):
+    base = os.path.expanduser("~/.claude/projects")
+    try:
+        for d in os.listdir(base):
+            path = os.path.join(base, d, session_id + ".jsonl")
+            if os.path.isfile(path):
+                return path
+    except OSError:
+        pass
+    return None
+
+
+def entries(path, start=0):
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and not d.get("isSidechain"):
+                    yield d
+    except (OSError, TypeError):
+        return
+
+
+def outdated_by(items, asked):
+    """What reached the session, or what it did, after the request ( at `asked`, UTC as the transcript writes it ): the
+    note does not know of it. None: nothing. By each entry's own time: some of before are written down only after."""
+    for d in items:
+        if (d.get("timestamp") or "") <= asked:
+            continue
+        kind = d.get("type")
+        if kind == "queue-operation" and d.get("operation") == "enqueue":
+            return "a message came in"
+        if kind == "attachment" and (d.get("attachment") or {}).get("type") == "queued_command":
+            return "a message came in"
+        content = (d.get("message") or {}).get("content") if isinstance(d.get("message"), dict) else None
+        if kind == "assistant" and isinstance(content, list):
+            for b in content:
+                if b.get("type") == "tool_use" and "tg-clear" not in str((b.get("input") or {}).get("command", "")):
+                    return "the seat went on working"
+        if kind == "user" and not d.get("isMeta"):
+            if isinstance(content, str) and not content.lstrip().startswith(("<command-", "<local-command-")):
+                return "a message came in"
+            if isinstance(content, list) and any(b.get("type") != "tool_result" for b in content):
+                return "a message came in"
+    return None
+
+
+def tmux(*args):
+    p = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+DIM = re.compile(r"\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)")   # Claude Code's own suggestion, not typed text
+SGR = re.compile(r"\x1b\[[0-9;:]*[A-Za-z]")
+
+
+def typed_in_prompt(screen):
+    """What stands typed in the prompt; None when no prompt is on the screen ( a menu, a question )."""
+    lines = (screen or "").split("\n")
+    for i in range(len(lines) - 1, 0, -1):
+        plain = SGR.sub("", lines[i])
+        if plain.startswith("\u276f") and "\u2500\u2500\u2500" in SGR.sub("", lines[i - 1]):
+            return SGR.sub("", DIM.sub("", lines[i]))[1:].replace("\u00a0", " ").strip()
+    return None
+
+
+def waits_of(seat):
+    """The PIDs of this seat's tg-wait processes."""
+    out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        a = line.split()
+        if len(a) > 3 and "python" in os.path.basename(a[1]).lower() and os.path.basename(a[2]) == "tg-wait" and seat in a[3:]:
+            pids.append(int(a[0]))
+    return pids
+
+
+def pending_note(seat):
+    url, token = tw.resolve_connection()
+    req = urllib.request.Request(url + "/api/self-handoff?" + urllib.parse.urlencode({"worker_id": seat}),
+                                 headers={"Authorization": "Bearer " + token} if token else {})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8")).get("pending")
+
+
+def note_age(note):
+    try:
+        return time.time() - calendar.timegm(time.strptime(note["written_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, TypeError, ValueError):
+        return float("inf")
+
+
+def tell(to, seat, text):
+    log(seat, "FAILED: " + text)
+    if not to:
+        return
+    try:
+        url, token = tw.resolve_connection()
+        body = json.dumps({"from": seat, "to": [to], "text": "tg-clear of %s: %s" % (seat, text)}).encode()
+        req = urllib.request.Request(url + "/api/notices", data=body, method="POST", headers={
+            "Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})})
+        urllib.request.urlopen(req, timeout=10).close()
+    except (OSError, ValueError, SystemExit) as e:
+        log(seat, "the notice to %s failed: %s" % (to, e))
+
+
+def wait_until(test, seconds, step=0.25):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = test()
+        if got:
+            return got
+        time.sleep(step)
+    return None
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def idle(pid):
+    return session(pid).get("status") in ("idle", "shell")
+
+
+def type_line(pane, line, still_good):
+    """Type `line` and send it, unless something has happened before the Enter: then it is wiped again."""
+    tmux("send-keys", "-t", pane, "-l", "--", line)
+    time.sleep(0.8)
+    if not still_good():
+        tmux("send-keys", "-t", pane, "C-u")
+        return False
+    return tmux("send-keys", "-t", pane, "Enter") is not None
+
+
+def called_off(r, why):
+    """Let the messages go, and tell the seat, which may think that it was cleared."""
+    seat, pid, pane = r["seat"], r["pid"], r["pane"]
+    tw.release(seat)
+    log(seat, "called off: " + why)
+    free = lambda: idle(pid) and typed_in_prompt(tmux("capture-pane", "-e", "-p", "-t", pane)) == ""
+    text = ("[tg-clear] Your %s was called off: %s after you asked for it. Take that in, write your hand-off anew if it "
+            "changed anything, and run tg-clear again." % (r["what"], why))
+    # What called it off mostly starts a turn of its own first: tried again after it.
+    if not wait_until(lambda: free() and type_line(pane, text, lambda: idle(pid)), 30 * 60, 1):
+        tell(r["tell"], seat, "called off ( %s ), and the seat could not be told" % why)
+
+
+def work(r):
+    """The detached half: wait for the turn's end, type, see that it took, let the messages go."""
+    seat, pid, pane, path = r["seat"], r["pid"], r["pane"], r["transcript"]
+    news = lambda: outdated_by(entries(path, r["offset"]), r["asked"])
+    ended = wait_until(lambda: news() or idle(pid) or not alive(pid), TURN_END_S)
+    if not alive(pid):
+        tw.release(seat)
+        return tell(r["tell"], seat, "its session ended by itself")
+    if not ended:
+        return called_off(r, "the turn did not end in %d minutes" % (TURN_END_S // 60))
+    time.sleep(1)      # a message queued during the turn starts the next one at once
+    good = lambda: not news() and idle(pid)
+    empty = lambda: typed_in_prompt(tmux("capture-pane", "-e", "-p", "-t", pane)) == ""
+    wait_until(lambda: not good() or empty(), PROMPT_EMPTY_S)
+    if not good():
+        return called_off(r, news() or "a new turn began")
+    if not empty():
+        return called_off(r, "something stood in the prompt for %d minutes" % (PROMPT_EMPTY_S // 60))
+
+    if r["what"] == "restart":
+        return restart(r)
+    old = session(pid).get("sessionId")
+    if not type_line(pane, r["line"], good):
+        return called_off(r, news() or "a new turn began")
+    if r["what"] == "clear":
+        took = wait_until(lambda: session(pid).get("sessionId") not in (None, old), NEW_SESSION_S)
+        new = lambda: entries(transcript(session(pid).get("sessionId") or "") or "")
+    else:
+        def new():
+            seen = False
+            for d in entries(path, r["offset"]):
+                if seen:
+                    yield d
+                seen = seen or d.get("subtype") == "compact_boundary"
+        took = wait_until(lambda: any(d.get("subtype") == "compact_boundary" for d in entries(path, r["offset"])), COMPACT_S, 1)
+    if not took:
+        tw.release(seat)
+        return tell(r["tell"], seat, "/%s was typed and did nothing: look at its window" % r["what"])
+    began = wait_until(lambda: any(d.get("type") == "assistant" for d in new()), FIRST_TURN_S, 1)
+    tw.release(seat)
+    if not began:
+        return tell(r["tell"], seat, "/%s took, but no turn has begun since: type to it" % r["what"])
+    log(seat, "done: " + r["what"])
+
+
+def clean_env():
+    """Without this session's own marks."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "TMUX"))}
+
+
+def restart(r):
+    seat, pid = r["seat"], r["pid"]
+    os.kill(pid, signal.SIGTERM)
+    if not wait_until(lambda: not alive(pid), 30):
+        tw.release(seat)
+        return tell(r["tell"], seat, "its old session did not end: nothing was started")
+    for p in r["waits"]:      # one left over would take the new session's messages; it has not moved its place in them
+        if p in waits_of(seat):
+            os.kill(p, signal.SIGTERM)
+    wait_until(lambda: tmux("has-session", "-t", "=" + seat) is None, 15)
+    p = subprocess.run([sys.executable, os.path.join(HERE, "tg-start-seat"), *r["start"]], env=clean_env(), capture_output=True, text=True)
+    tw.release(seat)
+    if p.returncode:
+        return tell(r["tell"], seat, "its old session is ended and the new one did not start: " + (p.stdout + p.stderr).strip()[-400:])
+    log(seat, "done: restart")
+
+
+def refuse(text):
+    print("tg-clear: NOT cleared. " + text, file=sys.stderr)
+    return 1
+
+
+def option_of(args, name):
+    return args[args.index(name) + 1] if name in args[:-1] else None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="tg-clear", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    how = ap.add_mutually_exclusive_group()
+    how.add_argument("--compact", nargs="?", const="", metavar="HINT", help="/compact, with a hint or none")
+    how.add_argument("--restart", action="store_true", help="end this session and start a new one of the same seat")
+    how.add_argument("--cancel", action="store_true", help="take the request back")
+    ap.add_argument("--context", help="with --restart: where it compacts by itself, e.g. 300K")
+    ap.add_argument("--model", help="with --restart ( default: as now )")
+    ap.add_argument("--effort", help="with --restart ( default: as now )")
+    ap.add_argument("--tell", help="the seat told of a failure ( default: TG_SUPERVISOR )")
+    ap.add_argument("--no-bind", action="store_true", help="with --restart: as tg-start-seat's ( a test )")
+    ap.add_argument("--work", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.work:
+        r = json.loads(a.work)
+        try:
+            work(r)
+        except Exception as e:      # the messages are never kept for good
+            tw.release(r["seat"])
+            tell(r["tell"], r["seat"], "%s: %s" % (type(e).__name__, e))
+        return 0
+    if (a.context or a.model or a.effort) and not a.restart:
+        ap.error("--context, --model and --effort are for --restart")
+
+    pid, pane = int(os.environ.get("CLAUDE_PID") or 0), os.environ.get("TMUX_PANE")
+    s = session(pid)
+    seat = s.get("name")
+    if not seat or not pane:
+        return refuse("This is no Claude Code seat in tmux: nothing can be typed into it. The user types /clear.")
+    if a.cancel:
+        h = tw.holder(seat)
+        if h:
+            os.kill(h, signal.SIGTERM)
+        tw.release(seat)
+        print("Taken back." if h else "Nothing was asked for.")
+        return 0
+    if tw.holder(seat):
+        return refuse("It is asked for already: end the turn, or take it back with tg-clear --cancel.")
+    what = "restart" if a.restart else "compact" if a.compact is not None else "clear"
+    line = "/clear" if what == "clear" else ("/compact " + " ".join((a.compact or "").split())).strip()
+    if len(line) > COMMAND_MOST:
+        return refuse("The line has %d characters; more than %d are taken as a message." % (len(line), COMMAND_MOST))
+    if what != "compact":
+        note = pending_note(seat)
+        if not note:
+            return refuse("No hand-off note is stored: handoff_self( worker_id=\"%s\", note=... ) first." % seat)
+        if note_age(note) > NOTE_FRESH_S:
+            return refuse("The hand-off note is older than %d minutes: write it anew." % (NOTE_FRESH_S // 60))
+    path = transcript(s["sessionId"])
+    if not path:
+        return refuse("This session's transcript was not found.")
+    r = {"seat": seat, "pid": pid, "pane": pane, "what": what, "line": line, "transcript": path,
+         "offset": os.path.getsize(path), "asked": utc_ms(),
+         "tell": a.tell or os.environ.get("TG_SUPERVISOR") or tw.parse_env_file(tw.ENV_FILE).get("TG_SUPERVISOR")}
+    if r["tell"] == seat:
+        r["tell"] = None
+    if a.restart:
+        now = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+        model, effort = a.model or option_of(now, "--model"), a.effort or option_of(now, "--effort")
+        context = a.context or option_of(now, "--autocompact")
+        if not model:
+            return refuse("Say --model: this session was started without one.")
+        r["start"] = [seat, s["cwd"], "claude", model, *(["--effort", effort] if effort else []),
+                      *(["--context", context] if context else []), *(["--no-bind"] if a.no_bind else [])]
+        dry = subprocess.run([sys.executable, os.path.join(HERE, "tg-start-seat"), *r["start"], "--dry-run"], env=clean_env(),
+                             capture_output=True, text=True)
+        if dry.returncode:      # said now, not when the old session is gone
+            return refuse("tg-start-seat would not start it: " + (dry.stdout + dry.stderr).strip()[-400:])
+    with tw.hold_lock(seat):       # a tg-wait which is giving out a message has this lock until it is gone
+        r["waits"] = waits_of(seat)
+        if not r["waits"]:
+            return refuse("Your tg-wait does not run, so a message may be on its way to you: read what it gave, start "
+                          "it again, write the note anew if that changed anything, then ask again.")
+        child = subprocess.Popen([sys.executable, os.path.realpath(__file__), "--work", json.dumps(r)], cwd="/",
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        tw.hold(seat, child.pid)
+    if what != "compact":
+        with open(os.path.join(tw.cache_dir(), "last-transcript-" + seat), "w", encoding="utf-8") as f:
+            f.write(path)
+    log(seat, "asked: " + what)
+    print("The %s is set; your messages are held until it is done. END THIS TURN NOW with one line, and run nothing more: "
+          "any further command, or anything which reaches you first, calls it off, and you are told." % what)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
