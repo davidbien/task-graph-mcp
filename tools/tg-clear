@@ -3,7 +3,7 @@
 
   handoff_self( worker_id=<seat>, note=... )   # first: the note, of any length
   tg-clear                                     # then, as the LAST thing of the turn: /clear
-  tg-clear --compact [HINT]                    # /compact instead ( no note needed; the whole line 511 characters at most )
+  tg-clear --compact [HINT]                    # /compact instead ( no note needed; HINT 512 characters at most )
   tg-clear --restart [--context 300K] [--model M] [--effort E]   # a new session of the same seat, with these
   tg-clear --cancel                            # take the request back
 
@@ -38,7 +38,7 @@ PROMPT_EMPTY_S = 10 * 60    # what the user has half typed is waited for this lo
 NEW_SESSION_S = 60
 COMPACT_S = 15 * 60
 FIRST_TURN_S = 120
-COMMAND_MOST = 511          # a longer line is taken as a message ( sessions.md )
+HINT_MOST = 512             # after "/compact "; a longer hint is taken as a message ( sessions.md )
 
 
 def load(name):
@@ -315,7 +315,7 @@ def option_of(args, name):
 def main():
     ap = argparse.ArgumentParser(prog="tg-clear", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     how = ap.add_mutually_exclusive_group()
-    how.add_argument("--compact", nargs="?", const="", metavar="HINT", help="/compact, with a hint of at most 502 characters ( the whole line 511 ) or none")
+    how.add_argument("--compact", nargs="?", const="", metavar="HINT", help="/compact, with a hint of at most 512 characters or none")
     how.add_argument("--restart", action="store_true", help="end this session and start a new one of the same seat")
     how.add_argument("--cancel", action="store_true", help="take the request back")
     ap.add_argument("--context", help="with --restart: where it compacts by itself, e.g. 300K")
@@ -351,9 +351,10 @@ def main():
     if tw.holder(seat):
         return refuse("It is asked for already: end the turn, or take it back with tg-clear --cancel.")
     what = "restart" if a.restart else "compact" if a.compact is not None else "clear"
-    line = "/clear" if what == "clear" else ("/compact " + " ".join((a.compact or "").split())).strip()
-    if len(line) > COMMAND_MOST:
-        return refuse("The line has %d characters; more than %d are taken as a message." % (len(line), COMMAND_MOST))
+    hint = " ".join((a.compact or "").split())
+    line = "/clear" if what == "clear" else ("/compact " + hint).strip()
+    if len(hint) > HINT_MOST:
+        return refuse("The hint has %d characters; at most %d are safe, a longer one is taken as a message." % (len(hint), HINT_MOST))
     if what != "compact":
         note = pending_note(seat)
         if not note:
