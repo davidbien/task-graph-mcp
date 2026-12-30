@@ -225,6 +225,52 @@ def run_checks():
             srv.shutdown()
             srv.server_close()
 
+        # 5c. a Claude Code session is told how full its own context is; any other client, or a broken record, is not
+        def claude(name, used, **conf):
+            root = os.path.join(home, ".claude")
+            os.makedirs(os.path.join(root, "sessions"), exist_ok=True)
+            os.makedirs(os.path.join(root, "projects", "-x"), exist_ok=True)
+            with open(os.path.join(root, "sessions", "77.json"), "w") as f:
+                json.dump({"name": name, "sessionId": "new"}, f)
+            with open(os.path.join(root, "settings.json"), "w") as f:
+                json.dump(conf, f)
+            u = lambda n: {"input_tokens": 1000, "cache_read_input_tokens": n - 3000, "cache_creation_input_tokens": 1500, "output_tokens": 500}
+            with open(os.path.join(root, "projects", "-x", "new.jsonl"), "w") as f:
+                for d in ({"type": "assistant", "message": {"model": "claude-opus-5-6", "usage": u(used)}},
+                          {"type": "assistant", "isSidechain": True, "message": {"model": "claude-opus-5-6", "usage": u(9000)}},
+                          {"type": "assistant", "message": {"model": "<synthetic>", "usage": u(4000)}}, {"type": "user"}):
+                    f.write(json.dumps(d) + "\n")
+
+        def told(env):
+            srv, state, base = run_server([(200, {"events": ["x"], "timed_out": False, "cursor": 1})])
+            try:
+                p = run_tool(["s-alpha", "--no-cursor-file", "--url", base], home, env)
+                d = json.loads(p.stdout)
+                return d["events"] == ["x"] and (d.get("your_context") or "")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        tok = {"TASK_GRAPH_TOKEN": SECRET}
+        me = dict(tok, CLAUDE_PID="77")
+        claude("s-alpha", 294000)
+        got = told(dict(me, TMUX_PANE="%1"))
+        check("its context, against the default size, with tg-clear past half", got.startswith("294K of 400K used ( 74 % )") and "tg-clear" in got, repr(got))
+        got = told(me)
+        check("outside tmux David types /clear", "David" in str(got) and "tg-clear" not in str(got), repr(got))
+        claude("s-alpha", 200000, modelSettings={"claude-opus-5-6": {"autoCompactWindow": 550000}})
+        got = told(me)
+        check("the machine's setting counts, and no advice below half", got == "200K of 550K used ( 36 % )", repr(got))
+        os.makedirs(os.path.join(home, ".cache", "task-graph-mcp"), exist_ok=True)
+        with open(os.path.join(home, ".cache", "task-graph-mcp", "context-s-alpha"), "w") as f:
+            f.write("700000\n")
+        got = told(me)
+        check("what the seat was started with goes before it", got == "200K of 700K used ( 29 % )", repr(got))
+        check("no Claude Code session: no line", told(tok) == "")
+        with open(os.path.join(home, ".claude", "sessions", "77.json"), "w") as f:
+            f.write("{")
+        check("a broken record costs no event", told(me) == "")
+
         # 6. HTTP 401 exits 2 without leaking token
         srv, state, base = run_server([])
         try:

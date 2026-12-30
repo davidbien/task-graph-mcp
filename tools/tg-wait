@@ -15,7 +15,8 @@ keeps the UI spinning, and leaks a turn per timeout.
 
 tg-wait long-polls GET /api/wait (default 120 s per request; wakes immediately via server Notify). While
 idle across timeouts it prints nothing (zero tokens, zero context). On the first non-empty event batch it
-saves the updated cursors, prints the JSON payload to stdout, and exits 0. On waking, re-arm tg-wait in
+saves the updated cursors, prints the JSON payload to stdout, and exits 0. To a Claude Code session the payload
+says how full its own context is ( "your_context" ). On waking, re-arm tg-wait in
 the background before (or right after) acting so no event is missed.
 
 Exit codes:
@@ -259,6 +260,73 @@ def give_out(seat, give):
         time.sleep(0.5)
 
 
+def context_used(path):
+    """Tokens in the context of a Claude Code transcript: what its last reply read and wrote, or what a compaction since left."""
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - (4 << 20)))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        if '"usage"' not in line and '"compact_boundary"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+            if d.get("subtype") == "compact_boundary":
+                return d["compactMetadata"].get("postTokens"), None
+            m = d["message"]
+            if d.get("type") == "assistant" and not d.get("isSidechain") and m.get("model") != "<synthetic>":
+                return sum(m["usage"].get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+                                                             "cache_creation_input_tokens", "output_tokens")), m.get("model")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None, None
+
+
+def context_size(name, model):
+    """Where the seat compacts by itself: what tg-start-seat started it with, else its machine's setting, else the default."""
+    try:
+        with open(os.path.expanduser("~/.cache/task-graph-mcp/context-" + name), encoding="utf-8") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8") as f:
+            conf = json.load(f)
+        n = ((conf.get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow") or conf.get("autoCompactWindow")
+        if isinstance(n, int) and n > 0:
+            return n
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 200000 if "haiku" in (model or "") else 400000
+
+
+def context_line():
+    """How full the context of the Claude Code session which runs this wait is, for the session itself: its model is shown it
+    nowhere else ( David, 2026-12-29 ). None for any other client, or when it cannot be told. Never costs an event."""
+    try:
+        home = os.path.expanduser("~/.claude")
+        # By the session's process, not its id in the environment: a wait outlives a /clear, which changes the id.
+        with open(os.path.join(home, "sessions", "%d.json" % int(os.environ["CLAUDE_PID"])), encoding="utf-8") as f:
+            s = json.load(f)
+        for d in os.listdir(os.path.join(home, "projects")):
+            path = os.path.join(home, "projects", d, s["sessionId"] + ".jsonl")
+            if os.path.isfile(path):
+                break
+        else:
+            return None
+        used, model = context_used(path)
+        if not used:
+            return None
+        size = context_size(s.get("name") or "", model)
+        line = "%dK of %dK used ( %d %% )" % (round(used / 1000), round(size / 1000), round(100 * used / size))
+        if 2 * used >= size:
+            line += "; past half: " + ("between two pieces of work, handoff_self, then tg-clear as the last thing of the turn"
+                                       if os.environ.get("TMUX_PANE") else
+                                       "between two pieces of work, handoff_self, then ask David to type /clear")
+        return line
+    except Exception:       # whatever is wrong with it, the events are given out
+        return None
+
+
 def load_cursors(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -472,6 +540,9 @@ def main():
             if cursor_path and isinstance(data, dict):
                 save_cursors(cursor_path, cursors)
             if events or args.once:
+                line = context_line() if events and isinstance(data, dict) else None
+                if line:
+                    data["your_context"] = line
                 print(json.dumps(data, indent=2))
 
         if events:

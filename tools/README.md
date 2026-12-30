@@ -5,7 +5,7 @@ clients this project is built for: **Claude Code** and **Gemini in Antigravity**
 
 | Tool | What it does |
 |---|---|
-| `tg-wait` | Waits in the background for task-graph events for a seat ( or a whole project ), prints them as JSON and exits, so the session wakes. |
+| `tg-wait` | Waits in the background for task-graph events for a seat ( or a whole project ), prints them as JSON and exits, so the session wakes. Tells a Claude Code session how full its own context is ( `your_context` ). |
 | `tg-wait.cmd` | Windows launcher for `tg-wait` ( runs it with `py -3`, else `python` ). |
 | `tg-cpus` | Runs one heavy command on processors reserved through the server, and gives them back when it ends, however it ends: `tg-cpus run --min 8 --max 16 -- ninja -j {n}`; `tg-cpus list`. `tg-cpus --help` has the rest. |
 | `tg-clear` | A Claude Code seat in tmux gives itself a fresh context: after `handoff_self` it types `/clear` ( or `/compact`, or starts the seat again with another context size, model or effort ). Messages which come in meanwhile are kept for the new context. |
