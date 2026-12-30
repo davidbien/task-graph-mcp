@@ -219,6 +219,7 @@ def probe_machine(cfg, m, full=True):
         rep["error"] = "probe cut short (rc %s)" % p.get("rc")
     rep["sessions"] = qc.parse_sessions(sec.get("sessions", ""), m["name"])
     rep["usage"] = qc.parse_usage(sec.get("sessions", ""))
+    rep["compactions"] = [dict(k, machine=m["name"]) for k in qc.parse_usage(sec.get("sessions", ""), "K")]
     if not full:
         return rep, [], []
     readings, signals = [], []
@@ -618,6 +619,21 @@ def run_hooks(commands, status, sdir, reason, cfg_path, timeout=60, runner=None)
     return out
 
 
+COMPACTIONS = "compactions.jsonl"
+
+
+def show_compactions(args):
+    """The record of compactions, a line each, newest last."""
+    k = lambda n: "%dK" % round(n / 1000) if n else "?"
+    since = qc.now_s() - args.days * 86400
+    for r in qc.record_compactions(os.path.join(qc.state_dir(args.dir), COMPACTIONS), [], [], qc.now_s(), write=False):
+        if r["at"] >= since:
+            print("%s  %-26s %-20s %-6s %6s -> %5s, then to %6s of %6s in %4d min" % (
+                time.strftime("%m-%d %H:%M", time.localtime(r["at"])), r["name"], r.get("model") or r["tool"], r.get("how") or "",
+                k(r["before"]), k(r["after"]), k(r.get("peak")), k(r.get("limit")), (r["last_s"] - r["at"]) // 60))
+    return 0
+
+
 def poll(args):
     sdir, cfg = config_of(args)
     cfg_path = qc.config_path(args.config, sdir)
@@ -654,9 +670,14 @@ def poll(args):
     settings = qc.load_settings(os.path.join(sdir, qc.SETTINGS_FILE))
     seats = load_seats(cfg, args.seats_command, sdir)
     usage = [u for r in reports for u in r.pop("usage", None) or []]
+    compactions = [k for r in reports for k in r.pop("compactions", None) or []]
     status = build_status(cfg, reports, readings, signals, overrides, previous, now, history, settings, seats,
                           last=prev_poll)
     reason = meaningful_change(status, previous, cfg)
+    try:
+        qc.record_compactions(os.path.join(sdir, COMPACTIONS), compactions, status.get("sessions") or [], now, write)
+    except Exception as e:  # a record to learn from: never let it break a poll
+        log("compactions: %s: %s" % (type(e).__name__, e))
     if write:
         text = json.dumps(status, indent=1) + "\n"
         qc.write_atomic(last_path, text)
@@ -859,6 +880,8 @@ def parser():
                    help="a shell command run after each poll, the status JSON on stdin ( may be repeated )")
     p.add_argument("--no-task-graph", action="store_true", help="post nothing to any task-graph server")
     c = sub.add_parser("check", parents=[common], help="reach each machine")
+    co = sub.add_parser("compactions", parents=[common], help="when each seat compacted, and how far it went after it")
+    co.add_argument("--days", type=float, default=7)
     se = sub.add_parser("sessions", parents=[common], help="every machine's sessions now")
     se.add_argument("--minutes", type=int, help="active within this many minutes ( default: the config's, 30 )")
     se.add_argument("--json", action="store_true")
@@ -873,6 +896,8 @@ def main(argv=None):
     args.config = getattr(args, "config", None)
     if args.cmd == "poll":
         return poll(args)
+    if args.cmd == "compactions":
+        return show_compactions(args)
     if args.cmd == "check":
         return check(args)
     if args.cmd == "sessions":

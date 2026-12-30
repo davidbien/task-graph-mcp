@@ -249,23 +249,26 @@ def claude_readings(quota_now, host):
 
 
 USAGE_LINE = re.compile(r"^Current (session|week)(?: \(([^)]*)\))?: *([0-9.]+)% used(?:.*?resets ([^\n]*))?", re.M)
-USAGE_RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:,| at) *)?(\d{1,2})(?::(\d\d))? *([ap]m) *\(([^)]+)\)", re.I)
+USAGE_RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:, (\d{4}))?(?:,| at) *)?(\d{1,2})(?::(\d\d))? *([ap]m) *\(([^)]+)\)", re.I)
 
 
 def usage_reset(text, now):
-    """Epoch seconds of `/usage`'s "Dec 28, 9am ( zone )" or "9:30pm ( zone )": the first such time after now."""
+    """Epoch seconds of `/usage`'s "Dec 28, 9am ( zone )", "Jan 4, 2027, 9am ( zone )" ( a date of another year ) or
+    "9:30pm ( zone )": the first such time after now."""
     m = USAGE_RESET.search(text or "")
     if not m:
         return None
     try:
         import zoneinfo
-        tz = zoneinfo.ZoneInfo(m.group(6).strip())
+        tz = zoneinfo.ZoneInfo(m.group(7).strip())
         here = datetime.datetime.fromtimestamp(now, tz)
-        t = here.replace(hour=int(m.group(3)) % 12 + (12 if m.group(5).lower() == "pm" else 0),
-                         minute=int(m.group(4) or 0), second=0, microsecond=0)
+        t = here.replace(hour=int(m.group(4)) % 12 + (12 if m.group(6).lower() == "pm" else 0),
+                         minute=int(m.group(5) or 0), second=0, microsecond=0)
         if m.group(1):
             t = t.replace(month=MONTHS.index(m.group(1).lower()) + 1, day=int(m.group(2)))
-            if t < here - datetime.timedelta(days=1):
+            if m.group(3):
+                t = t.replace(year=int(m.group(3)))
+            elif t < here - datetime.timedelta(days=1):
                 t = t.replace(year=t.year + 1)
         elif t < here:
             t += datetime.timedelta(days=1)
@@ -674,6 +677,10 @@ def write_atomic(path, text):
 #  else 0, millions of tokens ] for the last USE_MINUTES, the tokens weighed as their prices are ( input 1, cache written
 #  1.25 or for an hour 2, cache read 0.1, output 5 ). So weighed they follow the week's fall closely ( 2026-12-28: 0.98 ).
 
+#  A "K {json}" line a compaction in the last USE_MINUTES: the tokens before and after it, and `how` ( auto, manual; None
+#  where the client does not say ). `key` names it within its session. Of agy the time is not known, only that it was
+#  among the chat's last replies: `at` is None.
+
 PROBE_DIR_NAME = "quota-poller-claude-probe"
 
 SESSIONS_READER = r'''
@@ -681,9 +688,11 @@ import calendar, glob, json, os, re, time
 root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
 now = time.time()
 USE_MINUTES = 120
-def spent(f):
+since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(now - USE_MINUTES * 60))
+def compacted(tool, name, sid, key, at, before, after, how=None):
+    print("K " + json.dumps({"tool": tool, "name": name, "id": sid, "key": key, "at": at, "before": before, "after": after, "how": how}))
+def spent(f, boundaries):
     ids = {}
-    since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(now - USE_MINUTES * 60))
     for g in [f] + glob.glob(os.path.join(glob.escape(f[:-6]), "**", "*.jsonl"), recursive=True):
         try:
             if now - os.path.getmtime(g) > USE_MINUTES * 60:
@@ -694,10 +703,14 @@ def spent(f):
             continue
         with fh:
             for l in fh:
-                if b'"usage"' not in l:
+                if b'"usage"' not in l and b'"compact_boundary"' not in l:
                     continue
                 try:
                     d = json.loads(l)
+                    if d.get("subtype") == "compact_boundary":
+                        if g == f and d["timestamp"] >= since:
+                            boundaries[d["timestamp"]] = d["compactMetadata"]
+                        continue
                     m, t = d["message"], d["timestamp"]
                     if d["type"] != "assistant" or m["model"] == "<synthetic>" or t < since:
                         continue
@@ -763,7 +776,10 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
         except Exception:
             continue
     name = got["title"] or got["agent"] or (cwd.split("/")[-1] if cwd else os.path.basename(os.path.dirname(f)))
-    use = spent(f)
+    cuts = {}
+    use = spent(f, cuts)
+    for t, m in cuts.items():
+        compacted("claude", name, os.path.basename(f)[:8], t, t, m.get("preTokens"), m.get("postTokens"), m.get("trigger"))
     if use:
         print("U " + json.dumps({"session": os.path.basename(f)[:8], "name": name, "use": use}))
     if now - mt > MINUTES * 60:
@@ -827,10 +843,19 @@ for base in glob.glob(os.path.join(os.path.expanduser("~"), ".gemini", "antigrav
             continue
         if now - last > MINUTES * 60:
             continue
-        model = effort = ctx = lim = None
+        model = effort = ctx = lim = newer = None
         try:
-            for (data,) in _rows(os.path.join(base, "conversations", cid + ".db"),
-                                 "select data from gen_metadata order by idx desc limit 200"):
+            rows = _rows(os.path.join(base, "conversations", cid + ".db"), "select data, idx from gen_metadata order by idx desc limit 200")
+            for data, idx in rows:
+                try:
+                    n = _path(data, 1, 9, 10, 1)
+                except (IndexError, TypeError):
+                    continue
+                if isinstance(n, int) and n:
+                    if newer and n > 100000 and newer[0] < n / 2:
+                        compacted("agy", title or cid[:8], cid[:8], newer[1], None, n, newer[0])
+                    newer = n, idx
+            for data, idx in rows:
                 try:
                     full = _path(data, 3, 28)
                     bare = model or _path(data, 1, 19)
@@ -870,10 +895,25 @@ for f in sorted(glob.glob(os.path.join(os.path.expanduser("~"), ".codex", "state
             if now - mt > MINUTES * 60 or not model:
                 continue
             with open(path, "rb") as fh:
-                fh.seek(max(0, os.path.getsize(path) - (1 << 20)))
-                tail = fh.read().decode("utf-8", "replace").splitlines()
+                fh.seek(max(0, os.path.getsize(path) - (1 << 25)))
+                tail = [l.decode("utf-8", "replace") for l in fh if b'"token_count"' in l or b'"turn_context"' in l or b'"compacted"' in l]
         except (OSError, TypeError):
             continue
+        name = name or os.path.basename((cwd or "").replace("\\", "/")) or tid[:8]
+        used = cut = None
+        for l in tail:
+            try:
+                d = json.loads(l)
+                if d["type"] == "compacted":
+                    cut = d["timestamp"], used
+                elif d["payload"].get("type") == "token_count":
+                    used = d["payload"]["info"]["last_token_usage"]["total_tokens"]
+                    if cut and cut[1] and used < cut[1]:
+                        if cut[0] >= since:
+                            compacted("codex", name, tid[-8:], cut[0], cut[0], cut[1], used)
+                        cut = None
+            except Exception:
+                continue
         ctx = lim = turn = None
         for l in reversed(tail):
             try:
@@ -887,7 +927,7 @@ for f in sorted(glob.glob(os.path.join(os.path.expanduser("~"), ".codex", "state
             if ctx is not None and turn is not None:
                 break
         turn = turn or {}
-        print("S " + json.dumps({"tool": "codex", "name": name or os.path.basename((cwd or "").replace("\\", "/")) or tid[:8],
+        print("S " + json.dumps({"tool": "codex", "name": name,
                                  "model": turn.get("model") or model, "effort": turn.get("effort") or effort,
                                  "last_s": int(mt), "cwd": cwd, "id": tid[-8:], "context": ctx, "context_limit": lim}))
 '''
@@ -902,15 +942,50 @@ def sessions_reader_command(minutes, python):
     return "%s -c \"import base64, zlib; exec(zlib.decompress(base64.b64decode('%s')))\"" % (python, enc)
 
 
-def parse_usage(text):
-    """The reader's "U" lines -> [ { session, name, use } ]."""
+def parse_usage(text, letter="U"):
+    """The reader's "U" lines -> [ { session, name, use } ]; its "K" lines likewise, a compaction each."""
     out = []
     for line in (text or "").splitlines():
-        if line.strip().startswith("U {"):
+        if line.strip().startswith(letter + " {"):
             try:
                 out.append(json.loads(line.strip()[2:]))
             except ValueError:
                 continue
+    return out
+
+
+def record_compactions(path, found, sessions, now, write=True):
+    """Every compaction of every seat, a line each ( David, 2026-12-29: to learn when one should have been avoided ). `peak`
+    is how large the context grew again after it, `last_s` when the session was last at work, both kept up while the session
+    is seen and has not compacted again: a peak little above `after` at the session's end is a compaction which a somewhat
+    larger context would have saved. -> all of them, oldest first."""
+    rows = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                rows[r["tool"], r["machine"], r["id"], r["key"]] = r
+    except (OSError, ValueError, KeyError):
+        if os.path.exists(path):        # not readable now: rather nothing new than all of the old lost
+            return list(rows.values())
+    before = json.dumps(list(rows.values()))
+    seats = {(s.get("tool"), s.get("machine"), s.get("id")): s for s in sessions}
+    for k in found:
+        at = parse_time(k.get("at")) or now
+        s = seats.get((k["tool"], k["machine"], k["id"])) or {}
+        rows.setdefault((k["tool"], k["machine"], k["id"], k["key"]), dict(
+            k, at=at, model=s.get("model"), effort=s.get("effort"), limit=s.get("context_limit"), peak=k.get("after"), last_s=at))
+    newest = {}
+    for r in sorted(rows.values(), key=lambda r: (r["at"], str(r["key"]).zfill(30))):
+        newest[r["tool"], r["machine"], r["id"]] = r
+    for k, r in newest.items():
+        s = seats.get(k)
+        if s and (s.get("last_s") or 0) >= r["last_s"]:
+            r["last_s"] = s["last_s"]
+            r["peak"] = max(r["peak"] or 0, s.get("context") or 0) or None
+    out = sorted(rows.values(), key=lambda r: r["at"])
+    if write and json.dumps(list(rows.values())) != before:
+        write_atomic(path, "".join(json.dumps(r) + "\n" for r in out))
     return out
 
 

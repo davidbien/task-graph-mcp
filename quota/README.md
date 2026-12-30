@@ -156,6 +156,7 @@ Every key is optional; [config.example.json](config.example.json) shows them. A 
 | File | Written by | Read by |
 |---|---|---|
 | `history.jsonl` | each poll: one reading a line ( `pool`, `window`, `remaining_pct`, `resets_at`, `observed_at`, `host`, `source` ), eight days | the dashboard's Quota page ( `/api/quota/series` ), the burn rate |
+| `compactions.jsonl` | each poll: a line for every compaction of a Claude, Codex or Gemini session: its size `before` and `after`, `how` ( auto, manual ), `limit`, and the `peak` it grew to again before it ended, was cleared or compacted again. Kept for good; of Gemini `at` is when a poll first saw it | `quota-poller compactions --days 7` |
 | `last.json` | each poll: the whole status | the dashboard's Quota page ( `pools`, `updated_at` ) |
 | `status.json`, `status.md` | each poll: the same status, and as a page | the hook, the status line, people |
 | `settings.json` | the dashboard's Settings page ( `/api/settings` ) | each poll: per pool the wind-down and stand-down % and minutes, credit use allowed, the time limit on or off, the worker reserve, a manual override with its end |

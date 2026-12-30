@@ -90,6 +90,8 @@ class ClaudeUsage(unittest.TestCase):
 
     def test_a_reset_past_the_new_year_or_unreadable(self):
         self.assertEqual(qc.iso(qc.usage_reset("Jan 2, 9am (America/Boise)", self.NOW)), "2027-01-02T16:00:00Z")
+        self.assertEqual(qc.iso(qc.usage_reset("Jan 4, 2027, 9am (America/Boise)", self.NOW)), "2027-01-04T16:00:00Z")
+        self.assertEqual(qc.iso(qc.usage_reset("Jan 4, 2027 at 9:30am (America/Boise)", self.NOW)), "2027-01-04T16:30:00Z")
         self.assertIsNone(qc.usage_reset("soon", self.NOW))
         self.assertIsNone(qc.usage_reset("Dec 28, 9am (Nowhere/Land)", self.NOW))
 
@@ -342,6 +344,34 @@ class Sessions(unittest.TestCase):
             self.assertEqual({s["name"]: s["context"] for s in qc.parse_sessions(out, "m")},
                              {name: want for name, (_, want) in cases.items()})
 
+    def test_the_record_of_compactions(self):
+        t = int(time.time()) - 600
+        iso = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(s))
+        with tempfile.TemporaryDirectory() as home:
+            d = os.path.join(home, ".claude", "projects", "-x-proj")
+            os.makedirs(d)
+            cut = lambda s, pre: {"type": "system", "subtype": "compact_boundary", "timestamp": iso(s),
+                                  "compactMetadata": {"trigger": "auto", "preTokens": pre, "postTokens": 20000}}
+            with open(os.path.join(d, "abcdefgh-1.jsonl"), "w") as f:
+                for e in ({"type": "custom-title", "customTitle": "seat"}, cut(t - 9 * 3600, 1), cut(t, 370000),
+                          {"type": "assistant", "timestamp": iso(t + 9), "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 90000}}}):
+                    f.write(json.dumps(e, separators=(",", ":")) + "\n")
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True, env=dict(os.environ, HOME=home, USERPROFILE=home),
+                                 stdout=subprocess.PIPE, universal_newlines=True).stdout
+            found = [dict(k, machine="m") for k in qc.parse_usage(out, "K")]
+            self.assertEqual([(k["name"], k["before"], k["after"], k["how"]) for k in found], [("seat", 370000, 20000, "auto")])
+            path = os.path.join(home, "c.jsonl")
+            seen = qc.parse_sessions(out, "m")
+            first = qc.record_compactions(path, found, seen, t + 60)
+            self.assertEqual((len(first), first[0]["peak"], first[0]["at"], first[0]["model"]), (1, 90000, t, "claude-opus-5-6"))
+            # Found again at the next poll it is the same one; the peak goes with the session and does not fall.
+            again = qc.record_compactions(path, found, [dict(seen[0], context=150000, last_s=t + 900)], t + 900)
+            self.assertEqual([(r["peak"], r["last_s"]) for r in again], [(150000, t + 900)])
+            # A second one of the same session: the first is closed.
+            two = qc.record_compactions(path, [dict(found[0], key="z", at=iso(t + 1000))], [dict(seen[0], context=60000, last_s=t + 1100)], t + 1100)
+            self.assertEqual([r["peak"] for r in two], [150000, 60000])
+            self.assertEqual(qc.record_compactions(path, [], [], t, write=False), two)
+
     def test_the_reader_fits_a_windows_command_line(self):
         self.assertLess(len(qc.sessions_reader_command(30, "python")), 8000)  # cmd takes 8,191 characters
 
@@ -385,7 +415,8 @@ class Sessions(unittest.TestCase):
                 "last_token_usage": {"total_tokens": n}, "model_context_window": 258400}}}
             turn = {"type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}}
             for i, (name, lines, arch, src) in enumerate((
-                    ("astra1-x", [turn, count(100), count(88933)], 0, "user"), (None, [], 0, "user"),
+                    ("astra1-x", [turn, count(100), count(240000),
+                                  {"type": "compacted", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}, count(88933)], 0, "user"), (None, [], 0, "user"),
                     ("gone", [turn], 1, "user"), ("sub", [turn], 0, "subagent"))):
                 p = "%s/r%d.jsonl" % (home, i)
                 with open(p, "w") as f:
@@ -401,6 +432,7 @@ class Sessions(unittest.TestCase):
                    for s in qc.parse_sessions(out, "m")}
             self.assertEqual(got, {"astra1-x": ("codex", "gpt-6.3-astra", "high", 88933, 258400),
                                    "tree": ("codex", "gpt-a", "low", None, None)})
+            self.assertEqual([(k["name"], k["before"], k["after"]) for k in qc.parse_usage(out, "K")], [("astra1-x", 240000, 88933)])
             self.assertEqual(qc.session_pool({"tool": "codex", "model": "gpt-a"}), "codex")
 
     def test_codex_limits(self):
@@ -472,6 +504,8 @@ class Sessions(unittest.TestCase):
             d.execute("create table gen_metadata ( idx integer, data blob )")
             d.execute("insert into gen_metadata values ( 1, ? )", (ld(3, ld(28, b"gemini-4-neon-high")) + ld(1, ld(19, b"gemini-4-neon")),))
             used = ld(9, ld(10, vi(1 << 3) + vi(311928) + vi(4 << 3) + vi(512000)))
+            d.execute("insert into gen_metadata values ( 0, ? )",
+                      (ld(1, ld(9, ld(10, vi(1 << 3) + vi(700000)))),))       # compacted since: 700,000 -> 311,928
             d.execute("insert into gen_metadata values ( 2, ? )", (ld(1, used + ld(19, b"gemini-4-neon")),))
             d.commit(); d.close()
             env = dict(os.environ, HOME=home, USERPROFILE=home)
@@ -481,6 +515,8 @@ class Sessions(unittest.TestCase):
             self.assertEqual([(s["tool"], s["name"], s["model"], s["effort"], s["cwd"]) for s in ss],
                              [("agy", "gem-w1", "gemini-4-neon", "high", "/x/proj")])
             self.assertEqual((ss[0]["context"], ss[0]["context_limit"]), (311928, 512000))
+            self.assertEqual([(k["name"], k["key"], k["at"], k["before"], k["after"]) for k in qc.parse_usage(out, "K")],
+                             [("gem-w1", 2, None, 700000, 311928)])
             self.assertIsNone(qc.model_flag(ss[0], self.ALLOWED))
             self.assertEqual(qc.model_short("gemini-4-neon"), "gemini-4-neon")
             # One which agy has closed for now, on a Mac: it cannot be opened to read ( here as its folder takes no new file ),
