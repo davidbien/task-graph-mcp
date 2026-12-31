@@ -5,13 +5,14 @@ Usage:  tg-claude-account company
 
 Claude Code keeps an account in a folder of its own, named by $CLAUDE_CONFIG_DIR: here ~/.claude-<name>. This writes into it, from ~/.claude and ~/.claude.json: CLAUDE.md, settings.json ( its hooks and status
 line are the same files ), and in .claude.json task-graph's server and that the first-run screens were seen. Run it again after a change of those: it
-writes them anew and touches nothing else there, the sign-in least of all. Mac and Linux.
+writes them anew and touches nothing else there, the sign-in least of all. Mac, Linux and Windows.
 
 Signing in is a person's, once on each machine, in a terminal on its own screen ( a Mac keeps the sign-in in its keychain,
 which is locked over ssh ), in a private browser window:   CLAUDE_CONFIG_DIR=$HOME/.claude-company claude auth login
 """
 import json
 import os
+import subprocess
 import sys
 
 COPIED = ("mcpServers", "hasCompletedOnboarding", "lastOnboardingVersion", "theme")
@@ -39,6 +40,10 @@ def main():
     home = os.path.expanduser("~")
     first, folder = os.path.join(home, ".claude"), os.path.join(home, ".claude-" + sys.argv[1])
     os.makedirs(folder, mode=0o700, exist_ok=True)
+    if os.name == "nt":
+        # Made over ssh, which is an administrator there, 0o700 leaves out the user's ordinary logon, where the seats run:
+        # they see no sign-in. Take the profile's own permissions, as ~/.claude has.
+        subprocess.run(["icacls", folder, "/inheritance:e", "/q"], check=True, stdout=subprocess.DEVNULL)
     with open(os.path.join(first, "CLAUDE.md"), encoding="utf-8") as f:
         write(os.path.join(folder, "CLAUDE.md"), f.read())
     write(os.path.join(folder, "settings.json"), json.dumps(read(os.path.join(first, "settings.json")), indent=2) + "\n")
