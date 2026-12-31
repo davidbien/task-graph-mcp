@@ -725,7 +725,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
             worker_id_escaped = worker_id_escaped,
             model_html = model_html,
             effort_html = effort_html,
-            pool_html = pool.map_or_else(dash, str::to_string),
+            pool_html = pool.map_or_else(dash, html_escape),
             context_html = context_html(worker.context.as_ref()),
             workspace_html = workspace_html,
             status_class = status_class,

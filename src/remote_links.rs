@@ -314,12 +314,12 @@ pub fn local_look() -> Look {
     }
 }
 
-/// The pool a seat draws on, as the dashboard names it: by its model and its link, else by what it said of itself.
-pub fn pool_name(
+/// The pool a seat draws on, by the name the Quota page gives it: by its model and its link, else by what it said of itself.
+pub fn pool_name<'a>(
     model: Option<&str>,
     link: Option<&str>,
-    stored: Option<&str>,
-) -> Option<&'static str> {
+    stored: Option<&'a str>,
+) -> Option<&'a str> {
     let model = model.unwrap_or_default().to_lowercase();
     let is = |names: &[&str]| names.iter().any(|n| model.contains(n));
     let link = link.unwrap_or_default();
@@ -328,29 +328,22 @@ pub fn pool_name(
     let gpt = is(&["gpt", "astra", "luna"]);
     // Antigravity sells other makers' models too, from a pool of their own.
     if agy && (claude || gpt) {
-        return Some("Gemini: Claude, GPT");
+        return Some("antigravity_claude_gpt");
     }
     if gpt || is_chat_link(link) {
-        return Some("Codex");
+        return Some("codex");
     }
     if claude || link.starts_with(PREFIXES[1]) {
         return Some(if app_name(link) == "company app" {
-            "Claude company"
+            "claude_company"
         } else {
-            "Claude personal"
+            "claude"
         });
     }
     if agy || is(&["gemini", "neon", "carbon", "helium"]) {
-        return Some("Gemini");
+        return Some("antigravity_gemini");
     }
-    match stored? {
-        "claude" => Some("Claude personal"),
-        "claude_company" => Some("Claude company"),
-        "codex" => Some("Codex"),
-        "antigravity_gemini" => Some("Gemini"),
-        "antigravity_claude_gpt" => Some("Gemini: Claude, GPT"),
-        _ => None,
-    }
+    stored
 }
 
 fn local_panes() -> HashSet<String> {
@@ -946,13 +939,16 @@ mod tests {
         let pool = |model: &str, link: &str| super::pool_name(Some(model), Some(link), None);
         let claude = |n: u8| format!("https://claude.ai/code/session_tco{n}");
         let agy = "https://antigravity.google.com/r/x-v2";
-        assert_eq!(pool("claude-opus-5-6", &claude(1)), Some("Claude company"));
-        assert_eq!(pool("claude-opus-5-6", &claude(2)), Some("Claude personal"));
-        assert_eq!(pool("gemini-4-neon", agy), Some("Gemini"));
-        assert_eq!(pool("claude-sonnet-5-6", agy), Some("Gemini: Claude, GPT"));
-        assert_eq!(pool("gpt-6.3-astra", ""), Some("Codex"));
+        assert_eq!(pool("claude-opus-5-6", &claude(1)), Some("claude_company"));
+        assert_eq!(pool("claude-opus-5-6", &claude(2)), Some("claude"));
+        assert_eq!(pool("gemini-4-neon", agy), Some("antigravity_gemini"));
+        assert_eq!(
+            pool("claude-sonnet-5-6", agy),
+            Some("antigravity_claude_gpt")
+        );
+        assert_eq!(pool("gpt-6.3-astra", ""), Some("codex"));
         let stored = |p| super::pool_name(None, None, Some(p));
-        assert_eq!(stored("claude_company"), Some("Claude company"));
+        assert_eq!(stored("claude_company"), Some("claude_company"));
         assert_eq!(super::pool_name(None, None, None), None);
     }
 
