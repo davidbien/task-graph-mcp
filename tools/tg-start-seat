@@ -367,6 +367,19 @@ def claude_home():
     return os.path.expanduser("~/.claude" + ("-" + ACCOUNT if ACCOUNT else ""))
 
 
+def host_claude_home(home):
+    return "%s\\.claude-%s" % (home, ACCOUNT)
+
+
+def check_host_account(exe, home):
+    """check_account() on the --host."""
+    folder = host_claude_home(home)
+    out = ssh('if exist "%s\\CLAUDE.md" ( set "CLAUDE_CONFIG_DIR=%s"&& "%s" auth status )' % (folder, folder, exe), check=False).stdout
+    if not re.search(r'"loggedIn":\s*true', out):
+        raise SystemExit("tg-start-seat: %s is not set up for the %s account or not signed in to it ( machines.md, \"The company's "
+                         "Claude account\" ): %s" % (HOST, ACCOUNT, out.strip()[-200:] or "no such folder"))
+
+
 def check_account(exe):
     """Before anything is bound or started: the account's folder is made, and signed in."""
     if not os.path.isfile(os.path.join(claude_home(), "CLAUDE.md")):
@@ -777,6 +790,14 @@ def start_in_desktop(seat, tree, cmd, home):
     sees the user's sign-ins. The command goes in a .cmd file ( a task's /tr is cut at 261 characters ); the task is deleted once
     the session runs."""
     task = "tg-seat-" + seat
+    if ACCOUNT:     # psmux passes no environment on to a session: the client is started by a file which sets it
+        run_file = "tg-run-%s.cmd" % seat
+        with tempfile.NamedTemporaryFile("w", suffix=".cmd", delete=False, newline="") as f:
+            f.write('@echo off\r\nset "CLAUDE_CONFIG_DIR=%s"\r\n%s\r\n' % (host_claude_home(home), " ".join(winq(x) for x in cmd)))
+        try:
+            cmd = ["cmd", "/c", to_host({f.name: run_file}, home) + "\\" + run_file]
+        finally:
+            os.unlink(f.name)
     line = " ".join(winq(x) for x in ["tmux", "new-session", "-d", "-s", seat, "-x", "200", "-y", "50", "-c", tree,
                                       *cmd])
     script = home + "\\.local\\bin\\" + task + ".cmd"
@@ -829,8 +850,8 @@ def main():
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()
     global HOST, CHAT, CONTEXT, PERMISSION, ACCOUNT
-    if a.account and (a.client != "claude" or a.host):
-        ap.error("--account is for a claude seat, and not yet on a --host")
+    if a.account and a.client != "claude":
+        ap.error("--account is for a claude seat")
     ACCOUNT = a.account
     if a.permission_mode and a.client != "claude":
         ap.error("--permission-mode is for a claude seat")
@@ -910,6 +931,8 @@ def main():
         print("tg-start-seat: a tmux session %s already runs; stop it first" % a.seat, file=sys.stderr)
         return 2
 
+    if HOST and ACCOUNT and not a.resume:
+        check_host_account(cmd[0], home)
     if not HOST and not a.resume:
         check_client(cmd)
         if ACCOUNT:

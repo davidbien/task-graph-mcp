@@ -45,6 +45,8 @@ def main():
     old, path = read(os.path.join(home, ".claude.json")), os.path.join(folder, ".claude.json")
     new = read(path)
     new.update({k: old[k] for k in COPIED if k in old})
+    # Where only VS Code has run Claude, its first-run screens are still to come, and would hold up a seat.
+    new.update({"hasCompletedOnboarding": True, "theme": new.get("theme", "dark")})
     write(path, json.dumps(new, indent=2) + "\n")
     print("%s is set up; task-graph's server: %s" % (folder, "yes" if "task-graph" in (new.get("mcpServers") or {}) else "MISSING in ~/.claude.json"))
     return 0

@@ -150,7 +150,8 @@ def run_checks():
         with open(os.path.join(home, ".claude-company", ".claude.json")) as f:
             got = json.load(f)
         check("tg-claude-account sets the folder up and keeps its sign-in",
-              p.returncode == 0 and got == {"oauthAccount": "second", "mcpServers": {"task-graph": {"url": "u"}}}
+              p.returncode == 0 and got == {"oauthAccount": "second", "mcpServers": {"task-graph": {"url": "u"}},
+                                         "hasCompletedOnboarding": True, "theme": "dark"}
               and os.path.isfile(os.path.join(home, ".claude-company", "CLAUDE.md")), str(got) + p.stderr)
         shutil.rmtree(os.path.join(home, ".claude"))
         shutil.rmtree(os.path.join(home, ".claude-company"))
