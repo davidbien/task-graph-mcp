@@ -445,6 +445,26 @@ class Sessions(unittest.TestCase):
         self.assertEqual([r["window"] for r in qc.codex_readings({"rateLimits": {"primary": week(0)}}, "h", NOW)], ["weekly"])
         self.assertEqual(qc.codex_readings({}, "h", NOW), [])
 
+    def test_a_second_claude_account_is_a_pool_of_its_own(self):
+        with tempfile.TemporaryDirectory() as home:
+            now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+            for folder, seat in ((".claude", "one"), (".claude-company", "two")):
+                d = os.path.join(home, folder, "projects", "p")
+                os.makedirs(d)
+                with open(os.path.join(d, seat * 4 + ".jsonl"), "w") as f:
+                    f.write(json.dumps({"type": "custom-title", "customTitle": seat}, separators=(",", ":")) + "\n")
+                    f.write(json.dumps({"type": "assistant", "timestamp": now, "uuid": seat, "effort": "low", "message": {
+                        "id": seat, "model": "claude-opus-5-6", "usage": {"input_tokens": 9, "output_tokens": 1}}},
+                        separators=(",", ":")) + "\n")
+            out = subprocess.run(qc.sessions_reader_command(30, sys.executable), shell=True, stdout=subprocess.PIPE,
+                                 universal_newlines=True, env=dict(os.environ, HOME=home, USERPROFILE=home)).stdout
+            pools = {s["name"]: qc.session_pool(s) for s in qc.parse_sessions(out, "m")}
+            self.assertEqual(pools, {"one": "claude", "two": "claude_company"})
+            # Its tokens stay out of what the first account's week is measured by.
+            self.assertEqual([u["name"] for u in qc.parse_usage(out)], ["one"])
+        r = qc.usage_readings("Current week (all models): 3% used\n", "m", 1000, "claude_company")
+        self.assertEqual([(x["pool"], x["window"], x["remaining_pct"]) for x in r], [("claude_company", "weekly", 97.0)])
+
     def test_codex_usage_keeps_the_last_reading_when_it_fails(self):
         limits = {"rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": NOW + 86400}}}
 

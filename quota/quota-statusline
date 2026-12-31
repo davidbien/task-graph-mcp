@@ -16,7 +16,9 @@ import socket
 import sys
 import time
 
-QUOTA_NOW = os.environ.get("QUOTA_NOW_FILE") or os.path.expanduser("~/.claude/quota-now.json")
+FOLDER = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")     # one account's
+POOL = "claude_company" if os.path.basename(os.path.normpath(FOLDER)) == ".claude-company" else "claude"
+QUOTA_NOW = os.environ.get("QUOTA_NOW_FILE") or os.path.join(FOLDER, "quota-now.json")
 STATUS = os.path.expanduser(os.environ.get("QUOTA_STATUS_FILE") or os.path.join(
     os.environ.get("TASK_GRAPH_QUOTA_DIR") or "~/.local/share/quota-poller", "status.json"))
 
@@ -69,7 +71,7 @@ def main():
         parts.append("ctx %.0f%%" % float(ctx))
     try:
         with open(STATUS, encoding="utf-8") as f:
-            st = ((json.load(f).get("pools") or {}).get("claude") or {}).get("state")
+            st = ((json.load(f).get("pools") or {}).get(POOL) or {}).get("state")
         if st and st != "OK":
             parts.append("quota: " + st)
     except (OSError, ValueError, AttributeError):

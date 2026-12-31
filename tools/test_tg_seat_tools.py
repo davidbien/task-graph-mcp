@@ -133,6 +133,29 @@ def run_checks():
               and d["bind"].get("worktree") == "%s:%s" % (short, tree) and d["bind"].get("pool") == "claude",
               str(d))
 
+        p = run(START_SEAT, ["worker1-alpha", tree, "claude", "opus", "--account", "company", "--dry-run"], home, no_cfg)
+        check("start-seat --account company: its own folder and its own pool",
+              dry_run_lines(p).get("bind", {}).get("pool") == "claude_company"
+              and "CLAUDE_CONFIG_DIR=" + os.path.join(home, ".claude-company") in p.stdout, p.stdout + p.stderr)
+
+        # tg-claude-account: the second folder is as the first, and the sign-in in it is left alone
+        os.makedirs(os.path.join(home, ".claude"))
+        os.makedirs(os.path.join(home, ".claude-company"))
+        for path, text in ((".claude/CLAUDE.md", "read this"), (".claude/settings.json", '{"theme": "dark"}'),
+                           (".claude.json", '{"mcpServers": {"task-graph": {"url": "u"}}, "oauthAccount": "first"}'),
+                           (".claude-company/.claude.json", '{"oauthAccount": "second"}')):
+            with open(os.path.join(home, path), "w") as f:
+                f.write(text)
+        p = run(os.path.join(HERE, "tg-claude-account"), ["company"], home)
+        with open(os.path.join(home, ".claude-company", ".claude.json")) as f:
+            got = json.load(f)
+        check("tg-claude-account sets the folder up and keeps its sign-in",
+              p.returncode == 0 and got == {"oauthAccount": "second", "mcpServers": {"task-graph": {"url": "u"}}}
+              and os.path.isfile(os.path.join(home, ".claude-company", "CLAUDE.md")), str(got) + p.stderr)
+        shutil.rmtree(os.path.join(home, ".claude"))
+        shutil.rmtree(os.path.join(home, ".claude-company"))
+        os.unlink(os.path.join(home, ".claude.json"))
+
         # tg-start-seat: agy's /mcp panel, on a made-up screen: opened, read and always closed again
         for shown, want in (("MCP Servers\n>  \u2713 task-graph  Tools: ask, files, +61 more", True),
                             ("MCP Servers\n>  task-graph  initializing...", False)):

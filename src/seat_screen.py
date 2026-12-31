@@ -43,10 +43,11 @@ def answer():
         for r in rows:
             if len(r) == 3 and r[1] != "helper":
                 first.setdefault(r[0], r[2])
-        links, home = {}, os.path.expanduser("~/.claude/sessions")
-        for f in os.listdir(home) if os.path.isdir(home) else []:
+        # Claude Code keeps each account in a folder of its own.
+        links, homes = {}, [os.path.expanduser(h) for h in ("~/.claude/sessions", "~/.claude-company/sessions")]
+        for f in [os.path.join(h, f) for h in homes if os.path.isdir(h) for f in os.listdir(h)]:
             try:
-                d = json.load(open(os.path.join(home, f), encoding="utf-8"))
+                d = json.load(open(f, encoding="utf-8"))
                 v = (d["updatedAt"], d["bridgeSessionId"] or "")
                 links[d["name"]] = max(v, links.get(d["name"], v))
             except (OSError, ValueError, KeyError, TypeError):

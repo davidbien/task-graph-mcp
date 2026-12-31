@@ -490,11 +490,14 @@ fn read_claude_sessions() -> HashMap<String, String> {
     let Some(home) = std::env::var_os("HOME") else {
         return links;
     };
-    let dir = std::path::Path::new(&home).join(".claude").join("sessions");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return links;
-    };
-    for e in entries.flatten() {
+    // Claude Code keeps each account in a folder of its own.
+    let entries = [".claude", ".claude-company"]
+        .iter()
+        .filter_map(|d| {
+            std::fs::read_dir(std::path::Path::new(&home).join(d).join("sessions")).ok()
+        })
+        .flat_map(|entries| entries.flatten());
+    for e in entries {
         let Ok(text) = std::fs::read_to_string(e.path()) else {
             continue;
         };

@@ -47,17 +47,18 @@ def session_name(status, session_id):
 def note(status, local, now, policy, me=None):
     """( key, text ) of what to say, or ( None, None ) to stay silent. me: this session's name, for the directives
     given to it by name ( a pool at its reserve for coordinators stands its workers down one by one )."""
-    pool = ((status or {}).get("pools") or {}).get("claude")
+    mine_is = qc.claude_pool()
+    pool = ((status or {}).get("pools") or {}).get(mine_is)
     # This machine's reading, when newer than the coordinator's, is judged here: it may be minutes fresher.
-    local_r = {r["window"]: r for r in qc.claude_readings(local, qc.short_host())} if local else {}
+    local_r = {r["window"]: r for r in qc.claude_readings(local, qc.short_host(), mine_is)} if local else {}
     coord_at = (status or {}).get("updated_at_s") or 0
     if local_r and (not pool or max(r["observed_at"] or 0 for r in local_r.values()) > coord_at):
-        mine = qc.judge_pool("claude", local_r, [], None, now,
-                             qc.pool_policy(policy, (status or {}).get("settings"), "claude"))
+        mine = qc.judge_pool(mine_is, local_r, [], None, now,
+                             qc.pool_policy(policy, (status or {}).get("settings"), mine_is))
         if not pool or (qc.SEVERITY[mine["state"]] > qc.SEVERITY.get(pool["state"], 0) and not pool.get("forced")):
             pool = dict(mine, source="this machine's reading")
     dirs = [d for d in (status or {}).get("directives") or []
-            if d.get("pool") == "claude" and d.get("target") in ("*", qc.short_host()) + ((me,) if me else ())]
+            if d.get("pool") == mine_is and d.get("target") in ("*", qc.short_host()) + ((me,) if me else ())]
     state = pool["state"] if pool else "UNKNOWN"
     mine = [d for d in dirs if me and d.get("target") == me and d["action"] in ("WIND_DOWN", "STAND_DOWN")]
     if mine and qc.SEVERITY.get(mine[0]["action"], 0) > qc.SEVERITY.get(state, 0):

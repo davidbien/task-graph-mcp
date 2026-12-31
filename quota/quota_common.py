@@ -13,7 +13,9 @@ import socket
 import time
 
 # Claude ( Claude Code ), OpenAI ( Codex CLI, David 2026-12-24 ) and Gemini ( Antigravity, whose one account has two pools ).
-POOLS = ("claude", "codex", "antigravity_claude_gpt", "antigravity_gemini")
+POOLS = ("claude", "claude_company", "codex", "antigravity_claude_gpt", "antigravity_gemini")
+# Claude Code keeps each account in a folder of its own ( $CLAUDE_CONFIG_DIR ): each is a pool ( David, 2026-12-31 ).
+CLAUDE_FOLDERS = {"claude": ".claude", "claude_company": ".claude-company"}
 WINDOWS = ("five_hour", "weekly")
 # A pool's weekly limit of one model ( `weekly_fable` ): shown, never judged - it stops that model, not the pool.
 MODEL_WEEK = "weekly_"
@@ -75,8 +77,15 @@ def status_path(sdir=None):
 
 
 def quota_now_path():
-    """Where the status line writes this machine's Claude reading."""
-    return os.environ.get("QUOTA_NOW_FILE") or os.path.expanduser(os.path.join("~", ".claude", "quota-now.json"))
+    """Where the status line writes this machine's reading of the account this session runs on."""
+    return os.environ.get("QUOTA_NOW_FILE") or os.path.join(
+        os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser(os.path.join("~", ".claude")), "quota-now.json")
+
+
+def claude_pool():
+    """The pool of the account this session runs on, by its $CLAUDE_CONFIG_DIR."""
+    folder = os.path.basename(os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or ".claude"))
+    return next((p for p, f in CLAUDE_FOLDERS.items() if f == folder), "claude")
 
 
 def effective_policy(cfg):
@@ -233,8 +242,8 @@ def reading(pool, window, remaining_pct, resets_at, observed_at, host, source):
             "resets_at": resets_at, "observed_at": observed_at, "host": host, "source": source}
 
 
-def claude_readings(quota_now, host):
-    """Readings of the Claude pool from a quota-now.json record ( written by quota-statusline )."""
+def claude_readings(quota_now, host, pool="claude"):
+    """Readings of a Claude pool from a quota-now.json record ( written by quota-statusline )."""
     out = []
     if not isinstance(quota_now, dict):
         return out
@@ -243,7 +252,7 @@ def claude_readings(quota_now, host):
     for key, window in (("five_hour", "five_hour"), ("seven_day", "weekly")):
         w = rl.get(key)
         if isinstance(w, dict) and w.get("used_percentage") is not None:
-            out.append(reading("claude", window, 100.0 - float(w["used_percentage"]),
+            out.append(reading(pool, window, 100.0 - float(w["used_percentage"]),
                                parse_time(w.get("resets_at")), at, quota_now.get("host") or host, "statusline"))
     return out
 
@@ -280,8 +289,8 @@ def usage_reset(text, now):
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
 
-def usage_readings(text, host, now):
-    """Readings of the Claude pool from the text of Claude Code's `/usage`. A week of one model ( "Current week
+def usage_readings(text, host, now, pool="claude"):
+    """Readings of a Claude pool from the text of Claude Code's `/usage`. A week of one model ( "Current week
     (Fable)" ) is the window `weekly_fable`: Claude Code gives it nowhere else, its status line not either."""
     out = []
     for kind, scope, used, resets in USAGE_LINE.findall(text or ""):
@@ -291,7 +300,7 @@ def usage_readings(text, host, now):
             window = "weekly"
         else:
             window = MODEL_WEEK + re.sub(r"[^a-z0-9]+", "_", scope.lower()).strip("_")
-        out.append(reading("claude", window, 100.0 - float(used), usage_reset(resets, now), now, host, "usage"))
+        out.append(reading(pool, window, 100.0 - float(used), usage_reset(resets, now), now, host, "usage"))
     return out
 
 
@@ -685,7 +694,7 @@ PROBE_DIR_NAME = "quota-poller-claude-probe"
 
 SESSIONS_READER = r'''
 import calendar, glob, json, os, re, time
-root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+roots = {p: os.path.join(os.path.expanduser("~"), d, "projects") for p, d in FOLDERS.items()}
 now = time.time()
 USE_MINUTES = 120
 since = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(now - USE_MINUTES * 60))
@@ -728,18 +737,20 @@ def spent(f, boundaries):
     return [[a, b, round(n / 1e6, 4)] for (a, b), n in sorted(out.items())]
 pats = {k: re.compile(p) for k, p in (("model", r'"model":"(claude-[^"]+)"'), ("effort", r'"effort":"([a-z]+)"'),
         ("title", r'"customTitle":"([^"]+)"'), ("agent", r'"agentName":"([^"]+)"'), ("cwd", r'"cwd":"([^"]+)"'))}
-try:
-    conf = json.load(open(os.path.join(os.path.dirname(root), "settings.json"), encoding="utf-8"))
-except Exception:
-    conf = {}
-def window(model, name):  # what its seat was started with ( tg-start-seat ), else its machine is set to; None: Claude Code's own
+confs = {}
+for pool, root in roots.items():
+    try:
+        confs[pool] = json.load(open(os.path.join(os.path.dirname(root), "settings.json"), encoding="utf-8"))
+    except Exception:
+        confs[pool] = {}
+def window(model, name, conf):  # what its seat was started with ( tg-start-seat ), else its machine is set to; None: Claude Code's own
     try:
         return int(open(os.path.join(os.path.expanduser("~"), ".cache", "task-graph-mcp", "context-" + name)).read())
     except (OSError, ValueError):
         pass
     n = ((conf.get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow") or conf.get("autoCompactWindow")
     return n if isinstance(n, int) else None
-for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
+for pool, f in [(p, f) for p, r in roots.items() for f in glob.glob(os.path.join(r, "*", "*.jsonl"))]:
     if "quota-poller-claude-probe" in f:
         continue
     try:
@@ -780,13 +791,13 @@ for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
     use = spent(f, cuts)
     for t, m in cuts.items():
         compacted("claude", name, os.path.basename(f)[:8], t, t, m.get("preTokens"), m.get("postTokens"), m.get("trigger"))
-    if use:
+    if use and pool == "claude":  # what a token costs is worked out from the first account's week alone
         print("U " + json.dumps({"session": os.path.basename(f)[:8], "name": name, "use": use}))
     if now - mt > MINUTES * 60:
         continue
-    print("S " + json.dumps({"tool": "claude", "name": name, "model": got["model"], "effort": got["effort"],
+    print("S " + json.dumps({"tool": "claude", "pool": pool, "name": name, "model": got["model"], "effort": got["effort"],
                              "last_s": int(mt), "cwd": got["cwd"], "id": os.path.basename(f)[:8], "context": ctx,
-                             "context_limit": window(got["model"], name)}))
+                             "context_limit": window(got["model"], name, confs[pool])}))
 
 # Antigravity ( agy, the IDE ): ~/.gemini/antigravity*/conversation_summaries.db names each conversation ( title ),
 #  and its conversations/<id>.db holds a protobuf per generation, in gen_metadata: field 3.28 is the model with its
@@ -937,7 +948,7 @@ def sessions_reader_command(minutes, python):
     """A shell command that runs SESSIONS_READER with `python`: base64, so no quoting survives to bite, and zlib, so
     the Windows probe ( sent whole as one encoded command line ) stays under cmd's 8,191 characters."""
     import zlib
-    code = "MINUTES = %d\n%s" % (int(minutes), SESSIONS_READER)
+    code = "MINUTES = %d\nFOLDERS = %r\n%s" % (int(minutes), CLAUDE_FOLDERS, SESSIONS_READER)
     enc = base64.b64encode(zlib.compress(code.encode("utf-8"), 9)).decode("ascii")
     return "%s -c \"import base64, zlib; exec(zlib.decompress(base64.b64decode('%s')))\"" % (python, enc)
 
@@ -1110,9 +1121,11 @@ def effort_mismatch(running, wanted):
 
 
 def session_pool(session):
-    """The pool a session draws on: Claude Code's is claude, Codex's codex; Antigravity's by its model."""
-    if session.get("tool") in ("claude", "codex"):
-        return session["tool"]
+    """The pool a session draws on: Claude Code's by its account, Codex's codex; Antigravity's by its model."""
+    if session.get("tool") == "claude":
+        return session["pool"] if session.get("pool") in CLAUDE_FOLDERS else "claude"
+    if session.get("tool") == "codex":
+        return "codex"
     m = (session.get("model") or "").lower()
     if session.get("tool") == "agy":
         return "antigravity_gemini" if "gemini" in m else "antigravity_claude_gpt"

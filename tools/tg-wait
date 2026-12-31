@@ -53,7 +53,9 @@ MIN_BACKOFF_S = 2.0
 MAX_BACKOFF_S = 15.0
 
 ENV_FILE = "~/.config/task-graph-mcp.env"
-CLAUDE_CONFIG = "~/.claude.json"
+# Claude Code keeps an account other than the first in a folder of its own, and all of its files in there.
+CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+CLAUDE_CONFIG = os.path.join(CLAUDE_HOME, ".claude.json") if os.environ.get("CLAUDE_CONFIG_DIR") else "~/.claude.json"
 GEMINI_CONFIGS = (
     "~/.gemini/config/mcp_config.json",
     "~/.gemini/antigravity/mcp_config.json",
@@ -289,7 +291,7 @@ def context_size(name, model):
     except (OSError, ValueError):
         pass
     try:
-        with open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8") as f:
+        with open(os.path.join(os.path.expanduser(CLAUDE_HOME), "settings.json"), encoding="utf-8") as f:
             conf = json.load(f)
         n = ((conf.get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow") or conf.get("autoCompactWindow")
         if isinstance(n, int) and n > 0:
@@ -303,7 +305,7 @@ def context_line():
     """How full the context of the Claude Code session which runs this wait is, for the session itself: its model is shown it
     nowhere else ( David, 2026-12-29 ). None for any other client, or when it cannot be told. Never costs an event."""
     try:
-        home = os.path.expanduser("~/.claude")
+        home = os.path.expanduser(CLAUDE_HOME)
         # By the session's process, not its id in the environment: a wait outlives a /clear, which changes the id.
         with open(os.path.join(home, "sessions", "%d.json" % int(os.environ["CLAUDE_PID"])), encoding="utf-8") as f:
             s = json.load(f)

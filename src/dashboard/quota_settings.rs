@@ -8,8 +8,9 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// `qc.POOLS`.
-pub const POOLS: [&str; 4] = [
+pub const POOLS: [&str; 5] = [
     "claude",
+    "claude_company",
     "codex",
     "antigravity_claude_gpt",
     "antigravity_gemini",

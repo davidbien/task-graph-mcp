@@ -9,7 +9,7 @@ after a real start failed ( exit 2 ), it prints what would run.
 
 Usage:
     tg-start-seat <seat> <tree> <client> <model> [--effort E] [--project P] [--machine M] [--host H]
-                  [--start-sentence S] [--resume] [--context N]
+                  [--start-sentence S] [--resume] [--context N] [--account company]
 
     <client>  claude ( Claude Code ), agy ( Antigravity CLI, Gemini ) or codex ( Codex CLI, OpenAI )
     <model>   claude: its model name ( opus, sonnet ... ). agy: one whole id from `agy models`, whose last word is
@@ -20,6 +20,10 @@ Usage:
 
     --context  how large the seat's context may grow before it compacts, e.g. 500K ( default: the
               client's own, and for claude what its machine is set to ).
+
+    --account  claude only: the subscription the seat runs on. Left out: the first, in ~/.claude. company: the one in
+              ~/.claude-company, whose quota is a pool of its own, claude_company. Each machine is signed in to it
+              once, by hand, after tg-claude-account has made the folder there.
 
 What it does, in order:
   1. bind_worktree in task-graph: the seat is registered, bound to <machine>:<tree>, with its pool, model and effort.
@@ -120,6 +124,7 @@ def check_codex_model(model, effort):
 CODEX_TRUST = "Trust and continue"
 CHAT = None                                     # --chat: an existing Codex chat to open in place of a new one
 CONTEXT = None                                  # --context, in tokens
+ACCOUNT = None                                  # --account: None, the first, or a name: ~/.claude-<name>
 PERMISSION = None                               # --permission-mode, claude only; None: no permission prompts
 
 
@@ -358,10 +363,29 @@ def note_context(seat, home):
         os.remove(path)
 
 
+def claude_home():
+    return os.path.expanduser("~/.claude" + ("-" + ACCOUNT if ACCOUNT else ""))
+
+
+def check_account(exe):
+    """Before anything is bound or started: the account's folder is made, and signed in."""
+    if not os.path.isfile(os.path.join(claude_home(), "CLAUDE.md")):
+        raise SystemExit("tg-start-seat: %s is not set up: run tg-claude-account %s on this machine" % (claude_home(), ACCOUNT))
+    r = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, env=dict(os.environ, CLAUDE_CONFIG_DIR=claude_home()))
+    try:
+        signed_in = json.loads(r.stdout).get("loggedIn")
+    except ValueError:
+        signed_in = None
+    if not signed_in:
+        raise SystemExit("tg-start-seat: this machine is not signed in to the %s account. David runs, in a terminal on its "
+                         "own screen: CLAUDE_CONFIG_DIR=%s claude auth login" % (ACCOUNT, claude_home()))
+
+
 def client_command(client, seat, model, effort):
     if client == "claude":
         exe = find_client("claude")
-        return [exe, "-n", seat, "--model", model, "--effort", effort, *claude_context(), *claude_permissions()]
+        account = ["env", "CLAUDE_CONFIG_DIR=" + claude_home()] if ACCOUNT else []
+        return [*account, exe, "-n", seat, "--model", model, "--effort", effort, *claude_context(), *claude_permissions()]
     if client == "agy":
         exe = find_client("agy")
         return [exe, "--model", model, "--dangerously-skip-permissions",
@@ -513,7 +537,7 @@ def process_runs(pid):
 
 
 def claude_session_link(seat):
-    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+    for f in glob.glob(os.path.join(claude_home(), "sessions", "*.json")):
         try:
             d = json.load(open(f))
         except (OSError, ValueError):
@@ -801,9 +825,13 @@ def main():
                                    "is typed")
     ap.add_argument("--context", help="how large its context may grow before it compacts, e.g. 500K")
     ap.add_argument("--permission-mode", choices=["auto"], help="claude: auto, as a VS Code chat runs; left out: no permission prompts")
+    ap.add_argument("--account", choices=["company"], help="claude: the subscription it runs on ( left out: the first )")
     ap.add_argument("--no-start", action="store_true", help="turn Remote Control on but type no start sentence ( a test )")
     a = ap.parse_args()
-    global HOST, CHAT, CONTEXT, PERMISSION
+    global HOST, CHAT, CONTEXT, PERMISSION, ACCOUNT
+    if a.account and (a.client != "claude" or a.host):
+        ap.error("--account is for a claude seat, and not yet on a --host")
+    ACCOUNT = a.account
     if a.permission_mode and a.client != "claude":
         ap.error("--permission-mode is for a claude seat")
     PERMISSION = a.permission_mode
@@ -869,7 +897,7 @@ def main():
         start_sentence = render_start_sentence(template, a.seat, os.path.expanduser("~"), os.sep)
     project = a.project or project_of(a.seat)
     bind = {"worker_id": a.seat, "worktree": "%s:%s" % (a.machine, tree), "machine": a.machine, "path": tree,
-            "project": project, "pool": POOLS[a.client], "model_kind": a.model, "effort": a.effort}
+            "project": project, "pool": POOLS[a.client] + ("_" + ACCOUNT if ACCOUNT else ""), "model_kind": a.model, "effort": a.effort}
     if a.dry_run:
         print("bind_worktree", json.dumps(bind))
         print("tmux new-session -d -s %s -c %s %s" % (a.seat, tree, " ".join(cmd)))
@@ -884,6 +912,8 @@ def main():
 
     if not HOST and not a.resume:
         check_client(cmd)
+        if ACCOUNT:
+            check_account(find_client("claude"))
     mcp = None
     if not a.no_bind:
         mcp = Mcp()

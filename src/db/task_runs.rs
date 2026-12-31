@@ -157,6 +157,8 @@ fn refilled(r: &[(i64, f64)]) -> bool {
 pub fn seen_sessions(last: &serde_json::Value) -> Vec<SeenSession> {
     let of = |s: &serde_json::Value| {
         let pool = match s["tool"].as_str()? {
+            // A second account's week is its own; what a task took of it is told by its readings alone.
+            "claude" if s["pool"] == "claude_company" => "claude_company",
             "claude" if s["model"].as_str().is_some_and(|m| m.contains("fable")) => FABLE_POOL,
             "claude" => "claude",
             "codex" => "codex",

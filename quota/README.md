@@ -14,6 +14,7 @@ It supports three vendors: Claude ( Claude Code ), OpenAI ( Codex CLI ) and Gemi
 |---|---|---|
 | `claude` | Claude Code, on every machine of the account | the rate limits Claude Code gives its status line ( `quota-statusline` keeps them in `~/.claude/quota-now.json` ) |
 | `codex` | Codex CLI, on every machine of the account | Codex's own server on the poller's machine ( `codex app-server`, `account/rateLimits/read` ); no tokens |
+| `claude_company` | a second Claude account, whose Claude Code folder is `~/.claude-company` ( `tools/tg-claude-account` ) | its own `/usage`, and its status line's `~/.claude-company/quota-now.json` |
 | `antigravity_claude_gpt` | Antigravity's "Claude and GPT models" | `agy usage --json` |
 | `antigravity_gemini` | Antigravity's "Gemini Models" ( the same account, a pool of its own ) | `agy usage --json` |
 

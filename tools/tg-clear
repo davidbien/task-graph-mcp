@@ -66,7 +66,7 @@ def log(seat, text):
 def session(pid):
     """What Claude Code says of its running session: name, sessionId, status, cwd. {} when there is none."""
     try:
-        with open(os.path.expanduser("~/.claude/sessions/%d.json" % pid), encoding="utf-8") as f:
+        with open(os.path.join(os.path.expanduser(tw.CLAUDE_HOME), "sessions", "%d.json" % pid), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
@@ -78,7 +78,7 @@ def utc_ms():
 
 
 def transcript(session_id):
-    base = os.path.expanduser("~/.claude/projects")
+    base = os.path.join(os.path.expanduser(tw.CLAUDE_HOME), "projects")
     try:
         for d in os.listdir(base):
             path = os.path.join(base, d, session_id + ".jsonl")
@@ -376,7 +376,9 @@ def main():
         mode = option_of(now, "--permission-mode")          # as it was started: a restart never widens it
         if not model:
             return refuse("Say --model: this session was started without one.")
+        account = os.path.basename(os.path.normpath(tw.CLAUDE_HOME)).partition(".claude-")[2]
         r["start"] = [seat, s["cwd"], "claude", model, *(["--effort", effort] if effort else []),
+                      *(["--account", account] if account else []),
                       *(["--context", context] if context else []),
                       *(["--permission-mode", mode] if mode else []), *(["--no-bind"] if a.no_bind else [])]
         dry = subprocess.run([sys.executable, os.path.join(HERE, "tg-start-seat"), *r["start"], "--dry-run"], env=clean_env(),

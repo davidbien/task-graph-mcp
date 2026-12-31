@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""tg-claude-account: make this machine's folder for a second Claude account, set up as the first one's is.
+
+Usage:  tg-claude-account company
+
+Claude Code keeps an account in a folder of its own, named by $CLAUDE_CONFIG_DIR: here ~/.claude-<name>. This writes into it, from ~/.claude and ~/.claude.json: CLAUDE.md, settings.json ( its hooks and status
+line are the same files ), and in .claude.json task-graph's server and that the first-run screens were seen. Run it again after a change of those: it
+writes them anew and touches nothing else there, the sign-in least of all. Mac and Linux.
+
+Signing in is a person's, once on each machine, in a terminal on its own screen ( a Mac keeps the sign-in in its keychain,
+which is locked over ssh ), in a private browser window:   CLAUDE_CONFIG_DIR=$HOME/.claude-company claude auth login
+"""
+import json
+import os
+import sys
+
+COPIED = ("mcpServers", "hasCompletedOnboarding", "lastOnboardingVersion", "theme")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def write(path, text):
+    tmp = path + ".tg-new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def main():
+    if sys.argv[1:] != ["company"]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    home = os.path.expanduser("~")
+    first, folder = os.path.join(home, ".claude"), os.path.join(home, ".claude-" + sys.argv[1])
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with open(os.path.join(first, "CLAUDE.md"), encoding="utf-8") as f:
+        write(os.path.join(folder, "CLAUDE.md"), f.read())
+    write(os.path.join(folder, "settings.json"), json.dumps(read(os.path.join(first, "settings.json")), indent=2) + "\n")
+    old, path = read(os.path.join(home, ".claude.json")), os.path.join(folder, ".claude.json")
+    new = read(path)
+    new.update({k: old[k] for k in COPIED if k in old})
+    write(path, json.dumps(new, indent=2) + "\n")
+    print("%s is set up; task-graph's server: %s" % (folder, "yes" if "task-graph" in (new.get("mcpServers") or {}) else "MISSING in ~/.claude.json"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
