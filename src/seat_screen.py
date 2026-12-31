@@ -44,15 +44,17 @@ def answer():
             if len(r) == 3 and r[1] != "helper":
                 first.setdefault(r[0], r[2])
         # Claude Code keeps each account in a folder of its own.
-        links, homes = {}, [os.path.expanduser(h) for h in ("~/.claude/sessions", "~/.claude-company/sessions")]
+        links, company, homes = {}, [], [os.path.expanduser(h) for h in ("~/.claude/sessions", "~/.claude-company/sessions")]
         for f in [os.path.join(h, f) for h in homes if os.path.isdir(h) for f in os.listdir(h)]:
             try:
                 d = json.load(open(f, encoding="utf-8"))
                 v = (d["updatedAt"], d["bridgeSessionId"] or "")
                 links[d["name"]] = max(v, links.get(d["name"], v))
+                if ".claude-company" in f:
+                    company.append(v[1])
             except (OSError, ValueError, KeyError, TypeError):
                 pass
-        return {"agy": agy(), "links": {n: v[1] for n, v in links.items()}, "screens": {s: tmux("capture-pane", "-p", "-J", "-t", p) or "" for s, p in first.items()}}
+        return {"agy": agy(), "links": {n: v[1] for n, v in links.items()}, "company": company, "screens": {s: tmux("capture-pane", "-p", "-J", "-t", p) or "" for s, p in first.items()}}
     rows = [r for r in rows if len(r) == 3 and r[0] == Q["seat"]]
     panes = [r[2] for r in rows if r[1] != "helper"]
     if not panes:

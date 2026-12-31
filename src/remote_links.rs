@@ -226,17 +226,49 @@ pub fn remote_seat(host: &str, seat: &str, op: &SeatOp) -> Option<serde_json::Va
 pub struct Look {
     pub prompts: HashMap<String, String>,
     pub claude_links: HashMap<String, String>,
-    /// The ids of agy's Remote Control links which Google refuses now.
-    pub refused: HashSet<String>,
+    pub seen: Seen,
 }
 
-/// Each machine's `Look::refused`, as last seen.
-static REFUSED: Mutex<BTreeMap<String, HashSet<String>>> = Mutex::new(BTreeMap::new());
+/// What a look tells of the seats' links, kept until the next one at that machine.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// The ids of agy's Remote Control links which Google refuses now.
+    pub refused: HashSet<String>,
+    /// The links of the Claude sessions on the company's account: they open only where the app is signed in to it.
+    pub company: HashSet<String>,
+    /// The tmux sessions with a client's pane: what our own page can show.
+    pub panes: HashSet<String>,
+}
 
-/// Keep what a look at `machine` said of agy's links.
-pub fn note_refused(machine: &str, refused: HashSet<String>) {
-    if let Ok(mut all) = REFUSED.lock() {
-        all.insert(machine.to_string(), refused);
+static SEEN: Mutex<BTreeMap<String, Seen>> = Mutex::new(BTreeMap::new());
+
+/// Keep what a look at `machine` said.
+pub fn note_seen(machine: &str, seen: Seen) {
+    if let Ok(mut all) = SEEN.lock() {
+        all.insert(machine.to_string(), seen);
+    }
+}
+
+fn any_seen(test: impl Fn(&Seen) -> bool) -> bool {
+    SEEN.lock().is_ok_and(|all| all.values().any(test))
+}
+
+/// Whether our own page, `/seat/<id>`, can show this seat: a session in VS Code has no terminal to show.
+pub fn has_page(seat: &str) -> bool {
+    any_seen(|s| s.panes.contains(seat))
+}
+
+/// The app a seat's own link opens in, with the account it must be signed in to: an app shows only its own account's
+/// sessions, and the owner keeps a device for each ( David, 2026-12-31 ).
+pub fn app_name(link: &str) -> &'static str {
+    if is_chat_link(link) {
+        "ChatGPT app"
+    } else if link.starts_with(PREFIXES[0]) {
+        "Gemini app"
+    } else if any_seen(|s| s.company.contains(link)) {
+        "company app"
+    } else {
+        "personal app"
     }
 }
 
@@ -247,9 +279,7 @@ pub fn link_refused(link: &str) -> bool {
         return false;
     };
     let id = rest.split(['?', '/', '#']).next().unwrap_or(rest);
-    REFUSED
-        .lock()
-        .is_ok_and(|all| all.values().any(|ids| ids.contains(id)))
+    any_seen(|s| s.refused.contains(id))
 }
 
 fn refused_from(v: &serde_json::Value) -> HashSet<String> {
@@ -276,8 +306,23 @@ pub fn local_look() -> Look {
     Look {
         prompts: local_prompts(),
         claude_links: read_claude_sessions(),
-        refused: local_refused(),
+        seen: Seen {
+            refused: local_refused(),
+            company: read_claude_folder(COMPANY_FOLDER).into_values().collect(),
+            panes: local_panes(),
+        },
     }
+}
+
+fn local_panes() -> HashSet<String> {
+    let fmt = "#{session_name}\t#{window_name}";
+    tmux(&["list-panes", "-a", "-F", fmt])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(_, window)| *window != "helper")
+        .map(|(session, _)| session.to_string())
+        .collect()
 }
 
 /// Another machine's; None when it did not answer.
@@ -287,10 +332,10 @@ pub fn remote_look(host: &str) -> Option<Look> {
 
 fn look_from(v: &serde_json::Value) -> Option<Look> {
     let links = v.get("links").and_then(|l| l.as_object());
+    let screens = v.get("screens")?.as_object()?;
+    let company = v.get("company").and_then(|c| c.as_array());
     Some(Look {
-        prompts: v
-            .get("screens")?
-            .as_object()?
+        prompts: screens
             .iter()
             .filter_map(|(seat, text)| Some((seat.clone(), find_prompt(text.as_str()?)?)))
             .collect(),
@@ -303,7 +348,15 @@ fn look_from(v: &serde_json::Value) -> Option<Look> {
             })
             .filter(|(_, l)| crate::tools::agents::valid_remote_url(l))
             .collect(),
-        refused: refused_from(v),
+        seen: Seen {
+            refused: refused_from(v),
+            company: company
+                .into_iter()
+                .flatten()
+                .filter_map(|id| Some(format!("https://claude.ai/code/{}", id.as_str()?)))
+                .collect(),
+            panes: screens.keys().cloned().collect(),
+        },
     })
 }
 
@@ -483,21 +536,24 @@ fn process_runs(pid: u64) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Claude Code sessions on this machine with Remote Control on: session name -> its link. Only a live process's
-/// file counts.
+/// Claude Code keeps each account in a folder of its own: this is the company's.
+const COMPANY_FOLDER: &str = ".claude-company";
+
+/// Claude Code sessions on this machine with Remote Control on, of every account: session name -> its link.
 fn read_claude_sessions() -> HashMap<String, String> {
+    let mut links = read_claude_folder(".claude");
+    links.extend(read_claude_folder(COMPANY_FOLDER));
+    links
+}
+
+/// Those of one account's folder. Only a live process's file counts.
+fn read_claude_folder(folder: &str) -> HashMap<String, String> {
     let mut links = HashMap::new();
     let Some(home) = std::env::var_os("HOME") else {
         return links;
     };
-    // Claude Code keeps each account in a folder of its own.
-    let entries = [".claude", ".claude-company"]
-        .iter()
-        .filter_map(|d| {
-            std::fs::read_dir(std::path::Path::new(&home).join(d).join("sessions")).ok()
-        })
-        .flat_map(|entries| entries.flatten());
-    for e in entries {
+    let sessions = std::path::Path::new(&home).join(folder).join("sessions");
+    for e in std::fs::read_dir(sessions).into_iter().flatten().flatten() {
         let Ok(text) = std::fs::read_to_string(e.path()) else {
             continue;
         };
@@ -593,9 +649,9 @@ pub fn local_links(db: &crate::db::Database) -> std::collections::HashMap<String
     links
 }
 
-/// Every seat's link as the supervisor's phone can open it: the one it sent, else the one found for it; a Codex seat's page at
-/// TG_DASHBOARD_URL ( no such address: no link ), as its chat's link opens on a paired computer only, and so any seat's
-/// whose own link Google refuses now.
+/// Every seat's link as the supervisor's phone can open it: our page of it at TG_DASHBOARD_URL, which works whatever
+/// account the phone's app is signed in to; with no such address, or no terminal to show, the seat's own link. A Codex
+/// chat's link opens on a paired computer only: never that.
 pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     let base = std::env::var("TG_DASHBOARD_URL").ok();
     let mut links = local_links(db);
@@ -603,7 +659,7 @@ pub fn phone_links(db: &crate::db::Database) -> HashMap<String, String> {
     links
         .into_iter()
         .filter_map(|(seat, l)| {
-            let ours = (link_refused(&l) || is_chat_link(&l))
+            let ours = (link_refused(&l) || is_chat_link(&l) || has_page(&seat))
                 .then(|| absolute(&codex_link(&seat), base.as_deref()))
                 .flatten();
             let link = ours.or_else(|| {
@@ -827,7 +883,7 @@ mod tests {
     fn a_refused_link_is_known_until_the_next_look() {
         let v =
             serde_json::json!({ "screens": {}, "agy": { "t-down-v2": false, "t-up-v2": true } });
-        super::note_refused("t-box", super::look_from(&v).unwrap().refused);
+        super::note_seen("t-box", super::look_from(&v).unwrap().seen);
         let link = |id: &str| format!("https://antigravity.google.com/r/{id}");
         assert!(super::link_refused(&link("t-down-v2")));
         assert!(super::link_refused(&link("t-down-v2?p=c%2F1")));
@@ -835,8 +891,41 @@ mod tests {
         assert!(!super::link_refused(
             "https://claude.ai/code/session_t-down-v2"
         ));
-        super::note_refused("t-box", Default::default());
+        super::note_seen("t-box", Default::default());
         assert!(!super::link_refused(&link("t-down-v2")));
+    }
+
+    #[test]
+    fn a_companys_link_is_told_from_a_personal_one() {
+        let v = serde_json::json!({ "screens": { "t-co1": "" }, "company": ["session_tco1"],
+            "links": { "t-co1": "session_tco1", "t-co2": "session_tco2" } });
+        super::note_seen("t-co-box", super::look_from(&v).unwrap().seen);
+        let app = |id: &str| super::app_name(&format!("https://claude.ai/code/{id}"));
+        assert_eq!(app("session_tco1"), "company app");
+        assert_eq!(app("session_tco2"), "personal app");
+        assert!(super::has_page("t-co1") && !super::has_page("t-co2"));
+    }
+
+    /// The script itself, over the session files of two accounts.
+    #[test]
+    fn the_script_tells_the_companys_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        for (folder, n) in [(".claude", 1), (".claude-company", 2)] {
+            let dir = home.path().join(folder).join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = serde_json::json!({ "name": format!("s{n}"), "updatedAt": 1, "bridgeSessionId": format!("session_{n}") });
+            std::fs::write(dir.join("9.json"), s.to_string()).unwrap();
+        }
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-c", include_str!("seat_screen.py")])
+            .env("HOME", home.path())
+            .env("TMUX_TMPDIR", home.path());
+        let v = super::ask(cmd, &serde_json::json!({ "all": true })).unwrap();
+        assert_eq!(v["company"], serde_json::json!(["session_2"]));
+        assert_eq!(
+            v["links"],
+            serde_json::json!({ "s1": "session_1", "s2": "session_2" })
+        );
     }
 
     /// The script itself, over logs like agy's.

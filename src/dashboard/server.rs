@@ -198,44 +198,52 @@ fn format_worker_counts(members: &[&crate::db::dashboard::DashboardWorker]) -> S
     }
 }
 
-/// A seat's name, as a link to its Remote Control page when it gave one at connect. The link
-/// opens in a new tab and does not toggle a row it sits in.
+/// A seat's name, as a link to our own page of it, `/seat/<id>`, which shows its screen and types to it from any device;
+/// beside it a link which opens the seat in its app, named with the account the app must be signed in to ( David,
+/// 2026-12-31: a device for each account ). A click on either does not toggle the row it sits in.
 ///
-/// A Codex seat has no such page: its name opens ours, `/seat/<id>`, which shows its screen. So does an agy seat's while
-/// Google refuses its link, with a mark which says so. Once a Codex seat's helper has sent its chat's link, the name opens
-/// the chat in the ChatGPT app, and `screen` beside it our page: for a phone, or a computer not paired with the machine.
+/// A seat with no terminal to show ( a session in VS Code ) has only its app: its name opens that too. While Google
+/// refuses an agy seat's link, a mark stands in the app link's place.
 fn seat_name_html(id: &str, remote_url: Option<&str>) -> String {
-    if remote_url == Some(crate::remote_links::codex_link(id).as_str()) {
+    use crate::remote_links as rl;
+    let name = html_escape(id);
+    let page = rl::codex_link(id);
+    let ours = format!(
+        r#"<a class="remote-link" href="{}" target="_blank" title="Its screen: {name}" onclick="event.stopPropagation()">{name}</a>"#,
+        html_escape(&page)
+    );
+    if remote_url == Some(page.as_str()) {
+        return ours;
+    }
+    if remote_url.is_some_and(rl::link_refused) {
         return format!(
-            r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a>"#,
-            html_escape(&crate::remote_links::codex_link(id)),
-            html_escape(id)
+            r#"{ours} <span class="our-page" title="Google refuses this seat's own link now: too many are open at once. Its name opens its screen on our page until the link works again.">our page</span>"#
         );
     }
-    if let Some(u) = remote_url.filter(|u| crate::remote_links::is_chat_link(u)) {
-        return format!(
-            r#"<a class="remote-link" href="{0}" title="Its chat in the ChatGPT app: {1}" onclick="event.stopPropagation()">{1}</a> <a class="remote-link seat-screen" href="{2}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">screen</a>"#,
-            html_escape(u),
-            html_escape(id),
-            html_escape(&crate::remote_links::codex_link(id))
-        );
-    }
-    if remote_url.is_some_and(crate::remote_links::link_refused) {
-        return format!(
-            r#"<a class="remote-link" href="{0}" target="_blank" title="Its screen: {1}" onclick="event.stopPropagation()">{1}</a> <span class="our-page" title="Google refuses this seat's own link now: too many are open at once. Its name opens its screen on our page until the link works again.">our page</span>"#,
-            html_escape(&crate::remote_links::codex_link(id)),
-            html_escape(id)
-        );
-    }
-    match remote_url.filter(|u| crate::tools::agents::valid_remote_url(u)) {
-        Some(u) => format!(
-            r#"<a class="remote-link" href="{}" target="_blank" rel="noopener noreferrer" title="Remote Control: {}" onclick="event.stopPropagation()">{}</a>"#,
-            html_escape(u),
-            html_escape(id),
-            html_escape(id)
-        ),
-        None => html_escape(id),
-    }
+    let has_page = rl::has_page(id);
+    let Some(u) = remote_url.filter(|u| crate::tools::agents::valid_remote_url(u)) else {
+        return if has_page { ours } else { name };
+    };
+    let chat = rl::is_chat_link(u);
+    // A codex:// link opened in a new tab leaves an empty one behind.
+    let tab = if chat {
+        ""
+    } else {
+        r#" target="_blank" rel="noopener noreferrer""#
+    };
+    let app = rl::app_name(u);
+    let link = |class: &str, text: &str| {
+        format!(
+            r#"<a class="{class}" href="{}"{tab} title="Open in the {app}: {name}" onclick="event.stopPropagation()">{text}</a>"#,
+            html_escape(u)
+        )
+    };
+    let first = if chat || has_page {
+        ours
+    } else {
+        link("remote-link", &name)
+    };
+    format!("{first} {}", link("remote-link seat-screen", app))
 }
 
 /// The mark of a seat whose client shows a question nobody has answered ( task-SEAT-QUESTION-1 ): its name links to
@@ -3898,10 +3906,49 @@ mod tests {
     }
 
     #[test]
+    fn a_seats_name_opens_our_page_and_a_link_beside_it_the_app() {
+        let link = |n: u8| format!("https://claude.ai/code/session_t{n}");
+        crate::remote_links::note_seen(
+            "t-apps",
+            crate::remote_links::Seen {
+                company: [link(1)].into(),
+                panes: ["t-app1".to_string(), "t-app2".to_string()].into(),
+                ..Default::default()
+            },
+        );
+        for (n, app) in [(1, "company app"), (2, "personal app")] {
+            let html = seat_name_html(&format!("t-app{n}"), Some(&link(n)));
+            let page = format!(r#"href="/seat/t-app{n}""#);
+            assert!(
+                html.starts_with("<a") && html.find(&page) < html.find(&link(n)),
+                "{html}"
+            );
+            assert!(
+                html.contains(&page) && html.ends_with(&format!(">{app}</a>")),
+                "{html}"
+            );
+        }
+        assert!(seat_name_html("t-app2", None).contains(r#"href="/seat/t-app2""#));
+        // In VS Code: no terminal, so no page of ours.
+        let html = seat_name_html("t-app3", Some(&link(3)));
+        assert!(
+            !html.contains("/seat/") && html.ends_with(">personal app</a>"),
+            "{html}"
+        );
+        assert_eq!(seat_name_html("t-app3", None), "t-app3");
+    }
+
+    #[test]
     fn a_refused_link_gives_way_to_our_page() {
         let link = "https://antigravity.google.com/r/t-name-v2";
         assert!(seat_name_html("neon1-x", Some(link)).contains(link));
-        crate::remote_links::note_refused("t-name", ["t-name-v2".to_string()].into());
+        crate::remote_links::note_seen(
+            "t-name",
+            crate::remote_links::Seen {
+                refused: ["t-name-v2".to_string()].into(),
+                ..Default::default()
+            },
+        );
         let html = seat_name_html("neon1-x", Some(link));
         assert!(
             html.contains(r#"href="/seat/neon1-x""#) && html.contains("our-page"),

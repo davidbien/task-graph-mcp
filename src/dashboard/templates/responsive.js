@@ -25,7 +25,7 @@
             });
         });
     }
-    // A Codex seat's name opens its chat in the ChatGPT app. The Mac's app takes codex://threads/...; the iPhone's and the
+    // A Codex seat's `ChatGPT app` link opens its chat there. The Mac's app takes codex://threads/...; the iPhone's and the
     // iPad's take the https link which OpenAI's site declares for them. ( An iPad calls itself a Macintosh. )
     const phoneApp = /iPhone|iPad/.test(navigator.userAgent)
         || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);

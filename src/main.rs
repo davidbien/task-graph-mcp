@@ -2107,12 +2107,16 @@ fn watch_questions(
                 let Some(rl::Look {
                     prompts,
                     claude_links,
-                    refused,
+                    seen: mut links_seen,
                 }) = read()
                 else {
                     return Default::default();
                 };
-                rl::note_refused(&machine, refused);
+                // Our page shows registered seats only.
+                links_seen
+                    .panes
+                    .retain(|s| matches!(db.get_worker(s), Ok(Some(_))));
+                rl::note_seen(&machine, links_seen);
                 let changed = rl::correct_links(&db, &claude_links);
                 if !changed.is_empty() {
                     info!("Links set right: {}", changed.join(", "));
