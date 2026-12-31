@@ -12,6 +12,25 @@ use rmcp::model::Tool;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+/// Handle `quota`.
+pub fn quota(db: &Database, args: Value) -> Result<Value> {
+    let seat =
+        get_string(&args, "worker_id").ok_or_else(|| ToolError::missing_field("worker_id"))?;
+    if !db.with_conn(|c| Ok(crate::db::directives::seat_is_coordinator(c, &seat)))? {
+        return Err(ToolError::invalid_value("worker_id", "quota is for coordinators").into());
+    }
+    let last = crate::quota_now::read();
+    if !last["pools"].is_object() {
+        return Err(anyhow::anyhow!(
+            "no quota poller has written its status on the server's machine"
+        ));
+    }
+    Ok(crate::quota_now::overview(
+        &last,
+        crate::db::now_ms() / 1000,
+    ))
+}
+
 /// Handle `reading_costs`.
 pub fn reading_costs(db: &Database, args: Value) -> Result<Value> {
     use crate::db::task_runs::{plans, reading_averages, stretches};
@@ -174,6 +193,15 @@ pub fn get_tools(prompts: &Prompts, states_config: &StatesConfig) -> Vec<Tool> {
                 }
             }),
             vec![],
+            prompts,
+        ),
+        make_tool_with_prompts(
+            "quota",
+            "For coordinators: what is left of every quota pool now. For each pool ( claude, claude_company, codex, antigravity_gemini, antigravity_claude_gpt ) and window ( five_hour, weekly ): percent left, when it resets, how old the reading is, how fast it falls in percent an hour over the last 30 minutes, 1 hour and 3 hours, and, where it would be empty before its reset at one of those rates, when. A pool without a 5-hour window shows none.",
+            json!({
+                "worker_id": { "type": "string", "description": "Your seat." }
+            }),
+            vec!["worker_id"],
             prompts,
         ),
         make_tool_with_prompts(

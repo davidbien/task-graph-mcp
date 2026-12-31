@@ -194,7 +194,7 @@ def sections(raw):
     out, cur = {}, None
     for line in (raw or "").splitlines():
         s = line.strip()
-        if s.startswith("@@") and s[2:].isalpha():
+        if s.startswith("@@") and s[2:].replace("_", "").isalpha():
             cur = s[2:]
             out[cur] = []
         elif cur:
@@ -677,7 +677,9 @@ def poll(args):
         overrides.update(qc.load_json(os.path.join(gdir, "override.json"), {}) or {})
     now = qc.now_s()
     policy = qc.effective_policy(cfg)
-    history = qc.record_history(os.path.join(sdir, "history.jsonl"), readings, now, policy["history_days"], write)
+    history_path = os.path.join(sdir, "history.jsonl")
+    readings = qc.drop_outdated(readings, qc.read_history(history_path))
+    history = qc.record_history(history_path, readings, now, policy["history_days"], write)
     settings = qc.load_settings(os.path.join(sdir, qc.SETTINGS_FILE))
     seats = load_seats(cfg, args.seats_command, sdir)
     usage = [u for r in reports for u in r.pop("usage", None) or []]

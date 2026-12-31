@@ -15,6 +15,7 @@ pub mod heat;
 pub mod logging;
 pub mod paths;
 pub mod prompts;
+pub mod quota_now;
 pub mod remote_links;
 pub mod resources;
 pub mod subscriptions;

@@ -69,6 +69,21 @@ class Parsers(unittest.TestCase):
         rs = qc.claude_readings(qn, "x")
         self.assertEqual([(x["window"], x["remaining_pct"]) for x in rs], [("weekly", 68.0)])
 
+    def test_the_second_accounts_section_is_its_own(self):
+        s = poller.sections("@@claude\n\n@@claude_company\n{\"a\":2}\n@@end\n")
+        self.assertEqual((s["claude"], s["claude_company"]), ("", '{"a":2}'))
+
+    def test_a_status_line_of_the_past_is_dropped(self):
+        def one(left, at, source="statusline", resets=9000):
+            return qc.reading("claude_company", "five_hour", left, resets, at, "m", source)
+        past = [one(94, 1000, "usage"), one(84, 1100)]
+        for r, stays in ((one(84, 1200), True), (one(85, 1200), True), (one(80, 1200), True),
+                         (one(94, 1200), False),                    # an idle session's, drawn again
+                         (one(3, 1200, resets=5000), False),        # of the window before
+                         (one(100, 1200, resets=27000), True),      # of the next one
+                         (one(100, 1200, "usage"), True)):          # a refill, told by the service
+            self.assertEqual(qc.drop_outdated([r], past), [r] if stays else [], r)
+
     def test_sections(self):
         s = poller.sections("junk\n@@os\nLinux\n@@claude\n{\"a\":1}\n@@agy\nNO_AGY\n@@end\n")
         self.assertEqual(s["os"], "Linux")

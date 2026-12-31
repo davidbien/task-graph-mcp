@@ -409,6 +409,7 @@ fn collect_events(
 
     db.with_conn(|conn| {
         let mut lines = seat_lines;
+        let mut quota = QuotaTail::new(conn, opts);
         let fetch_batch = (opts.limit.max(50) as i64).min(200);
 
         loop {
@@ -421,7 +422,9 @@ fn collect_events(
                 cursor = row.id;
                 let resolved_worker = resolve_worker_conn(conn, &row);
                 if matches_event(&row, resolved_worker.as_deref(), opts) {
-                    lines.push(format_event_conn(conn, &row, resolved_worker.as_deref()));
+                    let mut line = format_event_conn(conn, &row, resolved_worker.as_deref());
+                    quota.add(conn, &mut line, resolved_worker.as_deref());
+                    lines.push(line);
                     if lines.len() >= opts.limit {
                         return Ok((cursor, directive_cursor, worker_event_cursor, lines));
                     }
@@ -489,7 +492,12 @@ fn collect_events(
                 let fetched = wevs.len() as i64;
                 for wev in wevs {
                     worker_event_cursor = wev.id;
-                    if let Some(line) = format_matching_worker_event(&wev, opts) {
+                    if let Some(mut line) = format_matching_worker_event(&wev, opts) {
+                        let seat = match wev.event_type.as_str() {
+                            "notice" => wev.peer_worker_id.as_deref(),
+                            _ => Some(wev.worker_id.as_str()),
+                        };
+                        quota.add(conn, &mut line, seat);
                         lines.push(line);
                         if lines.len() >= opts.limit {
                             return Ok((cursor, directive_cursor, worker_event_cursor, lines));
@@ -504,6 +512,62 @@ fn collect_events(
 
         Ok((cursor, directive_cursor, worker_event_cursor, lines))
     })
+}
+
+/// Adds to what a coordinator's wait brings from a seat how much is left of that seat's 5-hour quota and how fast it
+/// falls ( David, 2026-12-31 ). A worker's wait never hears of quota.
+struct QuotaTail {
+    /// The coordinator which waits; None: nothing is added.
+    waiter: Option<String>,
+    /// The poller's status, read when first needed.
+    last: Option<Value>,
+    told: HashSet<String>,
+}
+
+impl QuotaTail {
+    fn new(conn: &Connection, opts: &WaitOptions) -> Self {
+        let waiter = opts.seat.clone().or_else(|| opts.heartbeat_worker.clone());
+        Self {
+            waiter: waiter.filter(|w| crate::db::directives::seat_is_coordinator(conn, w)),
+            last: None,
+            told: HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, conn: &Connection, line: &mut String, seat: Option<&str>) {
+        let (Some(waiter), Some(seat)) = (&self.waiter, seat) else {
+            return;
+        };
+        if waiter == seat {
+            return;
+        }
+        type Row = (Option<String>, Option<String>, Option<String>);
+        let Ok((model, link, stored)) = conn.query_row(
+            "SELECT model_kind, remote_url, pool FROM workers WHERE id = ?1",
+            params![seat],
+            |r| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) },
+        ) else {
+            return;
+        };
+        let mut pool =
+            crate::remote_links::pool_name(model.as_deref(), link.as_deref(), stored.as_deref());
+        // Its link tells the company's account only once its machine has been looked at; the seat's own row knows it.
+        if pool == Some("claude") && stored.as_deref() == Some("claude_company") {
+            pool = Some("claude_company");
+        }
+        let Some(pool) = pool else { return };
+        let last = self.last.get_or_insert_with(crate::quota_now::read);
+        let now_s = crate::db::now_ms() / 1000;
+        if let Some(q) = crate::quota_now::five_hour_line(last, pool, now_s) {
+            // Whole once in a batch: the second line of the same pool would only repeat it.
+            let q = if self.told.insert(pool.to_string()) {
+                q
+            } else {
+                format!("{pool} 5h: as above")
+            };
+            line.push_str(&format!(" [{q}]"));
+        }
+    }
 }
 
 fn query_sequence_events_since(
@@ -937,4 +1001,49 @@ fn format_event_conn(conn: &Connection, ev: &TaskSequenceEvent, worker: Option<&
 /// the sender's job ). Only the ends' white space goes.
 fn whole(s: &str) -> String {
     s.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_coordinator_hears_the_five_hour_quota_of_the_seat_a_worker_does_not() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            for (id, tags, model) in [
+                ("orc-x", r#"["coordinator"]"#, "claude-opus-5-6"),
+                ("neon1-x", "[]", "gemini-neon"),
+                ("opus1-x", "[]", "claude-opus-5-6"),
+            ] {
+                conn.execute(
+                    "INSERT INTO workers ( id, tags, registered_at, last_heartbeat, model_kind ) VALUES ( ?1, ?2, 0, 0, ?3 )",
+                    params![id, tags, model],
+                )?;
+            }
+            let mut last = crate::quota_now::tests::sample();
+            last["pools"]["antigravity_gemini"] = last["pools"]["claude_company"].clone();
+            let tail = |waiter: &str, seats: &[&str]| -> Vec<String> {
+                let args = json!({ "heartbeat_worker": waiter });
+                let mut q = QuotaTail::new(conn, &WaitOptions::from_args(&args, "pending".into()));
+                q.last = Some(last.clone());
+                (seats.iter())
+                    .map(|s| {
+                        let mut line = String::new();
+                        q.add(conn, &mut line, Some(s));
+                        line
+                    })
+                    .collect()
+            };
+            let got = tail("orc-x", &["neon1-x", "neon1-x", "opus1-x", "orc-x", "nobody"]);
+            assert!(got[0].starts_with(" [antigravity_gemini 5h: "), "{got:?}");
+            assert_eq!(got[1], " [antigravity_gemini 5h: as above]");
+            assert_eq!(got[2..], ["", "", ""]);     // no 5-hour window; the coordinator itself; no seat
+            assert_eq!(tail("neon1-x", &["neon1-x", "orc-x"]), ["", ""]);
+            conn.execute("UPDATE workers SET pool = 'claude_company' WHERE id = 'opus1-x'", [])?;
+            assert!(tail("orc-x", &["opus1-x"])[0].starts_with(" [claude_company 5h: "));
+            Ok(())
+        })
+        .unwrap();
+    }
 }

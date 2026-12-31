@@ -659,6 +659,25 @@ def record_history(path, readings, now, days, write=True):
     return hist
 
 
+def drop_outdated(readings, history):
+    """`readings` without the status lines' that tell of the past: a session draws its status line again with the limits
+    of its own last answer, but with the time of now. Such a one is of an earlier period than one already known, or has
+    more left than was read since the last `/usage`, which asks the service itself and so alone may show a refill."""
+    def outdated(r):
+        if r.get("source") != "statusline":
+            return False
+        known = [h for h in list(history or ()) + readings if h is not r and h["pool"] == r["pool"] and h["window"] == r["window"]]
+        if r.get("resets_at") and any((h.get("resets_at") or 0) > r["resets_at"] + 300 for h in known):
+            return True
+        known = [h for h in known if same_period(h, r)]
+        asked = max((h["observed_at"] or 0 for h in known if h.get("source") == "usage"), default=None)
+        if asked is None or (r["observed_at"] or 0) < asked:
+            return False
+        # One point: each source rounds for itself.
+        return r["remaining_pct"] > min(h["remaining_pct"] for h in known if (h["observed_at"] or 0) >= asked) + 1
+    return [r for r in readings if not outdated(r)]
+
+
 def load_json(path, default=None):
     try:
         with open(path, encoding="utf-8") as f:
