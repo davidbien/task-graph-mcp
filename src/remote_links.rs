@@ -314,6 +314,45 @@ pub fn local_look() -> Look {
     }
 }
 
+/// The pool a seat draws on, as the dashboard names it: by its model and its link, else by what it said of itself.
+pub fn pool_name(
+    model: Option<&str>,
+    link: Option<&str>,
+    stored: Option<&str>,
+) -> Option<&'static str> {
+    let model = model.unwrap_or_default().to_lowercase();
+    let is = |names: &[&str]| names.iter().any(|n| model.contains(n));
+    let link = link.unwrap_or_default();
+    let agy = link.starts_with(PREFIXES[0]);
+    let claude = is(&["claude", "opus", "sonnet", "haiku", "fable"]);
+    let gpt = is(&["gpt", "astra", "luna"]);
+    // Antigravity sells other makers' models too, from a pool of their own.
+    if agy && (claude || gpt) {
+        return Some("Gemini: Claude, GPT");
+    }
+    if gpt || is_chat_link(link) {
+        return Some("Codex");
+    }
+    if claude || link.starts_with(PREFIXES[1]) {
+        return Some(if app_name(link) == "company app" {
+            "Claude company"
+        } else {
+            "Claude personal"
+        });
+    }
+    if agy || is(&["gemini", "neon", "carbon", "helium"]) {
+        return Some("Gemini");
+    }
+    match stored? {
+        "claude" => Some("Claude personal"),
+        "claude_company" => Some("Claude company"),
+        "codex" => Some("Codex"),
+        "antigravity_gemini" => Some("Gemini"),
+        "antigravity_claude_gpt" => Some("Gemini: Claude, GPT"),
+        _ => None,
+    }
+}
+
 fn local_panes() -> HashSet<String> {
     let fmt = "#{session_name}\t#{window_name}";
     tmux(&["list-panes", "-a", "-F", fmt])
@@ -904,6 +943,17 @@ mod tests {
         assert_eq!(app("session_tco1"), "company app");
         assert_eq!(app("session_tco2"), "personal app");
         assert!(super::has_page("t-co1") && !super::has_page("t-co2"));
+        let pool = |model: &str, link: &str| super::pool_name(Some(model), Some(link), None);
+        let claude = |n: u8| format!("https://claude.ai/code/session_tco{n}");
+        let agy = "https://antigravity.google.com/r/x-v2";
+        assert_eq!(pool("claude-opus-5-6", &claude(1)), Some("Claude company"));
+        assert_eq!(pool("claude-opus-5-6", &claude(2)), Some("Claude personal"));
+        assert_eq!(pool("gemini-4-neon", agy), Some("Gemini"));
+        assert_eq!(pool("claude-sonnet-5-6", agy), Some("Gemini: Claude, GPT"));
+        assert_eq!(pool("gpt-6.3-astra", ""), Some("Codex"));
+        let stored = |p| super::pool_name(None, None, Some(p));
+        assert_eq!(stored("claude_company"), Some("Claude company"));
+        assert_eq!(super::pool_name(None, None, None), None);
     }
 
     /// The script itself, over the session files of two accounts.

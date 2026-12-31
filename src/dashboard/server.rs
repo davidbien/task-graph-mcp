@@ -259,6 +259,10 @@ fn waiting_badge_html(question: Option<&str>) -> String {
     }
 }
 
+fn pool_of(w: &crate::db::dashboard::DashboardWorker) -> Option<&'static str> {
+    crate::remote_links::pool_name(w.model_kind.as_deref(), w.remote_url.as_deref(), None)
+}
+
 fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker]) -> String {
     if workers.is_empty() {
         return r#"<div class="empty-state">No active workers</div>"#.to_string();
@@ -284,7 +288,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
 
     let dash = || r#"<span class="muted">-</span>"#.to_string();
     let mut html = String::from(
-        "<table><thead><tr><th>Seat</th><th>State</th><th>Model</th><th>Effort</th><th>Lease</th></tr></thead><tbody>",
+        "<table><thead><tr><th>Seat</th><th>State</th><th>Model</th><th>Effort</th><th>Pool</th><th>Lease</th></tr></thead><tbody>",
     );
 
     let append_worker_row = |out: &mut String, w: &crate::db::dashboard::DashboardWorker| {
@@ -327,6 +331,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
             .map(html_escape)
             .unwrap_or_else(dash);
         let effort_html = w.effort.as_deref().map(html_escape).unwrap_or_else(dash);
+        let pool_html = pool_of(w).map_or_else(dash, str::to_string);
         let lease_html = if w.worktree_id.is_some() {
             if w.is_worktree_active {
                 r#"<span class="lease-badge active">active</span>"#.to_string()
@@ -337,7 +342,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
             dash()
         };
         out.push_str(&format!(
-            r#"<tr class="worker-row {row_class}{row_class_extra}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{name_html}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{lease_html}</td></tr>"#,
+            r#"<tr class="worker-row {row_class}{row_class_extra}"><td class="worker-indent"><div class="worker-status"><span class="status-dot {dot_class}"></span>{name_html}</div></td><td>{state_text}</td><td>{model_html}</td><td>{effort_html}</td><td>{pool_html}</td><td>{lease_html}</td></tr>"#,
         ));
     };
 
@@ -378,11 +383,18 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
         } else {
             efforts.join(", ")
         };
+        let mut pools: Vec<&str> = coords.iter().filter_map(|c| pool_of(c)).collect();
+        pools.dedup();
+        let pool_html = if pools.is_empty() {
+            dash()
+        } else {
+            pools.join(", ")
+        };
         let summary = format_worker_counts(&members);
         let proj_html = html_escape(proj);
 
         html.push_str(&format!(
-            r#"<tr class="coord-row"><td><strong>{names_html}</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{model_html}</td><td>{effort_html}</td><td><span class="muted">coord</span></td></tr>"#,
+            r#"<tr class="coord-row"><td><strong>{names_html}</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{model_html}</td><td>{effort_html}</td><td>{pool_html}</td><td><span class="muted">coord</span></td></tr>"#,
         ));
         for w in &members {
             append_worker_row(&mut html, w);
@@ -396,7 +408,7 @@ fn render_active_workers_html(workers: &[crate::db::dashboard::DashboardWorker])
         let proj_html = html_escape(proj);
         let d = dash();
         html.push_str(&format!(
-            r#"<tr class="coord-row orphan-row"><td><strong>No coordinator</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>"#
+            r#"<tr class="coord-row orphan-row"><td><strong>No coordinator</strong> <span class="project-pill">{proj_html}</span></td><td>{summary}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>"#
         ));
         for w in &members {
             append_worker_row(&mut html, w);
@@ -547,16 +559,17 @@ fn effort_rank(effort: Option<&str>) -> u8 {
 
 /// The `data-k-*` attributes a row of the workers table is sorted by ( workers.html sorts on the client, so the
 /// order survives the 5 s refresh ): text for names, numbers for effort rank, times in ms and claims.
-fn worker_sort_attrs(w: &crate::types::WorkerInfo, task: &str) -> String {
+fn worker_sort_attrs(w: &crate::types::WorkerInfo, task: &str, pool: &str) -> String {
     let attr = html_escape;
     format!(
-        r#"data-k-id="{}" data-k-co="{}" data-k-project="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-context="{}" data-k-workspace="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
+        r#"data-k-id="{}" data-k-co="{}" data-k-project="{}" data-k-task="{}" data-k-model="{}" data-k-effort="{}" data-k-pool="{}" data-k-context="{}" data-k-workspace="{}" data-k-registered="{}" data-k-heartbeat="{}" data-k-claims="{}""#,
         attr(&w.id.to_lowercase()),
         u8::from(worker_is_coordinator(w)),
         attr(&seat_project(&w.id).to_lowercase()),
         attr(&task.to_lowercase()),
         attr(&w.model_kind.as_deref().unwrap_or("").to_lowercase()),
         effort_rank(w.effort.as_deref()),
+        attr(&pool.to_lowercase()),
         w.context.map_or(101, |c| 100 - c.percent()),
         attr(&w.worktree_id.as_deref().unwrap_or("").to_lowercase()),
         w.registered_at,
@@ -615,6 +628,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <th class="sortable" data-sort="task">Task</th>
                 <th class="sortable" data-sort="model">Model</th>
                 <th class="sortable" data-sort="effort" data-num="1">Effort</th>
+                <th class="sortable" data-sort="pool" title="Whose quota it uses">Pool</th>
                 <th class="sortable" data-sort="context" data-num="1">Context left</th>
                 <th class="sortable" data-sort="workspace">Workspace</th>
                 <th class="sortable" data-sort="registered" data-num="1">Registered</th>
@@ -665,6 +679,11 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
         };
 
         let task_text = worker_task_text(tasks.get(&worker.id));
+        let pool = crate::remote_links::pool_name(
+            worker.model_kind.as_deref(),
+            remote_urls.get(&worker.id).map(String::as_str),
+            worker.pool.as_deref(),
+        );
 
         // The seat's name, a link to its Remote Control page when it gave one
         let worker_id_escaped = format!(
@@ -683,6 +702,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <td>{task_html}</td>
                 <td>{model_html}</td>
                 <td>{effort_html}</td>
+                <td style="white-space:nowrap">{pool_html}</td>
                 <td>{context_html}</td>
                 <td>{workspace_html}</td>
                 <td><span class="time-ago">{registered_text}</span></td>
@@ -690,7 +710,7 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                 <td>{claim_count}</td>
             </tr>
             <tr id="worker-detail-{worker_id_attr}" class="detail-row">
-                <td colspan="12">
+                <td colspan="13">
                     <div class="detail-content"
                          hx-get="/api/workers/{worker_id_attr}/details"
                          hx-trigger="load-details"
@@ -699,12 +719,13 @@ async fn api_workers_list(State(state): State<DashboardServer>) -> Html<String> 
                     </div>
                 </td>
             </tr>"#,
-            sort_attrs = worker_sort_attrs(worker, &task_text),
+            sort_attrs = worker_sort_attrs(worker, &task_text, pool.unwrap_or("")),
             task_html = html_escape(&task_text),
             worker_id_attr = worker_id_attr,
             worker_id_escaped = worker_id_escaped,
             model_html = model_html,
             effort_html = effort_html,
+            pool_html = pool.map_or_else(dash, str::to_string),
             context_html = context_html(worker.context.as_ref()),
             workspace_html = workspace_html,
             status_class = status_class,
@@ -4026,15 +4047,17 @@ mod tests {
             worktree_id: None,
             lease_role: None,
         };
-        let a = worker_sort_attrs(&w, "Working T-1: Fix");
+        let a = worker_sort_attrs(&w, "Working T-1: Fix", "Gemini");
         assert_eq!(
             a,
-            r#"data-k-id="neon1-box-alpha" data-k-co="0" data-k-project="alpha" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-context="15" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
+            r#"data-k-id="neon1-box-alpha" data-k-co="0" data-k-project="alpha" data-k-task="working t-1: fix" data-k-model="neon" data-k-effort="3" data-k-pool="gemini" data-k-context="15" data-k-workspace="" data-k-registered="1000" data-k-heartbeat="2000" data-k-claims="2""#
         );
         let mut c = w.clone();
         c.id = "orc-alpha".into();
         c.tags = vec!["coordinator".into(), "project:alpha".into()];
-        assert!(worker_sort_attrs(&c, "idle").contains(r#"data-k-co="1" data-k-project="alpha""#));
+        assert!(
+            worker_sort_attrs(&c, "idle", "").contains(r#"data-k-co="1" data-k-project="alpha""#)
+        );
         assert!(effort_rank(None) < effort_rank(Some("low")));
         let bar = context_html(w.context.as_ref());
         assert!(
