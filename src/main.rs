@@ -1678,37 +1678,82 @@ struct MachineStatsPayload {
     stats: serde_json::Value,
 }
 
+static HEAT_WATCH: std::sync::LazyLock<std::sync::Mutex<task_graph_mcp::heat::HeatWatch>> =
+    std::sync::LazyLock::new(|| {
+        let limits = std::env::var("TG_HEAT_ALERT").unwrap_or_default();
+        std::sync::Mutex::new(task_graph_mcp::heat::HeatWatch::new(&limits))
+    });
+
+/// Tell the coordinators of who works on the machine; with none to tell, the supervisor's phone.
+fn tell_of_heat(db: &Database, machine: &str, text: &str) {
+    use task_graph_mcp::remote_links as rl;
+    let told = task_graph_mcp::heat::tell(db, machine, text).unwrap_or_else(|e| {
+        warn!("Heat: {:#}", e);
+        Vec::new()
+    });
+    warn!("{} ( told: {} )", text, told.join(", "));
+    if told.is_empty()
+        && let Some(url) = rl::ntfy_url()
+    {
+        let page = std::env::var("TG_DASHBOARD_URL")
+            .ok()
+            .map(|b| format!("{}/machines", b.trim_end_matches('/')));
+        let body = "No coordinator has a seat there. Tap to see it on the Machines page.";
+        rl::send_ntfy(&url, text, body, page.as_deref());
+    }
+}
+
+/// Once a minute: whether a watched machine which is in use still sends its temperature.
+fn spawn_silent_heat_watch(server: &TaskGraphServer) {
+    let server = server.clone();
+    tokio::spawn(async move {
+        // After a start each machine has the time to send one.
+        let start = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+        let mut tick = tokio::time::interval_at(start, std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = server.shutdown_token.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let db = Arc::clone(&server.tool_handler.load().db);
+            let done = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                use task_graph_mcp::heat;
+                let machines = HEAT_WATCH.lock().map(|w| w.machines()).unwrap_or_default();
+                for m in machines {
+                    let in_use = !heat::holders(&db, &m)?.is_empty();
+                    let last = heat::last_temperature(&db, &m)?;
+                    let now = task_graph_mcp::db::now_ms();
+                    let text =
+                        (HEAT_WATCH.lock().ok()).and_then(|mut w| w.silent(&m, last, in_use, now));
+                    if let Some(text) = text {
+                        tell_of_heat(&db, &m, &text);
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            if let Ok(Err(e)) = done {
+                warn!("Heat: {:#}", e);
+            }
+        }
+    });
+}
+
 /// `POST /api/machines/stats`: a machine's load, memory and disks, sent by the `tg-cpus` that runs there.
 async fn api_set_machine_stats(
     State(server): State<TaskGraphServer>,
     Json(p): Json<MachineStatsPayload>,
 ) -> Response {
-    static WATCH: std::sync::LazyLock<std::sync::Mutex<task_graph_mcp::heat::HeatWatch>> =
-        std::sync::LazyLock::new(|| {
-            let limits = std::env::var("TG_HEAT_ALERT").unwrap_or_default();
-            std::sync::Mutex::new(task_graph_mcp::heat::HeatWatch::new(&limits))
-        });
     let now = task_graph_mcp::db::now_ms();
-    let hot = WATCH
+    let hot = HEAT_WATCH
         .lock()
         .ok()
         .and_then(|mut w| w.take(&p.machine, &p.stats, now));
     if let Some(text) = hot {
-        warn!("{}", text);
-        tokio::task::spawn_blocking(move || {
-            use task_graph_mcp::remote_links as rl;
-            let page = std::env::var("TG_DASHBOARD_URL")
-                .ok()
-                .map(|b| format!("{}/machines", b.trim_end_matches('/')));
-            if let Some(url) = rl::ntfy_url() {
-                rl::send_ntfy(
-                    &url,
-                    &text,
-                    "Tap to see it on the Machines page.",
-                    page.as_deref(),
-                );
-            }
-        });
+        let db = Arc::clone(&server.tool_handler.load().db);
+        let machine = p.machine.clone();
+        tokio::task::spawn_blocking(move || tell_of_heat(&db, &machine, &text));
     }
     cpu_call(&server, move |db| {
         db.set_machine_stats(&p.machine, &p.stats, now)?;
@@ -2827,6 +2872,7 @@ async fn run_http_server(
     }
     spawn_question_watch(server.clone());
     spawn_stats_watch(&server);
+    spawn_silent_heat_watch(&server);
     spawn_task_run_watch(&server);
     spawn_deaf_watch(&server);
     spawn_idle_watch(&server);
