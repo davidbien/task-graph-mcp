@@ -718,6 +718,19 @@ pub fn ntfy_url() -> Option<String> {
         .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
 }
 
+/// TG_PHONE_COORDINATORS_ONLY: the phone rings for coordinators alone. What a worker asks or its screen shows goes to
+/// its coordinators, and what the server itself would report goes to its log; but a coordinator whose wait has died is
+/// still told of ( `deaf` ), as it cannot tell it itself.
+pub fn phone_for_coordinators_only() -> bool {
+    std::env::var("TG_PHONE_COORDINATORS_ONLY")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+/// The topic for what comes from no coordinator: none under TG_PHONE_COORDINATORS_ONLY.
+pub fn ntfy_url_for_others() -> Option<String> {
+    ntfy_url().filter(|_| !phone_for_coordinators_only())
+}
+
 /// The phone notice of a seat which needs the supervisor ( the person over the coordinators; `ask` with
 /// `needs_supervisor` ): title, body.
 pub fn needs_supervisor_notice(seat: &str, question: &str, link: Option<&str>) -> (String, String) {
@@ -774,13 +787,14 @@ pub struct QuestionAlerts {
 /// again only when the seat shows another. `seen` keeps seat -> question between looks; a seat whose screen no
 /// longer asks is taken out of it. A tmux session which is no seat is nobody's business ( David, 2026-12-24: a
 /// throwaway probe's screen reached his phone ). `machine` is where the screens are. `prompts` and `links` are the screens' questions and the seats' Remote Control
-/// links; `ntfy` sends the phone notice ( title, body, link ).
+/// links; `ntfy` sends the phone notice ( title, body, link ), with `coordinators_only` for a coordinator's screen alone.
 pub fn alert_new_questions(
     db: &crate::db::Database,
     seen: &mut HashMap<String, String>,
     prompts: &HashMap<String, String>,
     links: &HashMap<String, String>,
     machine: &str,
+    coordinators_only: bool,
     ntfy: &dyn Fn(&str, &str, Option<&str>),
 ) -> QuestionAlerts {
     seen.retain(|seat, q| prompts.get(seat) == Some(q));
@@ -803,7 +817,13 @@ pub fn alert_new_questions(
                 q, machine, seat
             ),
         };
-        ntfy(&format!("{} asks: {}", seat, q), &body, link);
+        let by_coordinator = || {
+            db.with_conn(|c| Ok(crate::db::directives::seat_is_coordinator(c, seat)))
+                .unwrap_or(false)
+        };
+        if !coordinators_only || by_coordinator() {
+            ntfy(&format!("{} asks: {}", seat, q), &body, link);
+        }
         let coords: Vec<String> = workers
             .iter()
             .filter(|w| {

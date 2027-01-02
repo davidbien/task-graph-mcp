@@ -2019,6 +2019,7 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &ask("Run this command? ls -la"),
         &links,
         "box",
+        false,
         &ntfy,
     );
     assert_eq!(a.alerted.len(), 1);
@@ -2038,7 +2039,7 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
     // A tmux session which is no seat: nobody is told.
     let probe = std::collections::HashMap::from([("probe".to_string(), "Go on?".to_string())]);
     let mut none_seen = std::collections::HashMap::new();
-    let a = alert_new_questions(&db, &mut none_seen, &probe, &links, "box", &ntfy);
+    let a = alert_new_questions(&db, &mut none_seen, &probe, &links, "box", false, &ntfy);
     assert!(a.alerted.is_empty() && sent.lock().unwrap().len() == 1);
 
     // The same question still shown: nothing more.
@@ -2048,6 +2049,7 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &ask("Run this command? ls -la"),
         &links,
         "box",
+        false,
         &ntfy,
     );
     assert!(a.alerted.is_empty());
@@ -2058,12 +2060,13 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &ask("Should the color be red or blue?"),
         &links,
         "box",
+        false,
         &ntfy,
     );
     // Answered ( the screen asks nothing ), then the first question again: told again.
     let none = std::collections::HashMap::new();
     assert!(
-        alert_new_questions(&db, &mut seen, &none, &links, "box", &ntfy)
+        alert_new_questions(&db, &mut seen, &none, &links, "box", false, &ntfy)
             .alerted
             .is_empty()
     );
@@ -2073,10 +2076,23 @@ async fn a_question_on_a_seats_screen_reaches_its_coordinator_and_the_phone_once
         &ask("Run this command? ls -la"),
         &links,
         "box",
+        false,
         &ntfy,
     );
     assert_eq!(sent.lock().unwrap().len(), 3);
     assert_eq!(notices_for(&db, "orc8-qa").len(), 3);
+
+    // The phone kept for coordinators: a worker's question goes to its coordinator alone, a coordinator's rings.
+    let mut seen = std::collections::HashMap::new();
+    let both = std::collections::HashMap::from([
+        ("neon8-qa".to_string(), "Sign in?".to_string()),
+        ("orc8-qa".to_string(), "Allow it?".to_string()),
+    ]);
+    alert_new_questions(&db, &mut seen, &both, &links, "box", true, &ntfy);
+    let s = sent.lock().unwrap();
+    assert_eq!(s.len(), 4, "{s:?}");
+    assert_eq!(s[3].0, "orc8-qa asks: Allow it?");
+    assert_eq!(notices_for(&db, "orc8-qa").len(), 4);
 }
 
 /// task-SEAT-QUESTION-1: a seat on the full profile asks through task-graph too: `ask` attaches the question and

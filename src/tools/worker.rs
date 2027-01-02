@@ -82,12 +82,12 @@ pub fn get_tools() -> Vec<Tool> {
         ),
         make_tool(
             "ask",
-            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow). With needs_supervisor=true it also goes to the phone of the supervisor ( the person over the coordinators ), with the link to your session: only for what the supervisor alone must do or decide.",
+            "Attach a question for the coordinator and move the task to `consult` (if defined in workflow). With needs_supervisor=true it is for the supervisor ( the person over the coordinators ): to their phone with your session's link, or passed on by your coordinator. Only for what the supervisor alone must do or decide.",
             json!({
                 "worker_id": { "type": "string", "description": "Your unique worker ID." },
                 "task_id": { "type": "string", "description": "Task ID the question is about." },
                 "question": { "type": "string", "description": "Question for the coordinator." },
-                "needs_supervisor": { "type": "boolean", "description": "true: only the supervisor, the person over the coordinators, can give this ( a sign-in, a permission, a locked screen, a decision that is theirs ). Sends the question to the supervisor's phone with your session's link; it is answered in your session. Its first line says what to do. Never for status or progress." },
+                "needs_supervisor": { "type": "boolean", "description": "true: only the supervisor, the person over the coordinators, can give this ( a sign-in, a permission, a locked screen, a decision that is theirs ). `on_supervisors_phone` in the answer says whether their phone has it; false: your coordinator passes it on. Its first line says what to do. Never for status or progress." },
                 "status": { "type": "string", "description": "Leave this out. Optional status to move the task to (default: consult, where the workflow has it); the coordinator is woken whatever it is." }
             }),
             vec!["worker_id", "task_id", "question"],
@@ -758,7 +758,9 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
     let question = match phone {
         Some(true) => format!("[on the supervisor's phone, answered in the seat] {question}"),
         Some(false) => {
-            format!("[for the supervisor, whose phone was NOT reached: pass it on] {question}")
+            format!(
+                "[for the supervisor, whose phone was NOT reached: pass on what only they can give] {question}"
+            )
         }
         None => question,
     };
@@ -827,7 +829,16 @@ pub fn ask(handler: &ToolHandler, args: Value) -> Result<Value> {
 /// Send a seat's question to the supervisor's phone, with the link to its session. False when it could not be sent.
 fn tell_supervisor(handler: &ToolHandler, seat: &str, question: &str) -> bool {
     use crate::remote_links as rl;
-    let Some(url) = rl::ntfy_url() else {
+    let by_coordinator = handler
+        .db
+        .with_conn(|c| Ok(crate::db::directives::seat_is_coordinator(c, seat)))
+        .unwrap_or(false);
+    let url = if by_coordinator {
+        rl::ntfy_url()
+    } else {
+        rl::ntfy_url_for_others()
+    };
+    let Some(url) = url else {
         return false;
     };
     let link = rl::phone_links(&handler.db).remove(seat);

@@ -1693,7 +1693,7 @@ fn tell_of_heat(db: &Database, machine: &str, text: &str) {
     });
     warn!("{} ( told: {} )", text, told.join(", "));
     if told.is_empty()
-        && let Some(url) = rl::ntfy_url()
+        && let Some(url) = rl::ntfy_url_for_others()
     {
         let page = std::env::var("TG_DASHBOARD_URL")
             .ok()
@@ -2015,7 +2015,7 @@ const NOTICE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_sec
 /// Post scheduled notices as they fall due ( N1 ), until the server shuts down.
 fn spawn_notice_scheduler(server: TaskGraphServer) {
     let shutdown = server.shutdown_token.clone();
-    let ntfy_url = task_graph_mcp::remote_links::ntfy_url();
+    let ntfy_url = task_graph_mcp::remote_links::ntfy_url_for_others();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(NOTICE_SCHEDULER_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2183,6 +2183,7 @@ fn watch_questions(
                     &prompts,
                     &links,
                     &machine,
+                    rl::phone_for_coordinators_only(),
                     &|title, body, click| {
                         if let Some(u) = ntfy_url.as_deref() {
                             rl::send_ntfy(u, title, body, click);
