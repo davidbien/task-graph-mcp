@@ -306,6 +306,13 @@
             [...document.querySelectorAll("#pools details.card")].filter(d => !d.open).map(d => d.dataset.pool)));
     }
 
+    // A full window has no reset time yet: the service starts its clock at the first use.
+    function resetText(w, ws) {
+        if (ws.resets_at) return fmtTime(ws.resets_at);
+        if (ws.remaining_pct == null || ws.remaining_pct < 100) return "-";
+        return w === "five_hour" ? "full: 5 h after its next use" : "full: not started";
+    }
+
     function render(data) {
         const pools = data.pools || {};
         const names = Array.from(new Set([...Object.keys(pools),
@@ -324,7 +331,7 @@
                 rows.push(`<tr><td>${esc(pool)}</td><td>${esc(wname)}</td>
                     <td class="num">${ws.remaining_pct != null ? ws.remaining_pct.toFixed(2) + "%" : "-"}</td>
                     ${[30, 60, 180].map(m => rateCell(ws, m)).join("")}
-                    <td class="num">${ws.resets_at ? esc(fmtTime(ws.resets_at)) : "-"}</td>
+                    <td class="num">${esc(resetText(w, ws))}</td>
                     <td>${st ? `<span class="state ${stateClass(st)}">${stateIcon(st)} ${esc(st)}</span>` : "-"}</td></tr>`);
             }
         }
